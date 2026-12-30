@@ -4975,7 +4975,7 @@ const TR = {
   window: 25,             // ticks per traffic measurement (a quarter of a month)
   avenueCost: 400,        // a tile; the avenue is two tiles wide, so $800 a step
   avenueStage: 3,         // City (with the paved road)
-  tramCost: 300, tramStage: 2, tramUpkeep: 20, tramFare: 2, tramWalk: 2, tramRide: 6, tramGap: 3, tramPlan: 14,
+  tramCost: 300, tramStage: 2, tramUpkeep: 20, tramFare: 2, tramWalk: 2, tramRide: 6, tramGap: 3, tramPlan: 14, tramMin: 8,
   railCost: 200, railStage: 3, railUpkeep: 10, railNear: 2, railTrip: 20, railLoad: 48,
   airYear: 1920, visitSpend: 45, airHappy: 4,
   walkToWork: 16,         // a workplace finds workers among the people within this many tiles (or by tram)
@@ -5221,14 +5221,19 @@ function trackLines(set, list) {
 // Cached until the roads or the track change.
 function tramLines(state) {
   const c = simCache(state);
-  if (!c.tram) c.tram = tramLinesOf(tramSet(state), state.tram || []);
+  if (!c.tram) c.tram = tramLinesOf(tramSet(state), state.tram || [], state.trOld);
   return c.tram;
 }
 // The same for any set of track (tramOffer and the tool ask what a line would be before it is laid).
-function tramLinesOf(set, list) {
+// L.go: a tram runs on it: from end to end TR.tramMin tiles at least (tom, 30 Dec 2026: "it keeps turning round within 100 m"). A
+// shorter one has no stops and carries nobody, but for the short track that stood before this rule (old: state.trOld, sim/tramline.js):
+// its homes keep what they have. TUNE.tramStubs: as before the rule.
+function tramLinesOf(set, list, old) {
   const { lines, comp } = trackLines(set, list), far = TUNE.tramShortRide ? TR.tramRide : 1e9;
   for (const L of lines) {
     const start = L.path[0], since = new Map([[start, 0]]), q = [start], stops = [];
+    L.go = TUNE.tramStubs || L.path.length >= TR.tramMin;
+    if (!L.go && !(old && L.tiles.some((i) => old.includes(i)))) { L.stops = stops; L.ride = {}; continue; }
     for (let h = 0; h < q.length; h++) {
       const i = q[h], d = since.get(i);
       const stop = L.deg(i) !== 2 || d >= TR.tramGap;
@@ -7216,7 +7221,7 @@ function roomTry(s, p, real) {
 
 // A tram line from the street of the homes at `at` to a stop within reach of a service of that kind that already stands
 // (homes by a stop ride the whole line; tramReach in transport.js): the shortest such stretch of road, or as far as a
-// line that already goes there (30 Dec 2026: lines join up rather than many short ones apart).
+// line that already goes there (30 Dec 2026: lines join up rather than many short ones apart), and long enough for a tram to run on.
 function tramPlanFor(s, type, at) {
   if (s.stage < TR.tramStage || !at || !BUILDINGS[type]) return null;
   const def = BUILDINGS[type], lim = bReach(def), ride = TR.tramPlan, T = tramLines(s);
@@ -7229,7 +7234,7 @@ function tramPlanFor(s, type, at) {
   let best = -1;
   for (let i = 0; i < dist.length; i++) {
     if (dist[i] < 1 || dist[i] > ride || (best >= 0 && dist[i] >= dist[best])) continue;
-    if (svc.some((o) => footDist(o, tile1(i)) <= lim - 1) || (T.comp[i] >= 0 && T.lines[T.comp[i]].stops.length > 1 && T.lines[T.comp[i]].stops.some((q) => svc.some((o) => footDist(o, tile1(q)) <= lim)))) best = i;
+    if ((dist[i] >= tlnMin() - 1 && svc.some((o) => footDist(o, tile1(i)) <= lim - 1)) || (T.comp[i] >= 0 && T.lines[T.comp[i]].go && T.comp[i] >= 0 && T.lines[T.comp[i]].stops.length > 1 && T.lines[T.comp[i]].stops.some((q) => svc.some((o) => footDist(o, tile1(q)) <= lim)))) best = i;
   }
   if (best < 0) return null;
   const path = [];
@@ -23001,8 +23006,9 @@ function errTick(s, t0, t1) {
 // Until now a tram was only drawn, by the wall clock, down the middle of the street. Here it is a vehicle of T1
 // (traffic.js) like every other: in its right-hand lane, on its rails, behind the car ahead, waiting its turn at a
 // crossing and standing at its stops, with the cars queued behind it.
-// - One tram a line, one more for each TMV.per tiles of track (TMV.most at most). Its tour goes from end to end of the
-//   track, every branch in turn, so no laid piece of track is left unserved.
+// - One tram a line of TR.tramMin tiles or more (L.go), one more for each TMV.per tiles of track (TMV.most at most). Its tour goes
+//   from end to end of the track and into every branch long enough that no run is shorter than that: a tram goes somewhere, it does not
+//   turn round every few tiles.
 // - At the end of the track it stands, then crosses to the other lane as soon as that lane is free there.
 // - It is not counted among the carts (no measure of the carts, no advice about them, no noise changes); it does stand in
 //   their way, as a tram does. Never in a trial's copy of the streets.
@@ -23020,8 +23026,8 @@ function tmvTours(s) {
   if (c.tmv && c.tmv.t === s.tram) return c.tmv.v;
   const v = [];
   for (const L of tramLines(s).lines) {
-    // (two tiles are too short for a tram to drive on)
-    if (L.path.length < 3) continue;
+    // (too short to go anywhere)
+    if (!L.go || L.path.length < 3) continue;
     const way = (a, b) => {
       const par = new Map([[a, -1]]), q = [a];
       for (let h = 0; h < q.length && !par.has(b); h++) for (const j of L.nb(q[h])) if (!par.has(j)) { par.set(j, q[h]); q.push(j); }
@@ -23030,6 +23036,12 @@ function tmvTours(s) {
       return p.reverse();
     };
     let ends = L.tiles.filter((i) => L.deg(i) === 1).sort((a, b) => a - b);
+    if (!TUNE.tramStubs && ends.length > 2) {
+      // the two ends of the longest way, and each other end that is a full run away from all of these
+      const keep = [L.path[0], L.path[L.path.length - 1]].filter((i) => L.deg(i) === 1);
+      for (const e of ends) if (!keep.includes(e) && keep.every((k) => way(k, e).length >= TR.tramMin)) keep.push(e);
+      ends = keep.sort((a, b) => a - b);
+    }
     const runs = [];
     if (ends.length < 2) runs.push(L.path.slice(), L.path.slice().reverse());
     else {
@@ -23176,7 +23188,10 @@ function tmvTick(s) {
 // - tramWaived: an ordinary home (up to eight floors) does not ask for a tram where no street allows one. A tower always
 //   does (opts.tall): a tram, a station, or the bus (sim/bus.js).
 // - tramSees: a line (or one still being drawn) in numbers: its stops, its riders, what they reach, its month.
-const TLN = { join: 24, run: 24, least: 5, min: 3 };
+// - tramOn: where a line too short for a tram (TR.tramMin) could go on: to the nearest other line, a market, a works, or as far as the
+//   streets go. state.trOld: the tiles of such short track that stood before the rule; its homes keep their stop.
+const TLN = { run: 24 };
+function tlnMin() { return TUNE.tramStubs ? 3 : TR.tramMin; }
 
 function tramServes(state, foot) { return vtTransit(state, foot); }
 function tramWaived(state, foot, opts) {
@@ -23201,7 +23216,7 @@ function tramDoor(state, foot) {
 }
 function tramOfferNew(state, foot) {
   const door = tramDoor(state, foot).sort((a, b) => footDist(foot, tile1(a)) - footDist(foot, tile1(b)) || a - b), set = tramSet(state), T = tramLines(state);
-  const good = (i) => T.comp[i] >= 0 && T.lines[T.comp[i]].tiles.length >= TLN.min;
+  const min = tlnMin(), good = (i, n) => T.comp[i] >= 0 && T.lines[T.comp[i]].path.length + n >= min;
   // where a line wants to go when there is none to join: a market, else a works with people to bring
   const takers = state.b.filter((b) => !b.wip && (defOf(b).kind === 'market' || (defOf(b).jobs || 0) >= 12) && footDist(b, foot) > TR.tramWalk);
   let best = null, bs = 1e9;
@@ -23211,14 +23226,14 @@ function tramOfferNew(state, foot) {
     for (let h = 0; h < q.length; h++) {
       const i = q[h], n = d.get(i);
       if (n > d.get(far)) far = i;
-      if (set[i] && good(i) && n > 0) { if (n < sc) { sc = n; end = i; } break; }
-      if (n >= TLN.least - 1 && sc === 1e9 && takers.some((b) => footDist(b, tile1(i)) <= TR.tramWalk)) { sc = n + 6; end = i; }
+      if (set[i] && n > 0 && good(i, n)) { if (n < sc) { sc = n; end = i; } break; }
+      if (n >= Math.max(5, min) - 1 && sc === 1e9 && takers.some((b) => footDist(b, tile1(i)) <= TR.tramWalk)) { sc = n + 6; end = i; }
       if (n >= TLN.run) continue;
       const x = i % MAP_W, y = (i / MAP_W) | 0;
       for (const [dx, dy] of DIRS4) { if (!inMap(x + dx, y + dy)) continue; const j = tileIdx(x + dx, y + dy); if (state.road[j] && !d.has(j) && !tramWhy(state, x + dx, y + dy)) { d.set(j, n + 1); par.set(j, i); q.push(j); } }
     }
     // no line, market or works on these streets: as far as they go, when that is a line at all
-    if (end < 0 && d.get(far) >= TLN.min - 1) { end = far; sc = 60 - Math.min(20, d.get(far)); }
+    if (end < 0 && d.get(far) >= min - 1) { end = far; sc = 60 - Math.min(20, d.get(far)); }
     if (end < 0 || sc >= bs) continue;
     const line = [];
     for (let i = end; i >= 0; i = par.get(i)) line.push(i);
@@ -23234,11 +23249,11 @@ function tramOfferNew(state, foot) {
 function tramWith(state, line) {
   const set = Uint8Array.from(tramSet(state)), list = (state.tram || []).slice();
   for (const i of line) if (!set[i] && state.road[i]) { set[i] = 1; list.push(i); }
-  return tramLinesOf(set, list.sort((a, b) => a - b));
+  return tramLinesOf(set, list.sort((a, b) => a - b), state.trOld);
 }
 // Whether that footprint would then have a stop within a walk.
 function tramWould(state, line, foot) {
-  return tramWith(state, line).lines.some((L) => L.stops.length > 1 && L.tiles.length >= TLN.min && L.stops.some((i) => footDist(foot, tile1(i)) <= TR.tramWalk));
+  return tramWith(state, line).lines.some((L) => L.stops.length > 1 && L.path.length >= tlnMin() && L.stops.some((i) => footDist(foot, tile1(i)) <= TR.tramWalk));
 }
 // One line in numbers (L: of tramLines or tramWith): { tiles, stops, riders, homes, gets: [names], jobs, fares, up, n }.
 function tramSees(state, L) {
@@ -23248,12 +23263,60 @@ function tramSees(state, L) {
     const def = defOf(b);
     if (b.type === 'casita') { if (b.res && near(b, TR.tramWalk)) { riders += b.res; homes++; } continue; }
     if (b.wip) continue;
-    if ((def.kind === 'market' || (def.kind === 'service' && def.gives !== 'light' && def.gives !== 'air')) && near(b, bReach(def))) { const k = def.kind === 'market' ? 'market' : def.gives; if (!seen[k]) gets.push(def.kind === 'market' ? 'a market' : 'a ' + k); seen[k] = 1; }
+    if ((def.kind === 'market' || (def.kind === 'service' && !/^(light|air|power|water)$/.test(def.gives))) && near(b, bReach(def))) { const k = def.kind === 'market' ? 'market' : def.gives; if (!seen[k]) gets.push(def.kind === 'market' ? 'a market' : 'a ' + k); seen[k] = 1; }
     if (def.jobs && b.open !== false && near(b, TR.tramWalk)) jobs += def.jobs;
   }
   const fares = riders * TR.tramFare, up = L.tiles.length * TR.tramUpkeep;
   return { tiles: L.tiles.length, stops: L.stops.length, riders, homes, gets, jobs, fares, up, n: fares - up };
 }
+// A line too short for a tram: where it could go on: { line: [new tiles, from its track on], cost, to: 'line'|'place'|'', gain: a month }, or null.
+// Of the ways to another line, a market or a works, the one that is worth most in three years: what the longer line brings a month
+// more than now (a joined line's own month is not counted as a gain), less its price. No such way: as far as the streets go.
+function tramOn(state, L) {
+  const c = simCache(state), key = 'on' + Math.min(...L.tiles);
+  if (!c.trOff) c.trOff = {};
+  if (key in c.trOff) return c.trOff[key];
+  const own = new Set(L.tiles), T = tramLines(state), set = tramSet(state), par = new Map(), d = new Map(), q = [];
+  // (from its ends first, so that it grows longer rather than sideways)
+  for (const i of L.tiles.slice().sort((a, b) => L.deg(a) - L.deg(b))) { par.set(i, -1); d.set(i, 0); q.push(i); }
+  const takers = state.b.filter((b) => !b.wip && (defOf(b).kind === 'market' || (defOf(b).jobs || 0) >= 12) && !L.tiles.some((i) => footDist(b, tile1(i)) <= TR.tramWalk));
+  const seen = new Set(), way = [];
+  let far = null;
+  for (let h = 0; h < q.length; h++) {
+    const i = q[h], n = d.get(i), join = !own.has(i) && T.comp[i] >= 0;
+    if (n > 0) {
+      const at = join ? ['l' + T.comp[i]] : takers.filter((b) => footDist(b, tile1(i)) <= TR.tramWalk).map((b) => b.id);
+      if (at.some((k) => !seen.has(k)) && L.path.length + n + (join ? T.lines[T.comp[i]].path.length : 0) >= tlnMin()) { at.forEach((k) => seen.add(k)); way.push([i, join ? 'line' : 'place']); }
+      else if (!far && !join && L.path.length + n >= tlnMin()) far = [i, ''];
+    }
+    if (n >= TLN.run || (join && n > 0)) continue;
+    const x = i % MAP_W, y = (i / MAP_W) | 0;
+    for (const [dx, dy] of DIRS4) { if (!inMap(x + dx, y + dy)) continue; const j = tileIdx(x + dx, y + dy); if (state.road[j] && !d.has(j) && !tramWhy(state, x + dx, y + dy)) { d.set(j, n + 1); par.set(j, i); q.push(j); } }
+  }
+  let best = null, bs = -1e9;
+  const n0 = tramSees(state, L).n;
+  const look = ([i, to]) => {
+    const line = [];
+    for (let k = i; !own.has(k); k = par.get(k)) line.push(k);
+    line.reverse();
+    const W = tramWith(state, line), M = W.lines[W.comp[line[0]]];
+    if (M.path.length < tlnMin()) return;
+    const was = new Set(line.filter((k) => set[k]).map((k) => T.comp[k])), cost = tramPlan(state, line).cost;
+    let gain = tramSees(state, M).n - n0;
+    for (const k of was) gain -= tramSees(state, T.lines[k]).n;
+    if (gain * 36 - cost > bs) { bs = gain * 36 - cost; best = { line, cost, to, gain }; }
+  };
+  way.slice(0, 24).forEach(look);
+  if (!best && far) look(far);
+  return (c.trOff[key] = best);
+}
+// The short track of an island saved before the rule (30 Dec 2026): marked once, when it is opened.
+function tramOldMark(s) {
+  if (!Array.isArray(s.trOld)) s.trOld = [].concat(...trackLines(tramSet(s), s.tram || []).lines.filter((L) => L.path.length < TR.tramMin).map((L) => L.tiles)).sort((a, b) => a - b);
+  return s;
+}
+{ const _load = loadGame; loadGame = function () { return tramOldMark(_load.apply(this, arguments)); }; }
+{ const _new = newGame; newGame = function () { const s = _new.apply(this, arguments); s.trOld = []; return s; }; }
 // The line at a tile, or null.
 function tramLineAt(state, i) { const T = tramLines(state), k = T.comp[i]; return k >= 0 ? T.lines[k] : null; }
 // The track of the line at tile i taken up, the street stays: { n } tiles, half of what they cost comes back, as with a road.
@@ -41139,8 +41202,9 @@ const ISO = (() => {
     if ((s.tram || []).length) {
       const T = tramLines(s);
       T.lines.forEach((L, k) => {
-        for (const st of L.stops) { const x = st % MAP_W, y = (st / MAP_W) | 0; out.push({ k: 'stop', x: x + 0.82, y: y + 0.82 }); }
-        if (L.path.length < 2 || (typeof tmvOn === 'function' && tmvOn(s))) return;
+        // (track too short for a tram: no stop signs either)
+        if (L.go) for (const st of L.stops) { const x = st % MAP_W, y = (st / MAP_W) | 0; out.push({ k: 'stop', x: x + 0.82, y: y + 0.82 }); }
+        if (!L.go || L.path.length < 2 || (typeof tmvOn === 'function' && tmvOn(s))) return;
         const len = L.path.length - 1, q = pingpong(t * 1.3 + k * 5, len, 1.5);
         const [x, y, dx, dy] = pathAt(L.path, Math.min(len - 0.001, q.pos)), h = head8(dx * q.dir, dy * q.dir), f = [Math.round(h[0]), Math.round(h[1])];
         out.push({ k: 'tram', x, y, fx: f[0] || (Math.abs(h[0]) > Math.abs(h[1]) ? Math.sign(h[0]) : 0), fy: f[1] || (Math.abs(h[1]) >= Math.abs(h[0]) ? Math.sign(h[1]) : 0) });
@@ -41568,7 +41632,10 @@ const ISO = (() => {
     const see = tram && !plan.bad.length && typeof tlnStroke === 'function' ? tlnStroke(s, ui.stroke) : null;
     if (see) {
       for (const i of see.stops) { const q = P(i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5, 0); uiDraw(R, stopSprite(R), q[0], q[1] - 8); }
-      const sp = labelSprite(R, see.text, see.ok), x = R.w > sp.w + 12 ? clamp(p[0], sp.w / 2 + 6, R.w - sp.w / 2 - 6) : R.w / 2;
+      let sp = labelSprite(R, see.text, see.ok);
+      // (a phone: without the places)
+      if (sp.w > R.w - 12 && see.ok) sp = labelSprite(R, see.short, see.ok);
+      const x = R.w > sp.w + 12 ? clamp(p[0], sp.w / 2 + 6, R.w - sp.w / 2 - 6) : R.w / 2;
       uiDraw(R, sp, x, p[1] - 68);
     }
     uiDraw(R, labelSprite(R, text, !blk && !plan.bad.length && afford), p[0], p[1] - 34);
@@ -68478,7 +68545,7 @@ const TMR_ICON = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d
 // The line to ride: the one through this tile, or with no tile the one with the most stops; null when none stands.
 function tmrLine(s, i) {
   if (TUNE.tramRideOff || !s || !s.tram || !s.tram.length) return null;
-  try { return tramLines(s).lines.filter((l) => l.stops.length > 1 && (i === undefined || l.path.includes(i))).sort((a, b) => b.stops.length - a.stops.length)[0] || null; } catch (e) { return null; }
+  try { return tramLines(s).lines.filter((l) => l.go && l.stops.length > 1 && (i === undefined || l.path.includes(i))).sort((a, b) => b.stops.length - a.stops.length)[0] || null; } catch (e) { return null; }
 }
 function tmrOpen(i) {
   const l = tmrLine(APP.state, i);
@@ -68544,8 +68611,8 @@ function tlnStroke(s, stroke) {
   let see = null;
   if (L) {
     const q = tramSees(s, L), to = tlnGoes(q);
-    see = { stops: L.stops.length > 1 ? L.stops : [], ok: L.path.length >= TLN.min,
-      text: L.path.length < TLN.min ? 'Too short for a tram: draw at least ' + TLN.min + ' tiles' : q.riders ? plural(q.riders, 'rider', 'riders') + ' · ' + (to ? 'to ' + to : 'goes nowhere yet') + ' · ' + fmtSigned(q.n) + ' a month' : 'No homes by its stops yet · ' + fmtSigned(q.n) + ' a month' };
+    see = { short: plural(q.riders, 'rider', 'riders') + ' · ' + fmtSigned(q.n) + ' a month', stops: L.stops.length > 1 ? L.stops : [], ok: L.go,
+      text: !L.go ? 'Too short for a tram: ' + L.path.length + ' of ' + tlnMin() + ' tiles' : q.riders ? plural(q.riders, 'rider', 'riders') + ' · ' + (to ? 'to ' + to : 'goes nowhere yet') + ' · ' + fmtSigned(q.n) + ' a month' : 'No homes by its stops yet · ' + fmtSigned(q.n) + ' a month' };
   }
   APP.tlnKey = key; APP.tlnSee = see;
   return see;
@@ -68553,6 +68620,8 @@ function tlnStroke(s, stroke) {
 // The streets to light for the home she came from, or nothing.
 function tlnLit(s) {
   const f = APP.ui.tramFor;
+  // (a line too short for a tram: the streets where it could go on)
+  if (f && f.on !== undefined) { const L = APP.ui.tool === 'tram' ? tramLineAt(s, f.on) : null, o = L && !L.go ? tramOn(s, L) : null; return o ? o.line : null; }
   if (!f || APP.ui.tool !== 'tram' || tramServes(s, f)) return null;
   return tramDoor(s, f);
 }
@@ -68588,6 +68657,8 @@ function tlnTap(s, sx, sy) {
     if (t.dataset.tool === 'tram' && !t.closest('#bar')) {
       const b = APP.ui.sel ? bById(APP.state, APP.ui.sel) : null, at = t.dataset.at ? t.dataset.at.split(',').map(Number) : null, h = b || (at ? bAt(APP.state, Math.round(at[0]), Math.round(at[1])) : null);
       APP.tlnFrom = h ? { x: h.x, y: h.y, w: h.w, h: h.h } : null;
+      const j = APP.ui.jsel;
+      if (t.closest('#calmCard') && !b && j >= 0 && tramSet(APP.state)[j]) APP.tlnFrom = { x: j % MAP_W, y: (j / MAP_W) | 0, w: 1, h: 1, on: j };
       return;
     }
     if (t.dataset.src === 'x-tln' && t.closest('#calmCard')) {
@@ -68618,9 +68689,10 @@ function tlnTap(s, sx, sy) {
     const L = tramLineAt(s, i);
     if (!L) return m;
     const q = tramSees(s, L), to = tlnGoes(q), ride = (m.btns || []).filter((x) => x.sel === 'x-tmr'), fix = (m.btns || []).filter((x) => x.sel !== 'x-tmr');
-    const line = L.path.length < TLN.min ? 'Too short for a tram: lay it longer' : !q.riders ? 'No homes by its stops' : !to ? 'Its stops are near no shop, service or work' : tlnUp('takes them to ' + to);
-    return Object.assign({}, m, { key: 't' + i, icon: 'tram', name: 'Tram line', nums: [plural(q.stops, 'stop', 'stops'), plural(q.riders, 'rider', 'riders'), { n: q.n }], line, ok: !!(q.riders && to), plain: !(q.riders && to),
-      btns: ride.concat({ sel: 'x-tln', label: 'Remove the track', cls: '' }, fix).slice(0, 3) });
+    const way = L.go ? null : tramOn(s, L), on = way && way.gain > 0 ? way : null;
+    const line = !L.go ? 'Too short for a tram: ' + L.path.length + ' of ' + tlnMin() + ' tiles' + (on ? '' : '. Few people live where it could go on') : !q.riders ? 'No homes by its stops' : !to ? 'Its stops are near no shop, service or work' : tlnUp('takes them to ' + to);
+    return Object.assign({}, m, { key: 't' + i, icon: 'tram', name: 'Tram line', nums: L.go ? [plural(q.stops, 'stop', 'stops'), plural(q.riders, 'rider', 'riders'), { n: q.n }] : [plural(q.tiles, 'tile', 'tiles'), { n: q.n }], line, ok: !!(L.go && q.riders && to), plain: !(L.go && q.riders && to),
+      btns: (on ? [{ tool: 'tram', at: null, label: 'Continue the line · ' + money$(on.cost), cls: 'fixb' }] : ride).concat({ sel: 'x-tln', label: 'Remove the track', cls: '' }, fix).slice(0, 3) });
   };
 }
 
@@ -73273,31 +73345,32 @@ function gaMapNight(K, s, dark, items) {
 }
 
 // ---- src/ui/slowspeed.js
-// Half speed (30 Dec 2026, `nova/slow`). Tomáš: with so many modules the game may flow more slowly. "½×" stands beside 1×; a
-// month then lasts 40 s. Nothing else changes: the game still starts at 1×, and nothing ever slows the clock by itself. On a
-// narrow screen there is no room for one more button: a second tap on 1× gives ½×, the next one 1× again. Off: TUNE.slowOff.
+// The pace is hers (30 Dec 2026, `nova/slow`). Tomáš: with so many modules the game may flow more slowly; "let it always be a
+// choice". "½×" stands beside 1× (a month then lasts 40 s), and the speed she taps is the one the game opens with next time on
+// this device ('isla-nova-speed'). A new player starts at 1×; nothing slows the clock for good by itself. Off: TUNE.slowOff.
 if (TUNE.slowOff === undefined) TUNE.slowOff = false;
+const SPEED_KEY = 'isla-nova-speed';
 {
   const _hi = hudInit;
   hudInit = function () {
     const r = _hi.apply(this, arguments);
     if (TUNE.slowOff) return r;
-    const one = $('ctrl').querySelector('[data-sp="1"]'), b = document.createElement('button'), st = document.createElement('style');
+    const ctrl = $('ctrl'), b = document.createElement('button');
     b.dataset.sp = '0.5'; b.id = 'bHalf'; b.textContent = '½×'; b.setAttribute('aria-label', 'Half speed');
     b.addEventListener('click', () => speedSet(0.5));
-    st.textContent = '@media (max-width: 899px) { #ctrl #bHalf { display: none; } }';
-    document.head.appendChild(st);
-    one.before(b);
-    // (before the button's own listener, which would set 1×)
-    one.addEventListener('click', (e) => { if (b.offsetWidth || !(APP.speed === 1 || (!APP.speed && APP.runSpeed === 0.5))) return; e.stopImmediatePropagation(); speedSet(0.5); }, true);
+    ctrl.querySelector('[data-sp="1"]').before(b);
+    // (only her own taps are kept, not a pause and not what a card or a fight sets for a moment)
+    ctrl.addEventListener('click', (e) => { const t = e.target.closest('[data-sp]'); if (t && +t.dataset.sp > 0) storeSet(SPEED_KEY, t.dataset.sp); });
     return r;
   };
+  let first = true;
   const _ss = speedSet;
   speedSet = function (sp) {
-    const r = _ss.apply(this, arguments), one = $('ctrl').querySelector('[data-sp="1"]'), b = $('bHalf');
+    // the page's own first 1× becomes the speed she chose last
+    if (first && sp === 1 && !TUNE.slowOff) { const k = +storeGet(SPEED_KEY); if ([0.5, 1, 2, 3].includes(k)) sp = k; }
+    first = false;
     if (sp > 0) APP.runSpeed = sp;
-    if (b && one) { const small = !b.offsetWidth, half = small && (sp === 0.5 || (!sp && APP.runSpeed === 0.5)); one.textContent = half ? '½×' : '1×'; if (small && sp === 0.5) one.classList.add('on'); }
-    return r;
+    return _ss.call(this, sp);
   };
 }
 
