@@ -33,7 +33,7 @@ async function keepFiles(files, client) {
   const want = [];
   for (const f of files) { const u = new URL(String(f), scope).href; if (u.indexOf(scope + 'audio/') === 0 && !want.includes(u)) want.push(u); }
   const have = new Set((await c.keys()).map((r) => r.url));
-  for (const u of have) if (u !== page && !want.includes(u)) await c.delete(u);
+  for (const u of have) if (u !== page && !want.includes(u) && u !== scope + 'rally/' && u !== scope + 'airsea/') await c.delete(u);
   let n = want.filter((u) => have.has(u)).length, failed = 0, pageOk = have.has(page);
   const tell = (done) => { try { if (client) client.postMessage({ type: 'kept', n, of: want.length, page: pageOk, failed, done }); } catch (err) { /* the page went away */ } };
   if (!pageOk) {
@@ -62,11 +62,14 @@ self.addEventListener('fetch', (e) => {
   if (req.url.indexOf(scope) !== 0) return;
   const path = req.url.slice(scope.length).split(/[?#]/)[0];
   if (path === '' || path === 'index.html') { e.respondWith(pageServe(req)); return; }
+  // (the rally and the planes and boats, pages of their own: kept once she has opened them with the network)
+  const side = /^(rally|airsea)\/(index\.html)?$/.exec(path);
+  if (side) { e.respondWith(pageServe(req, scope + side[1] + '/')); return; }
   if (path.indexOf('audio/') === 0) e.respondWith(soundServe(req));
 });
 
-async function pageServe(req) {
-  const c = await caches.open(CACHE), key = pageKey();
+async function pageServe(req, at) {
+  const c = await caches.open(CACHE), key = at || pageKey();
   const kept = await c.match(key, { ignoreVary: true });
   const net = fetch(req).then((r) => {
     if (r && r.ok && r.status === 200 && !r.redirected) c.put(key, r.clone()).catch(() => {});
