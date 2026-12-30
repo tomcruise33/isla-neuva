@@ -31324,6 +31324,113 @@ function srTrail(state, trail, to) {
   return out;
 }
 
+// ---------- up a mountain ----------
+// Tomáš, 30 Dec 2026, of a road straight up to the ridge: "a road like that is unreal". Where the finger's way is too
+// steep for a road (more than a cutting and a bank can even out), the stretch is wound up the slope: along it, round a
+// hairpin, back along it, as near the finger's line as the climb allows, or over a lower pass close by. Gentle ground
+// and a way she winds herself stay exactly as drawn. The preview shows it before anything is built.
+// hgt(i): the land's height in tiles, given by whoever draws the island (a tool of the hand; no rule of the sim knows
+// heights). Switch: TUNE.climbOff.
+const CLIMB = { grade: 0.22, slack: 0.4, dig: 0.75, room: 5, box: 8, q: 0.22, leg: 1.15 };
+// How much a way misses the grade by, at every tile: half the gap between the lowest line over the land and the highest
+// line under it (0: the road can lie on the land).
+function srSteep(tiles, hgt) {
+  const n = tiles.length, h = tiles.map(hgt), lo = h.slice(), hi = h.slice(), G = CLIMB.grade;
+  for (let k = 1; k < n; k++) { lo[k] = Math.max(lo[k], lo[k - 1] - G); hi[k] = Math.min(hi[k], hi[k - 1] + G); }
+  for (let k = n - 2; k >= 0; k--) { lo[k] = Math.max(lo[k], lo[k + 1] - G); hi[k] = Math.min(hi[k], hi[k + 1] + G); }
+  return lo.map((v, k) => (v - hi[k]) / 2);
+}
+// The trail with its too steep stretches wound: { tiles, wound (stretches changed), steep (stretches no way was found for) }
+function srClimb(state, trail, hgt) {
+  const out = { tiles: trail, wound: 0, steep: 0 };
+  if (TUNE.climbOff || trail.length < 4) return out;
+  const n = trail.length, e = srSteep(trail, hgt), parts = [];
+  for (let k = 0; k < n; k++) {
+    if (e[k] <= CLIMB.slack) continue;
+    let b = k; while (b + 1 < n && e[b + 1] > CLIMB.slack * 0.4) b++;
+    let a = k; while (a > 0 && e[a - 1] > CLIMB.slack * 0.4) a--;
+    a = Math.max(0, a - CLIMB.room); b = Math.min(n - 1, b + CLIMB.room);
+    const l = parts[parts.length - 1]; if (l && a <= l[1] + 2) l[1] = b; else parts.push([a, b]);
+    k = b;
+  }
+  if (!parts.length) return out;
+  let tiles = [], from = 0;
+  for (const [a, b] of parts) {
+    // (the wound way steps two tiles at a time, so its legs always leave a tile between them: both ends must fit that)
+    let best = null;
+    for (const [i, j] of [[a, b], [a + 1, b], [a + 2, b], [a, b - 1], [a + 1, b - 1], [a + 2, b - 1], [a + 1, b - 2]]) {
+      if (i < from || j - i < 3 || j >= n) continue;
+      const dx = trail[j] % MAP_W - trail[i] % MAP_W, dy = ((trail[j] / MAP_W) | 0) - ((trail[i] / MAP_W) | 0);
+      if (dx & 1 || dy & 1) continue;
+      const w = srWind(state, trail, i, j, hgt);
+      if (w) { best = [i, j, w]; break; }
+    }
+    if (!best) { out.steep++; continue; }
+    tiles = tiles.concat(trail.slice(from, best[0]), best[2]); from = best[1] + 1; out.wound++;
+  }
+  out.tiles = tiles.concat(trail.slice(from));
+  return out;
+}
+// The cheapest way from trail[a] to trail[b] at a grade a road can keep: length, earthworks (the bed's height is part of
+// the search), bends, and distance from the finger's line. null: none.
+function srWind(state, trail, a, b, hgt) {
+  const X = (i) => i % MAP_W, Y = (i) => (i / MAP_W) | 0, A = trail[a], E = trail[b], q = CLIMB.q, seg = trail.slice(a, b + 1);
+  let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+  for (const i of seg) { x0 = Math.min(x0, X(i)); x1 = Math.max(x1, X(i)); y0 = Math.min(y0, Y(i)); y1 = Math.max(y1, Y(i)); }
+  x0 = Math.max(1, x0 - CLIMB.box); y0 = Math.max(1, y0 - CLIMB.box); x1 = Math.min(MAP_W - 2, x1 + CLIMB.box); y1 = Math.min(MAP_H - 2, y1 + CLIMB.box);
+  const W = x1 - x0 + 1, off = new Float32Array(W * (y1 - y0 + 1)).fill(99), hg = new Float32Array(off.length), free = new Uint8Array(off.length);
+  const rest = new Set(trail.slice(0, Math.max(0, a)).concat(trail.slice(b + 1))), mine = new Set(seg);
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const i = tileIdx(x, y), k = (y - y0) * W + x - x0;
+    for (const j of seg) off[k] = Math.min(off[k], Math.hypot(X(j) - x, Y(j) - y));
+    if (off[k] > CLIMB.box) continue;
+    hg[k] = hgt(i);
+    if (i === A || i === E) { free[k] = 1; continue; }
+    const t = state.terrain[i];
+    if (state.road[i] || t === SEA || terrWet(t) || srWhy(state, i)) continue;
+    // not beside another road nor beside the rest of this one (a ladder of crossings), but for its own two ends
+    let by = false;
+    for (const [dx, dy] of DIRS4) { const j = tileIdx(x + dx, y + dy); if (j === A || j === E) continue; if ((state.road[j] && !mine.has(j)) || rest.has(j)) by = true; }
+    free[k] = by ? 0 : 1;
+  }
+  const K = (i) => (Y(i) - y0) * W + X(i) - x0, Z = 64, key = (k, z, d) => (k * Z + z) * 5 + d, zA = Math.round(hgt(A) / q), kE = K(E), hE = hgt(E);
+  const dist = new Map(), par = new Map(), h = [], s0 = key(K(A), zA, 4);
+  dist.set(s0, 0); heapPush(h, 0, s0);
+  const ex = X(E) - x0, ey = Y(E) - y0;
+  for (let it = 0; h.length && it < 60000; it++) {
+    const [f, c] = heapPop(h), d = c % 5, z = Math.floor(c / 5) % Z, k = Math.floor(c / 5 / Z), g = dist.get(c), x = k % W, y = (k / W) | 0;
+    if (f > g + (Math.abs(ex - x) + Math.abs(ey - y)) + 1e-6) continue;
+    if (k === kE) {
+      const nodes = []; for (let p = c; p !== undefined; p = par.get(p)) nodes.push(Math.floor(p / 5 / Z));
+      nodes.reverse();
+      const T = [A]; for (let j = 1; j < nodes.length; j++) { const u = nodes[j - 1], v = nodes[j], m = (u + v) / 2; for (const w of [m, v]) T.push(tileIdx(w % W + x0, ((w / W) | 0) + y0)); }
+      return T;
+    }
+    for (let nd = 0; nd < 4; nd++) {
+      const mx = x + DIRS4[nd][0], my = y + DIRS4[nd][1], nx = mx + DIRS4[nd][0], ny = my + DIRS4[nd][1];
+      if (nx < 0 || ny < 0 || nx >= W || ny > y1 - y0) continue;
+      const km = my * W + mx, kn = ny * W + nx;
+      if (!free[km] || !free[kn]) continue;
+      // never over itself, and two legs side by side no further apart in height than a wall between them can hold
+      let lo = -1e9, hi = 1e9, over = false;
+      for (let p = c, n = 0; p !== undefined && !over; p = par.get(p), n++) {
+        const pk = Math.floor(p / 5 / Z), pz = Math.floor(p / 5) % Z, sx = Math.abs(pk % W - nx), sy = Math.abs(((pk / W) | 0) - ny);
+        if (pk === kn) over = true;
+        if (n > 0 && sx + sy <= 2) { lo = Math.max(lo, pz * q - CLIMB.leg); hi = Math.min(hi, pz * q + CLIMB.leg); }
+      }
+      if (over) continue;
+      for (let dz = -2; dz <= 2; dz++) {
+        const z2 = z + dz; if (z2 < 0 || z2 >= Z || z2 * q < lo || z2 * q > hi) continue;
+        const wn = Math.abs(z2 * q - hg[kn]), wm = Math.abs((z + dz / 2) * q - hg[km]);
+        if (wn > CLIMB.dig || wm > CLIMB.dig + 0.2 || (kn === kE && Math.abs(z2 * q - hE) > 0.3)) continue;
+        const ng = g + 2 + (wn + wm) * 0.9 + (off[km] + off[kn]) * 0.12 + (d < 4 && nd !== d ? 0.35 : 0), c2 = key(kn, z2, nd);
+        if (ng < (dist.has(c2) ? dist.get(c2) : Infinity) - 1e-9) { dist.set(c2, ng); par.set(c2, c); heapPush(h, ng + Math.abs(ex - nx) + Math.abs(ey - ny), c2); }
+      }
+    }
+  }
+  return null;
+}
+
 // ---- src/sim/gardens.js
 // The vertical garden (30 Dec 2026, nova/up-gardens). Tomáš, 30 Dec: the game "must simulate all of life ... from atomic
 // research through building vertical gardens to supplying space". A glass tower in the city that grows food where no
@@ -33421,6 +33528,237 @@ function busTick(s) {
     if (info.bus !== undefined) { s.money += info.refund; busEnd(s, info.bus); return info; }
     return _ra.apply(this, arguments);
   };
+}
+
+// ---- src/sim/offices.js
+// World Offices (30 Dec 2026, `nova/offices`; docs/OFFICES.md). Tomáš, 30 Dec (from Slovak): "do we have super-tall
+// offices for foreign firms? so that we are a hub, now that we shall have the airlines too".
+//
+// THE RULE, in one sentence: a firm from abroad rents a floor where its people can fly in, so every city the island is
+// joined to sends its firms, and more seats a month send more of them.
+//
+// - The tower (`wtower`, 2 x 2, 56 floors, OF.floors offices) is a building of its own: she puts it on free ground, no
+//   home comes down for it. Every let office pays OF.rent a month: the world's money.
+// - The links (ofLinks). A city: the seats really flown to it last month by her own airline (sim/company.js), and half of
+//   the foreign airline's (sim/airport.js: those planes serve other islands as well); one firm for each OF.seats of
+//   them, OF.city at most. A port her own ships really served last month sends one (OF.ports: the far ports no plane of
+//   hers reaches). Nothing flown, nothing sent.
+// - One firm moves in a month, from the city with the most firms waiting. A city whose link is gone keeps its firms for
+//   OF.grace months; then one of them leaves a month. A route ended for a season costs nothing.
+// - The tower itself: a tall house needs a way to get about (a tram stop, a station or a bus stop, as the homes' towers:
+//   docs/QUARTERS.md 5): the builders wait for it. The firms want electric light as well, and half of its staff at
+//   work; while one of these is missing nobody new comes, and after the grace they leave as above.
+// - The other way round: a firm's people fly. Each firm fills OF.fly seats a month on her own planes to its city
+//   (coPull, at most OF.pull of a plane's seats). They need a hotel bed as every visitor does.
+//   It cannot run away: firms come for the seats flown, never for the seats sold.
+// What she has to remember, and nothing nags her about: which city's plane keeps which floors let.
+//
+// Money (docs/MONEY.md): on the building's own number (bNumber: exports), one line on the money card (`ofRent`, the world's).
+// State: b.of = { city: firms } on a tower; state.of = { v: 1, gone: { city: months without its link } }. An island without
+// a tower is the island of before, to the byte (tests/offices.js 1). Kill switch: TUNE.officesOff.
+TUNE.officesOff = false;
+const OF = {
+  floors: 12,           // offices in a tower (four storeys each)
+  rent: 1200,           // $ a let office a month
+  seats: 60, city: 4,   // seats flown a month for one firm; the most one city sends
+  foreign: 0.5,         // the share of a foreign airline's seats that counts
+  grace: 6,             // months a firm waits for its link to come back
+  fly: 6, pull: 0.2,    // seats a firm's people take a month; the most of a plane they fill
+  gap: 3,               // tiles to another tall house
+  ports: ['orleans', 'hamburg', 'liverpool', 'yokohama'],
+  // the foreign airlines' routes (sim/airport.js AP_ROUTES), by the city they join
+  routes: { aero: 'havana', pala: 'miami', clip: 'miami', jet: 'newyork' },
+};
+// The firms (all invented), in the order a city sends them.
+const OF_FIRMS = {
+  havana: ['Casa Almendra', 'Radio Tocororo', 'Tejidos Marabú', 'Seguros La Ceiba'],
+  miami: ['Sunward Holidays', 'Coral Key Travel', 'Tidewell Marine', 'Pelican Land Co.'],
+  merida: ['Henequén Uxmal', 'Banco del Mayab', 'Cordeles Itzá', 'Editorial Cenote'],
+  newyork: ['Halden & Reeve', 'Eastline Press', 'Marlowe Insurance', 'Kestrel Pictures'],
+  madrid: ['Alcázar y Lobo', 'Editorial Cierzo', 'Banca Manzanares', 'Motores Garza'],
+  orleans: ['Bayou Grain Exchange'], hamburg: ['Kontor Elbwind'], liverpool: ['Mersey Lamp & Wire'], yokohama: ['Hayabusa Optics'],
+};
+BUILDINGS.wtower = { name: 'World Offices', short: 'Offices', kind: 'service', w: 2, h: 2, cost: 240000, jobs: 80, stage: 5, year: 1965, gives: 'offices',
+  project: 14, upkeep: 0.005, icon: 'tower', art: 'civic', color: '#2f8791', group: 'services' };
+PROJECT_FX.offices = { happy: 0, text: 'firms from the cities you fly to rent its floors' };
+if (typeof FAM_DO !== 'undefined') FAM_DO.wtower = 'works at the World Offices';
+moneyKey('ofRent', { label: 'Offices: rent of foreign firms', side: 'world' });
+
+// (a test's sim may leave the companies out: no cities, no offices)
+function ofOn() { return !TUNE.officesOff && typeof CO_CITIES !== 'undefined'; }
+function ofTowers(state) { return state.b.filter((b) => b.type === 'wtower'); }
+function ofName(c) { const D = CO_CITIES[c] || CO_PORTS[c]; return D ? D.name : c; }
+function ofLet(b) { let n = 0; for (const c in (b && b.of) || {}) n += b.of[c]; return n; }
+function ofHave(state, c) { let n = 0; for (const b of ofTowers(state)) n += (b.of && b.of[c]) || 0; return n; }
+// The first n names a city sends.
+function ofFirms(c, n) { return (OF_FIRMS[c] || []).slice(0, n); }
+
+// ---------- the links ----------
+// Last month's seats, by city: { city: { own, foreign } } and the ports served: { port: loads }.
+function ofLinks(state) {
+  const o = { seats: {}, ports: {} }, at = (c) => o.seats[c] || (o.seats[c] = { own: 0, foreign: 0 });
+  const A = coOf(state, 'air'), S = coOf(state, 'sea'), L = A && A.last;
+  // (a book older than last month's is no link)
+  if (L && L.m >= state.month - 1) for (const id in L.units) { const u = L.units[id]; if (u.to && u.seats) at(u.to).own += u.seats; }
+  if (typeof apFields === 'function' && state.air) for (const b of apFields(state)) {
+    const F = state.air[b.id], M = F && apMonthDone(F, state);
+    for (const rk in (M && M.by) || {}) { const c = OF.routes[rk], q = M.by[rk]; if (c && q.flights) at(c).foreign += (q.came || 0) + (q.off || 0); }
+  }
+  const T = S && S.last;
+  if (T && T.m >= state.month - 1) for (const id in T.units) { const u = T.units[id]; if (OF.ports.includes(u.to) && u.loads > 0) o.ports[u.to] = (o.ports[u.to] || 0) + u.loads; }
+  return o;
+}
+function ofOfSeats(own, foreign) { return Math.min(OF.city, Math.floor((own + foreign * OF.foreign) / OF.seats)); }
+// How many firms each city would keep here now: { city: n } (only those above nought).
+function ofWant(state, links) {
+  const L = links || ofLinks(state), o = {};
+  for (const c in L.seats) { const n = ofOfSeats(L.seats[c].own, L.seats[c].foreign); if (n) o[c] = n; }
+  for (const p in L.ports) o[p] = 1;
+  return o;
+}
+
+// ---------- the tower ----------
+function ofServed(state, foot) { return vtTransit(state, foot) || busServes(state, foot); }
+// What keeps firms away from tower b: '' | 'wip' | 'transit' | 'shut' | 'staff' | 'power'.
+function ofLack(state, b) {
+  if (!ofServed(state, b)) return 'transit';
+  if (b.wip) return 'wip';
+  if (!b.open || b.strike) return 'shut';
+  if (b.workers < defOf(b).jobs / 2) return 'staff';
+  if (!projectOn(state, 'power')) return 'power';
+  return '';
+}
+// Its rent this month: a tower short of staff collects less.
+function ofRentOf(b) { return !ofOn() || b.wip || !b.open || b.strike ? 0 : Math.round(ofLet(b) * OF.rent * Math.min(1, b.workers / defOf(b).jobs)); }
+// The month: who comes, who leaves. (After the payday, so a firm pays from its first whole month.)
+function ofMonth(state) {
+  const T = ofTowers(state);
+  if (!ofOn() || !T.length) return;
+  const O = state.of || (state.of = { v: 1, gone: {} }), want = ofWant(state), lack = {}, name = (c, k) => (OF_FIRMS[c] || [])[k] || 'A firm';
+  let out = false;
+  for (const b of T) { if (!b.of) b.of = {}; lack[b.id] = ofLack(state, b); }
+  // a tower nobody can work in: all its firms lose patience together, one of them a month
+  for (const b of T) {
+    const bad = lack[b.id] && lack[b.id] !== 'wip' && ofLet(b);
+    b.ofBad = bad ? (b.ofBad || 0) + 1 : 0;
+    if (!b.ofBad) { delete b.ofBad; continue; }
+    if (b.ofBad > OF.grace) { const c = Object.keys(b.of).sort((x, y) => b.of[y] - b.of[x] || (x < y ? -1 : 1))[0]; ofGo(state, b, c, name(c, ofHave(state, c) - 1), lack[b.id]); out = true; }
+  }
+  // a city that lost its link
+  for (const c of Object.keys(OF_FIRMS)) {
+    const have = ofHave(state, c);
+    if (have <= (want[c] || 0)) { delete O.gone[c]; continue; }
+    O.gone[c] = (O.gone[c] || 0) + 1;
+    if (O.gone[c] > OF.grace) { ofGo(state, T.filter((b) => b.of[c]).pop(), c, name(c, have - 1), 'link'); out = true; }
+  }
+  // one new firm a month, to the first tower with a free office
+  const home = !out && T.find((b) => !lack[b.id] && ofLet(b) < OF.floors);
+  if (!home) return;
+  const c = Object.keys(want).filter((k) => want[k] > ofHave(state, k)).sort((x, y) => (want[y] - ofHave(state, y)) - (want[x] - ofHave(state, x)) || (x < y ? -1 : 1))[0];
+  if (!c) return;
+  const firm = name(c, ofHave(state, c));
+  home.of[c] = (home.of[c] || 0) + 1;
+  state.ver++;
+  simLog(state, firm + ' of ' + ofName(c) + ' takes an office in the World Offices (' + ofLet(home) + ' of ' + OF.floors + ' let).', [home.x + 1, home.y + 1]);
+}
+function ofGo(state, b, c, firm, why) {
+  b.of[c]--;
+  if (!b.of[c]) delete b.of[c];
+  state.ver++;
+  simLog(state, firm + ' of ' + ofName(c) + ' gave up its office: ' + ({ link: 'too few seats fly there', transit: 'nobody can get to the tower', shut: 'the tower is shut', staff: 'the tower has no staff', power: 'no electric light' })[why] + '.', [b.x + 1, b.y + 1]);
+}
+
+// ---------- what the screens read ----------
+// { let, free, rent, lack, rows: [{ c, name, n, want, own, foreign, port, gone, firms }], waiting }: the cities with firms here or on the way.
+function ofView(state, b) {
+  const L = ofLinks(state), want = ofWant(state, L), O = state.of || { gone: {} }, rows = [];
+  for (const c of Object.keys(OF_FIRMS)) {
+    const all = ofHave(state, c), n = (b.of && b.of[c]) || 0, w = want[c] || 0, q = L.seats[c];
+    if (!all && !w && !q) continue;
+    rows.push({ c, name: ofName(c), n, all, want: w, own: q ? q.own : 0, foreign: q ? q.foreign : 0, port: !!L.ports[c], leave: O.gone[c] ? Math.max(0, OF.grace + 1 - O.gone[c]) : 0, firms: ofFirms(c, all) });
+  }
+  rows.sort((x, y) => y.n - x.n || y.want - x.want || (x.c < y.c ? -1 : 1));
+  return { let: ofLet(b), free: OF.floors - ofLet(b), rent: ofRentOf(b), lack: ofLack(state, b), rows, waiting: rows.reduce((a, r) => a + Math.max(0, r.want - r.all), 0) };
+}
+// The cities of this year that could still send firms, those that send the fewest first.
+function ofUnjoined(state) { const w = ofWant(state); return coDests(state, 'air').filter((c) => (w[c] || 0) < OF.city).sort((a, b) => (w[a] || 0) - (w[b] || 0)); }
+// The firms one more plane of kind k (or the unit id moved there) would bring from a city, beside today's: a whole number.
+function ofMore(state, k, to, id) {
+  const L = ofLinks(state), q = L.seats[to] || { own: 0, foreign: 0 }, u = id && coUnit(state, 'air', id), d = CO_PLANES[k];
+  if (!d || !CO_CITIES[to]) return 0;
+  const add = (u && u.to === to ? 0 : d.seats * coTrips('air', k, to));
+  return ofOfSeats(q.own + add, q.foreign) - ofOfSeats(q.own, q.foreign);
+}
+
+{
+  const _cp = canPlace;
+  canPlace = function (state, type, x, y) {
+    if (type !== 'wtower') return _cp.apply(this, arguments);
+    if (!ofOn()) return 'Not on this island';
+    const why = _cp.apply(this, arguments);
+    if (why || x === undefined) return why;
+    const f = { x, y, w: 2, h: 2 };
+    return state.b.some((b) => (b.type === 'wtower' || (b.type === 'casita' && (b.level >= 10 || (b.qt && b.qt.site)))) && footDist(b, f) < OF.gap) ? 'Too close to the other tall house: both need light and air' : '';
+  };
+  const _bn = bNumber;
+  bNumber = function (state, b) {
+    const x = _bn.apply(this, arguments);
+    if (b && b.type === 'wtower') { const v = ofRentOf(b); if (v) { x.exports += v; x.n += v; x.of = v; } }
+    return x;
+  };
+  const _bf = bForecast;
+  bForecast = function (state, type) { const n = _bf.apply(this, arguments); return type === 'wtower' && ofOn() ? n + ofFill(state) * OF.rent : n; };
+  // the builders wait until people can get there
+  const _lt = leversTick;
+  leversTick = function (state) {
+    for (const b of state.b) if (b.type === 'wtower' && b.wip && !ofServed(state, b)) b.wip++;
+    return _lt.apply(this, arguments);
+  };
+  const _me = monthEnd;
+  monthEnd = function (state) { const r = _me.apply(this, arguments); ofMonth(state); return r; };
+  // the firms' people on her planes
+  if (typeof coPull === 'function') {
+    const _pl = coPull;
+    coPull = function (state, C, to) {
+      const p = _pl.apply(this, arguments), n = ofOn() && state.of ? ofHave(state, to) : 0;
+      if (!n) return p;
+      let seats = 0;
+      for (const f of C.fleet) if (f.to === to && !f.laid) seats += CO_PLANES[f.k].seats * coTrips('air', f.k, to);
+      return Math.max(p, Math.min(0.95, p + Math.min(OF.pull, n * OF.fly / Math.max(OF.seats, seats))));
+    };
+  }
+  // a line of its own on the money card, out of what sim/money.js counts as the visitors'
+  const _ms = moneySources;
+  moneySources = function (state) {
+    const o = _ms.apply(this, arguments);
+    if (!o) return o;
+    let v = 0; const ids = [];
+    for (const b of state.b) if (b.type === 'wtower' && b.last && b.last.m === o.month && b.last.exports > 0) { v += b.last.exports; ids.push(b.id); }
+    if (!v) return o;
+    const i = o.income.findIndex((l) => l.key === 'visitors');
+    if (i >= 0) { o.income[i].n -= v; if (o.income[i].n <= MONEY_REST) o.income.splice(i, 1); }
+    o.income.push({ key: 'ofRent', label: MONEY_KEYS.ofRent.label, n: v, ids });
+    return o;
+  };
+}
+// The offices a new tower would fill with today's links (what the other towers have not let already).
+function ofFill(state) {
+  const w = ofWant(state);
+  let n = 0;
+  for (const c in w) n += Math.max(0, w[c] - ofHave(state, c));
+  return Math.min(OF.floors, n);
+}
+// One of the big plans (sim/ventures.js): what she paid and what came back. No world interest of its own: its interest is
+// her planes.
+if (typeof WI !== 'undefined' && typeof CO_CITIES !== 'undefined') {
+  WI.offices = { type: 'wtower', name: 'World Offices', lo: 1, hi: 1 };
+  WI.ids.push('offices');
+  const _we = wiEst;
+  wiEst = function (state, id) { return id === 'offices' ? bForecast(state, 'wtower') : _we.apply(this, arguments); };
+  const _wb = wiBranch;
+  wiBranch = function (key) { return key === 'ofRent' ? 'offices' : _wb.apply(this, arguments); };
+  const _wn = wiWhyNot;
+  wiWhyNot = function (state, id) { return id === 'offices' && !ofOn() ? 'Not on this island' : _wn.apply(this, arguments); };
 }
 
 // ---- src/render/icons.js
@@ -37034,6 +37372,77 @@ const ISO = (() => {
     if (riv) { const bed = blurF(fieldOf(s, (t, x, y) => t === WATER && riv[tileIdx(x, y)] >= 0), 2, 2).v; for (let k = 0; k < w.length; k++) if (bed[k] > 0.02 && w[k] > 0) w[k] = Math.max(0, w[k] - bed[k] * 0.9 * clamp(w[k] / 1.2, 0, 1)); }
     return relLimit(f);
   }
+  // Earthworks. A road does not lie on the land like a ribbon: it keeps a grade it can be driven at, through a cutting
+  // where the land rises over it and on a bank where it falls away, and its bed is level across. Worked out from the
+  // tiles and their line (srGeo) for every road there is; nothing is saved and no tile moves.
+  const RW1 = { grade: 0.24, dig: 1.1, half: 0.43, side: 0.93 };
+  function relRoadLines(s, B) {
+    const geo = typeof srGeo === 'function' ? srGeo(s) : null, on = new Map(), P9 = (i) => { const q = geo && geo.get(i); return q ? q : null; };
+    const dry = (i) => s.road[i] && s.terrain[i] !== WATER && s.terrain[i] !== SEA;
+    for (let i = 0; i < s.road.length; i++) if (dry(i)) { const q = P9(i), m = q ? q.pts[q.pts.length >> 1] : [i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5]; on.set(i, { q, m, h: relAt(B, m[0], m[1]) }); }
+    // only roads that touch the high land, and what runs on from them
+    const near = [], seen = new Set();
+    for (const [i, o] of on) if (o.h > 0.04) { near.push(i); seen.add(i); }
+    for (let k = 0, far = new Map(near.map((i) => [i, 0])); k < near.length; k++) { const d = far.get(near[k]); if (d >= 8) continue; for (const j of srNb(s.road, near[k])) if (on.has(j) && !seen.has(j)) { seen.add(j); far.set(j, d + 1); near.push(j); } }
+    return { on, near };
+  }
+  function relRoads(s, f, L) {
+    const { on, near } = L, lo = new Map(), hi = new Map(), z = new Map(), nearS = new Set(near), G = RW1.grade, nb = new Map();
+    if (!near.length) return false;
+    for (const i of near) { const o = on.get(i), h = relAt(f, o.m[0], o.m[1]); o.h = h; lo.set(i, h); hi.set(i, h); nb.set(i, srNb(s.road, i).filter((j) => nearS.has(j) && (o.q ? j === o.q.a || j === o.q.b : true))); }
+    // the lowest line above the land and the highest below it at that grade; the bed runs half way between, so what the
+    // cuttings give the banks take
+    const run = (M, up) => { const q = near.slice(); for (let k = 0; k < q.length && k < 60000; k++) { const v = M.get(q[k]); for (const j of nb.get(q[k])) { if (!M.has(j)) continue; const w = up ? v - G : v + G; if (up ? w > M.get(j) + 1e-4 : w < M.get(j) - 1e-4) { M.set(j, w); q.push(j); } } } };
+    run(lo, true); run(hi, false);
+    for (const i of near) z.set(i, (lo.get(i) + hi.get(i)) / 2);
+    // a road's open end, and its last tile before a bridge, meet the land as it is
+    const ends = near.filter((i) => srNb(s.road, i).length < 2 || srNb(s.road, i).some((j) => !on.has(j)));
+    { const far = new Map(ends.map((i) => [i, 0])), src = new Map(ends.map((i) => [i, on.get(i).h])), q = ends.slice(); for (let k = 0; k < q.length; k++) { const i = q[k], d = far.get(i), h = src.get(i); z.set(i, clamp(z.get(i), h - G * d, h + G * d)); if (d < 6) for (const j of nb.get(i)) if (!far.has(j)) { far.set(j, d + 1); src.set(j, h); q.push(j); } } }
+    for (const i of near) z.set(i, clamp(z.get(i), on.get(i).h - RW1.dig, on.get(i).h + RW1.dig));
+    for (let it = 0; it < 4; it++) { const o = new Map(z); for (const i of near) { const n = nb.get(i); if (n.length === 2 && o.has(n[0]) && o.has(n[1])) z.set(i, o.get(i) * 0.5 + (o.get(n[0]) + o.get(n[1])) * 0.25); } }
+    const at = (i) => (z.has(i) ? z.get(i) : relAt(f, i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5));
+    // samples of the bed: [x, y, height]
+    const pts = [];
+    for (const i of near) {
+      const o = on.get(i), zi = z.get(i);
+      if (o.q) { const a = (at(o.q.a) + zi) / 2, b = (at(o.q.b) + zi) / 2, n = o.q.pts.length - 1; o.q.pts.forEach((p, k) => { const t = k / n; pts.push([p[0], p[1], t < 0.5 ? a + (zi - a) * t * 2 : zi + (b - zi) * (t * 2 - 1)]); }); }
+      else { pts.push([o.m[0], o.m[1], zi]); for (const j of srNb(s.road, i)) { const b = (at(j) + zi) / 2, dx = (j % MAP_W) - (i % MAP_W), dy = ((j / MAP_W) | 0) - ((i / MAP_W) | 0); for (const t of [0.25, 0.5]) pts.push([o.m[0] + dx * t, o.m[1] + dy * t, zi + (b - zi) * t * 2]); } }
+    }
+    const N = f.N, cells = new Map();
+    for (const [x, y, h] of pts) {
+      const r = RW1.half + 1.7;
+      for (let j = Math.max(0, Math.floor((y - r + PAD) * RES)); j <= Math.min(f.M - 1, Math.ceil((y + r + PAD) * RES)); j++) for (let i = Math.max(0, Math.floor((x - r + PAD) * RES)); i <= Math.min(N - 1, Math.ceil((x + r + PAD) * RES)); i++) {
+        const d = Math.hypot((i + 0.5) / RES - PAD - x, (j + 0.5) / RES - PAD - y); if (d > r) continue;
+        const k = j * N + i, e = Math.max(0, d - RW1.half) * RW1.side; let c = cells.get(k);
+        if (!c) cells.set(k, (c = [9, 0, -9, 99]));
+        if (d < c[0]) { c[0] = d; c[1] = h; }
+        if (h - e > c[2]) c[2] = h - e;
+        if (h + e < c[3]) c[3] = h + e;
+      }
+    }
+    for (const [k, c] of cells) f.v[k] = c[0] <= RW1.half + 0.06 ? c[1] : c[2] > c[3] ? (c[2] + c[3]) / 2 : clamp(f.v[k], c[2], c[3]);
+    // (how near the bed a spot is: the worked faces end a step from it, further off the land has grown over)
+    f.near = cells;
+    return true;
+  }
+  // The faces of the earthworks: cut rock above the road, a bank or a dry-stone wall below it, drawn in courses that lie
+  // level (lines of equal height).
+  function relDigPaint(R, s, g) {
+    const f = R.rel; if (!f.dig) return;
+    if (!f.digP) {
+      const { N, M } = f, neg = { N, M, v: f.digN.map((v) => -v) }, pos = { N, M, v: f.digN };
+      let top = 0; for (let k = 0; k < f.v.length; k++) if (Math.abs(f.digN[k]) > 0.08 && f.v[k] > top) top = f.v[k];
+      const crs = []; for (let z = 0.2; z < top; z += 0.24) crs.push(pathOf(contour(f, z)));
+      f.digP = { cut: pathOf(contour(pos, 0.13)), deep: pathOf(contour(pos, 0.45)), fill: pathOf(contour(neg, 0.13)), wall: pathOf(contour(neg, 0.34)), crs };
+    }
+    const p = f.digP;
+    g.save(); g.lineJoin = 'round';
+    g.fillStyle = 'rgba(178,146,104,.92)'; g.fill(p.cut, 'evenodd'); g.fillStyle = '#c9b08a'; g.fill(p.deep, 'evenodd');
+    g.fillStyle = 'rgba(158,164,98,.95)'; g.fill(p.fill, 'evenodd'); g.fillStyle = '#ab9d80'; g.fill(p.wall, 'evenodd');
+    g.lineWidth = 0.04; g.strokeStyle = 'rgba(74,52,36,.5)'; g.stroke(p.cut); g.stroke(p.wall); g.strokeStyle = 'rgba(84,96,50,.4)'; g.stroke(p.fill);
+    for (const q of [p.deep, p.wall]) { g.save(); g.clip(q, 'evenodd'); g.lineWidth = 0.035; g.strokeStyle = 'rgba(82,62,46,.5)'; for (const c of p.crs) g.stroke(c); g.restore(); }
+    g.restore();
+  }
   // Every building on high land gets a level terrace, eased into the slope round it.
   function relUpdate(R, s) {
     R.gridT = s.terrain;
@@ -37045,7 +37454,9 @@ const ISO = (() => {
     R.relVer = vk;
     const B = R.relB, pads = [];
     for (const b of s.b) { const h = relAt(B, b.x + b.w / 2, b.y + b.h / 2); if (h > 0.03) pads.push([b.x, b.y, b.w, b.h, h]); }
-    const key = bk + '|' + pads.map((q) => q.slice(0, 4).join(',')).join(';');
+    const rl = typeof srNb === 'function' && !TUNE.earthOff ? relRoadLines(s, B) : null; let rh = 0;
+    if (rl) for (const i of rl.near) { const q = rl.on.get(i).q; rh = (Math.imul(rh, 31) + i * 7 + (q ? srCode(q) : 1)) | 0; }
+    const key = bk + '|' + pads.map((q) => q.slice(0, 4).join(',')).join(';') + '|' + rh;
     if (key === R.relKey) { REL = R.rel; return; }
     const f = { N: B.N, M: B.M, v: Float32Array.from(B.v), wet: B.wet, shades: [], rock: null };
     for (const [x, y, w, h, z] of pads) {
@@ -37057,6 +37468,7 @@ const ISO = (() => {
       }
     }
     relLimit(f);
+    if (rl && rl.near.length) { const was = Float32Array.from(f.v); if (relRoads(s, f, rl)) { relLimit(f); f.dig = was; for (let k = 0; k < was.length; k++) was[k] -= f.v[k]; const n1 = f.near; f.near = null; f.digN = was.map((v, k) => { if (!v) return 0; const c = n1.get(k); return c ? v * clamp((1.45 - c[0]) / 0.45, 0, 1) : 0; }); } }
     let mx = 0; for (let k = 0; k < f.v.length; k++) if (f.v[k] > mx) mx = f.v[k];
     f.max = mx; f.id = ++RELID;
     // only the chunks whose land changed are painted again
@@ -37692,7 +38104,8 @@ const ISO = (() => {
     const SRG = typeof srGeo === 'function' ? srGeo(s) : null;
     const rd = roadGeom((x, y) => isRoad(s, x, y) && !(gOff && gOff.has(tileIdx(x, y))), rx0, ry0, rx1, ry1, SRG);
     // country roads (ui/highroad_ui.js): walls, causeways and stone bridges under the road, guard stones and flowers beside it
-    const srL = SRG ? srTiles(s, rx0, ry0, rx1, ry1) : null, srV = srL && { world, scr, SX, SY, k: Sb, top: TOP };
+    const srL = SRG ? srTiles(s, rx0, ry0, rx1, ry1) : null, srV = srL && { world, scr, SX, SY, k: Sb, top: TOP, h: REL1 ? (x, y) => relAt(R.rel, x, y) : null };
+    if (REL1) { relDigPaint(R, s, g); world(); }
     if (srL) { srUnder(g, s, srL, srV); world(); }
     if (rd.n) roadsStroke(g, rd);
     const pv = pavedGeom((x, y) => inMap(x, y) && s.road[tileIdx(x, y)] >= 2 && !(gOff && gOff.has(tileIdx(x, y))), rx0, ry0, rx1, ry1, SRG);
@@ -40764,7 +41177,8 @@ const ISO = (() => {
           const a0 = (b.open === false ? 0.6 : 1) * xa;
           sprDraw(R, bSprite(R, s, b), p[0], p[1], a0 < 1 ? a0 : undefined);
           if (b.build && !(b.qt && b.qt.site)) sprDraw(R, sprite(R, 'scaf|' + (b.level || 1), [1, 1], 2.4, () => paintScaffold(b.level || 1)), p[0], p[1], xa < 1 ? xa : undefined);
-          if (b.wip) sprDraw(R, sprite(R, 'pscaf|' + vw + 'x' + vh, [vw, vh], 2.8, () => paintProjectScaffold(vw, vh)), p[0], p[1], xa < 1 ? xa : undefined);
+          // the office tower rises with its own crane on top; the low scaffolding is for its bare lot only
+          if (b.wip && !(b.type === 'wtower' && projectDone(b) >= 1 / 6)) sprDraw(R, sprite(R, 'pscaf|' + vw + 'x' + vh, [vw, vh], 2.8, () => paintProjectScaffold(vw, vh)), p[0], p[1], xa < 1 ? xa : undefined);
           for (const [good, n, lx, ly] of pileSpots(s, b, R.rot)) { const q = PV(ob.u0 + lx, ob.v0 + ly, 0); sprDraw(R, pileSprite(R, good, Math.min(12, n)), q[0], q[1], xa < 1 ? xa : undefined); }
           if (smokeOf(def) && b.open && b.workers > 0 && !b.blocked) smoke.push(ob);
         } else sprDraw(R, objSprite(R, s, ob, now), p[0], p[1], xa < 1 ? xa : undefined);
@@ -41468,7 +41882,7 @@ const ISO = (() => {
         for (const j of L.joins || []) { const q = P(j[0], j[1], 0); circ(q[0], q[1], 7.5, 'rgba(46,154,90,.9)', '#fffaf0', 2.2); seg([q[0] - 3.5, q[1]], [q[0] + 3.5, q[1]], '#fffaf0', 2); seg([q[0], q[1] - 3.5], [q[0], q[1] + 3.5], '#fffaf0', 2); }
       }
       // C1 (calm): the price alone by the finger, no words; a tile in the way red with no reason
-      if (calm) text = plan.add.length ? '$' + plan.cost.toLocaleString('en-US') : '';
+      if (calm) text = plan.add.length ? '$' + plan.cost.toLocaleString('en-US') + (plan.country && ui.srWound && !plan.bad.length ? (ui.srWound.wound ? ' · hairpins' : ui.srWound.steep ? ' · very steep' : '') : '') : '';
       // block 4: the stroke stops at whatever is in the way; its tile is drawn red with the reason
       const blk = ui.strokeBlock;
       if (blk) {
@@ -43699,6 +44113,8 @@ const ISO = (() => {
     const _dw = dayWins; dayWins = function (R, s, b, vw, vh) { const k = atomKind(bDef(b)); if (!k) return _dw.apply(this, arguments); const o = atomWins(k, vw, vh); return bFaceV(s, b, R.rot || 0) < 2 ? o : o.filter((q) => q[3] !== vw >= vh); };   // (the back: no door-side lights)
   }
   // the land's height in tiles at a spot, as drawn (0 from above and with the relief off)
+  // the same before any road or terrace was dug (what a new road is planned over)
+  function ground(R, x, y) { return R.relB && R.rel ? relAt(R.relB, x, y) : 0; }
   function height(R, x, y) { return R.rel && !R.top ? relAt(R.rel, x, y) : 0; }
   // ---------- stills: the game's own drawings for the cards (ui/picturecards.js) ----------
   // One thing painted off the map into a canvas of its own: q.b a building (placed, or a plain { type, x, y }), q.good a
@@ -43821,7 +44237,24 @@ const ISO = (() => {
       return k === 'tower' || k === 'rise' || k === 'site' || bFaceV(s, b, R.rot || 0) < 2 ? o : o.filter((q) => q[2] > 0.9 || q[3] !== (vw >= vh && !tx));
     };
   }
-  return { create, draw, toScreen, toTile, height, pick, pickAll, mem, trim, reset, still };
+  // World Offices (render/offices_art.js, sim/offices.js): like the homes' tower it has four fronts and no back; while it is
+  // built it stands as high as the work has come.
+  if (typeof officesArt === 'function') {
+    const is = (b) => !!b && b.type === 'wtower', opt = (b) => ({ step: b.wip ? Math.min(5, Math.floor(6 * projectDone(b))) : 6, n: ofLet(b) });
+    const kit = () => Object.assign(palKit(), { win, drum, dome, flatRoof, gableX, royalPalm, faceText, fp, fpo, hull, h2, lt, rgba, hw: () => hw });
+    const _sp = bSpriteOf0; bSpriteOf0 = function (R, s, b) {
+      if (!is(b)) return _sp.apply(this, arguments);
+      const o = opt(b);
+      return sprite(R, 'wtower|' + o.step + '|' + o.n, [2, 2], bHeight(b) + 0.35, () => officesArt(kit(), o));
+    };
+    const _bk = bBK; bBK = function (s, b) { return is(b) ? null : _bk.apply(this, arguments); };
+    const _so = smokeOf; smokeOf = function (def) { return def.gives !== 'offices' && _so.apply(this, arguments); };
+    const _bh = bHeight; bHeight = function (b) { return is(b) ? ofHeights(opt(b))[0] * vtK() : _bh.apply(this, arguments); };
+    const _pk = pickHeight; pickHeight = function (b) { return is(b) ? ofHeights(opt(b))[1] * vtK() : _pk.apply(this, arguments); };
+    const _bz = bubbleZ; bubbleZ = function (b) { return is(b) ? ofHeights(opt(b))[2] * vtK() : _bz.apply(this, arguments); };
+    const _dw = dayWins; dayWins = function (R, s, b) { return is(b) ? ofWins(Object.assign(opt(b), { top: TOP })) : _dw.apply(this, arguments); };
+  }
+  return { create, draw, toScreen, toTile, height, ground, pick, pickAll, mem, trim, reset, still };
 })();
 
 // ---- src/render/atom_art.js
@@ -44913,6 +45346,108 @@ function qtSiteArt(K, o) {
   const f = { o: [0.06, D - 0.07, 0], a: [1, 0] }; for (let s = 0; s < W - 0.7; s += 0.2) poly(K.fq(f, s, s + 0.19, 0, 0.17), qtTone(K, Math.round(s * 5) % 2 ? '#f4ecd9' : QT_TEAL, true), K.INK, 0.5 * S);
 }
 
+// ---- src/render/offices_art.js
+// World Offices (sim/offices.js, docs/OFFICES.md), 2 x 2: two blades of glass side by side, as a pair of wings stood on end, the back one
+// higher. White fins keep the sun off the glass; every four storeys an open floor with trees lets the storm wind through. Each band
+// between two of them is an office: let, its blinds are drawn in the firm's colour and it is lit in the evening; empty, it is grey.
+// Each office is a little narrower than the one below it, on one side only: the two blades have the curve of a sail.
+// The flags on the plaza are the firms. Drawn with the island's own pen (K, render/iso.js) and the parts of quarters_art.js.
+const OFA = { z0: 0.62, band: 0.92, x: 0.26, w: 1.48, d: 0.56, ya: 0.3, yb: 0.98, na: 12, nb: 9, tip: 1.25 };
+const OF_HUES = ['#e4694b', '#f0b84a', '#2e9a91', '#f3e3bd', '#c65b7c', '#6fa8c9'];
+const OF_TOP = OFA.z0 + OFA.na * OFA.band + OFA.tip + 1.05;
+function ofHeights(o) { return o && o.step < 6 ? [ofStepZ(o.step) + 1.7, 2.2, Math.max(2.9, ofStepZ(o.step) + 1)] : [OF_TOP + 0.1, 8.4, OF_TOP - 0.4]; }
+// how high it stands at building step 0..5 (6: finished)
+function ofBands(step) { return step >= 6 ? OFA.na : Math.round(step * OFA.na / 6); }
+function ofStepZ(step) { return step ? OFA.z0 + ofBands(step) * OFA.band : 0.3; }
+
+// how far band k of n stands in from the blade's near end
+function ofIn(k, n) { return OFA.w * 0.56 * Math.pow(k / n, 2.1); }
+function ofBlade(K, y, n, all, o, tip) {
+  const { S, fq, fp, seg, poly } = K, A = OFA, g = K.ctx, white = '#fbf6ea', glass = '#3d7480', done = o.step >= 6;
+  const z1 = A.z0 + n * A.band, col = (front) => qtTone(K, white, front), D = A.d;
+  const face = (k) => { const i = ofIn(k, all); return qtFaces(A.x + i, y, A.w - i, D, 0).map((f, j) => [f, j ? D : A.w - i, !j]); };
+  const pane = (f) => (s0, s1, t0, t1) => { const q = fq(f, s0, s1, t0, t1); g.moveTo(q[0][0], q[0][1]); for (let k = 1; k < 4; k++) g.lineTo(q[k][0], q[k][1]); g.closePath(); };
+  for (const [f, L, front] of face(0)) {
+    // the foot: a tall lobby of clear glass
+    const w = col(front);
+    poly(fq(f, 0, L, 0, A.z0), qtTone(K, '#8fb9bd', front), K.ln(w), 0.8 * S);
+    for (let s = 0; s <= L + 0.01; s += L / (front ? 6 : 2)) seg(fp(f, s, 0), fp(f, s, A.z0), w, 2 * S);
+  }
+  for (let k = 0; k < n; k++) {
+    const t0 = A.z0 + k * A.band, t1 = t0 + A.band, let1 = k < o.n, i0 = ofIn(k, all), i1 = ofIn(k + 1, all);
+    for (const [f, L, front] of face(k)) {
+      const w = col(front), quad = pane(f), cols = front ? Math.max(3, Math.round(L * 5.4)) : 3, cw = L / cols;
+      poly(fq(f, 0, L, t0, t1), qtTone(K, let1 || !done ? glass : '#82908f', front));
+      // four storeys: the slabs, the blinds of the firm that sits there
+      if (let1) { g.beginPath(); for (let r = 0; r < 4; r++) for (let c = 0; c < cols; c++) if (K.h2(k * 5 + r, c * 3 + (front ? 1 : 7)) > 0.5) { const t = t0 + 0.13 + r * 0.195; quad(c * cw + 0.02, (c + 1) * cw - 0.02, t + 0.07, t + 0.165); } g.fillStyle = qtTone(K, OF_HUES[k % 6], front); g.fill(); }
+      g.beginPath(); for (let r = 1; r < 4; r++) { const a = fp(f, 0, t0 + 0.13 + r * 0.195), b = fp(f, L, t0 + 0.13 + r * 0.195); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); } g.strokeStyle = K.rgba(white, 0.55); g.lineWidth = 0.9 * S; g.stroke();
+      // the open floor under each band
+      poly(fq(f, 0, L, t0, t0 + 0.12), '#2f4a48'); seg(fp(f, 0, t0 + 0.12), fp(f, L, t0 + 0.12), w, 1.6 * S); seg(fp(f, 0, t0), fp(f, L, t0), w, 1.6 * S);
+      if (let1 && k) qtLeaves(K, f, 0.06, L - 0.06, t0 + 0.05, 1.5, k * 3 + (front ? 1 : 2), 0.015);
+      // the fins
+      g.beginPath(); const m = front ? cols * 2 : 6; for (let q = 0; q <= m; q++) { const a = fp(f, L * q / m, t0 + 0.12), b = fp(f, L * q / m, t1); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); } g.strokeStyle = w; g.lineWidth = 1.05 * S; g.stroke();
+      poly(fq(f, 0, L, t0, t1), null, K.ln(w), 0.8 * S);
+    }
+    // the terrace its set-back leaves
+    if (k < n - 1) { qtTop(K, A.x + i0, y, i1 - i0, D, t1, let1 ? '#7fae58' : '#cdbf9f', K.ln(white)); if (let1 && i1 - i0 > 0.05) qtTree(K, A.x + i0 + (i1 - i0) * 0.5, y + D * 0.6, t1, 0.42, k, null); }
+  }
+  const il = n ? ofIn(n - 1, all) : 0, xl = A.x + il, wl = A.w - il;
+  if (!done || n < all) { qtTop(K, xl, y, wl, A.d, z1, '#cfc8b9'); return z1; }
+  // the wing's tip: the blade ends in a slope that rises to one side
+  const { P } = K, x0 = xl, x1 = A.x + A.w, y1 = y + A.d, zt = z1 + tip, side = qtTone(K, '#eadfc6', false);
+  poly([P(x0, y1, z1), P(x1, y1, z1), P(x1, y1, zt)], qtTone(K, white, true), K.ln(white), 0.9 * S);
+  for (let k = 3; k < 9; k++) { const u = k / 9; seg(P(x0 + wl * u, y1, z1 + 0.05), P(x0 + wl * u, y1, z1 + tip * u - 0.05), qtTone(K, glass, true), 1.8 * S); }
+  poly([P(x1, y, z1), P(x1, y1, z1), P(x1, y1, zt), P(x1, y, zt)], side, K.ln(white), 0.9 * S);
+  poly([P(x0, y, z1), P(x1, y, zt), P(x1, y1, zt), P(x0, y1, z1)], '#f0b84a', K.ln('#c98f35'), 0.9 * S);
+  return zt;
+}
+function officesArt(K0, o) {
+  const K = qtLow(K0), { P, S, seg, poly, circ } = K, A = OFA, done = o.step >= 6, n = ofBands(o.step);
+  qtGround(K, 0.03, 0.03, 1.97, 1.97, done ? '#e3d8bd' : '#c9b088', '#a08c68', 0.08);
+  if (done) qtPave(K, 0.06, 0.06, 1.94, 1.94, 0.235, 'rgba(140,115,80,.3)');
+  if (!done && !o.step) poly([P(A.x, A.ya), P(A.x + A.w, A.ya), P(A.x + A.w, A.yb + A.d), P(A.x, A.yb + A.d)], '#8f7450', '#6b5536', 1 * S);
+  if (done || o.step) {
+    K.boxShadow(A.x, A.ya, A.x + A.w, A.yb + A.d, Math.min(7.5, ofStepZ(o.step) * 0.6));
+    const za = ofBlade(K, A.ya, n, A.na, o, A.tip);
+    // the glass bridges between the blades
+    for (const z of [2, 5, 8]) if (n > z) for (const x of [1.0, 1.42]) { const b = qtBox(K, x, A.ya + A.d, 0.2, A.yb - A.ya - A.d, A.z0 + z * A.band + 0.1, 0.2, '#a9cfd2'); qtTop(K, x, A.ya + A.d, 0.2, A.yb - A.ya - A.d, A.z0 + z * A.band + 0.3, '#fbf6ea', b.cf); }
+    ofBlade(K, A.yb, Math.min(A.nb, n), A.nb, o, A.tip * 0.8);
+    if (done) {   // the mast and its lamp, for the pilots
+      const mx = A.x + A.w - 0.1, my = A.ya + A.d / 2, top = P(mx, my, za + 1.05);
+      seg(P(mx, my, za - 0.1), top, K.INK, 3 * S); seg(P(mx, my, za - 0.1), top, '#fbf6ea', 1.5 * S); circ(top[0], top[1], 2.6 * S, '#e4503a', K.INK, 0.8 * S);
+    }
+  }
+  if (!done) {
+    // the crane stands on the slab and climbs with it
+    const z = ofStepZ(o.step), y = '#e9ab3a', bar = (a, b, w) => { seg(a, b, K.INK, (w + 1.4) * S); seg(a, b, y, w * S); }, m = P(1.5, 0.5, z + 1.2);
+    bar(P(1.5, 0.5, o.step ? z : 0), m, 3); bar(P(1.86, 0.5, z + 1.2), P(0.3, 0.6, z + 1.2), 2.2); const ap = P(1.5, 0.5, z + 1.55); seg(m, ap, K.INK, 2.4 * S); seg(ap, P(0.7, 0.56, z + 1.2), K.INK, 0.9 * S); seg(ap, P(1.86, 0.5, z + 1.2), K.INK, 0.9 * S);
+    const f = { o: [0.06, 1.93, 0], a: [1, 0] }; for (let s = 0; s < 1.85; s += 0.2) poly(K.fq(f, s, s + 0.19, 0, 0.17), qtTone(K, Math.round(s * 5) % 2 ? '#f4ecd9' : QT_TEAL, true), K.INK, 0.5 * S);
+    return;
+  }
+  // the plaza: a flag for each firm, two palms, people
+  for (let k = 0; k < 12; k++) {
+    const x = 0.14 + k * 0.155, a = P(x, 1.84, 0), b = P(x, 1.84, 0.62);
+    seg(a, b, K.INK, 1.7 * S); seg(a, b, '#f4ecd9', 0.8 * S);
+    if (k < o.n) poly([[b[0], b[1]], [b[0] + 7 * S, b[1] + 1.6 * S], [b[0] + 7 * S, b[1] + 6 * S], [b[0], b[1] + 4.6 * S]], OF_HUES[k % 6], K.INK, 0.6 * S);
+  }
+  K.royalPalm(1.88, 0.22, 0.9, 0.5); K.royalPalm(1.88, 1.3, 0.9, 0.5);
+  if (o.n) for (const [x, y, c] of [[0.5, 1.7, '#e0583e'], [0.95, 1.66, '#f6f0e2'], [1.4, 1.7, '#7ec4cf']]) qtPerson(K, x, y, 0, c);
+}
+// The evening's windows, only where a firm sits: as qtWins.
+function ofWins(o) {
+  const out = [], A = OFA;
+  if (o.step < 6) return out;
+  for (let k = 0; k < Math.min(o.n, A.na); k++) for (let r = 0; r < 4; r += 1) {
+    const z = A.z0 + k * A.band + 0.23 + r * 0.195, s = ((k * 7 + r * 5) % 8 + 0.5) / 8, ia = ofIn(k, A.na), ib = ofIn(k, A.nb), fx = (i) => A.x + i + (A.w - i) * s;
+    if (k < A.nb) out.push([fx(ib), A.yb + A.d, z, true, 0.15, 0.11], [A.x + A.w, A.yb + A.d * ((k + r) % 2 ? 0.3 : 0.7), z, false, 0.16, 0.12]);
+    if (k >= A.nb) out.push([fx(ia), A.ya + A.d, z, true, 0.17, 0.12]);
+    if (r % 2) out.push([A.x + A.w, A.ya + A.d * (k % 2 ? 0.3 : 0.7), z, false, 0.16, 0.12]);
+  }
+  for (const s of [0.2, 0.5, 0.8]) out.push([A.x + A.w * s, A.yb + A.d, 0.3, true, 0.2, 0.3]);
+  if (o.top) for (const q of out) { q[2] *= QT_LOW; q[5] *= QT_LOW; }
+  return out;
+}
+
 // ---- src/render/palace_art.js
 // The palace going up on the hill, a part at a time (sim/palace.js): what stands after each part she has built. Drawn
 // with the island's own pen (render/iso.js hands it over: palKit), in ink and flat colour like every other building:
@@ -45083,6 +45618,9 @@ function tileToScreen(R, view, tx, ty) { return R.kind === 'flat' ? flatToScreen
 // lift: the point at that height (tiles) instead of on the land there. A gesture passes the height it took hold of, a
 // move of the view by screen distances passes 0, so the map never jumps over a hill.
 function screenToTile(R, view, sx, sy, lift) { return R.kind === 'flat' ? flatToTile(R, view, sx, sy) : ISO.toTile(R, view, sx, sy, lift); }
+
+// The land's height before roads and terraces were dug into it.
+function landGround(R, tx, ty) { return R && R.kind !== 'flat' ? ISO.ground(R, tx, ty) : 0; }
 
 // The land's height at a tile point, in tiles, as the map draws it.
 function landHeight(R, tx, ty) { return R && R.kind !== 'flat' ? ISO.height(R, tx, ty) : 0; }
@@ -66441,7 +66979,7 @@ function suDoor(s) { return suOn() && suFlown(s) && !!suSite(s); }
   document.head.appendChild(st);
   if (srOn()) TR_TOOLS.country = { name: 'Curvy road', icon: 'country', stage: 0, cost: '$' + TUNE.roadCost + '/tile', price: TUNE.roadCost, long: 'Curvy roads' };
   Object.assign(TR_TOOLS, rest);
-  TR_PURPOSE.country = 'Curvy road: goes where your finger goes, through woods, over mountains and rivers';
+  TR_PURPOSE.country = 'Curvy road: goes where your finger goes, through woods, over mountains and rivers; a slope too steep for a cart it climbs in hairpins';
   ICONS.country = 'M15 2 H18.6 C18.6 7 7.4 7.6 7.4 11.4 C7.4 14.6 19 14 19 19 V22 H13.4 V19.4 C13.4 16.8 2.8 16.6 2.8 11.2 C2.8 5.8 15 6 15 2 Z';
   // it is the road tool with a flag: whatever knows the road tool goes on working
   const _ts = toolSet;
@@ -66485,6 +67023,13 @@ function suDoor(s) { return suOn() && suFlown(s) && !!suSite(s); }
       if (t) ui.srTrail = t; else ui.strokeBlock = { i: to, why: (s.terrain[to] === SEA ? canRoad(s, x, y) : srWhy(s, to)) || 'No way there' };
     }
     let tiles = ui.srTrail.slice();
+    // too steep for a road: that stretch winds up the slope (sim/highroad.js srClimb)
+    ui.srWound = null;
+    if (typeof ISO !== 'undefined' && APP.R) {
+      const key = s.ver + ':' + tiles.join(), hg = (i) => landGround(APP.R, i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5);
+      if (!ui.srClimbC || ui.srClimbC.key !== key) ui.srClimbC = { key, v: srClimb(s, tiles, hg) };
+      ui.srWound = ui.srClimbC.v; tiles = ui.srWound.tiles.slice();
+    }
     // (begun on a road and run along it for a tile or two: it leaves the road where it last touches it, without a loop)
     if (s.road[tiles[0]]) for (let k = Math.min(4, tiles.length - 2); k > 0; k--) {
       const r = s.road[tiles[k]] ? undefined : srNb(s.road, tiles[k]).find((j) => !tiles.includes(j));
@@ -66500,7 +67045,7 @@ function suDoor(s) { return suOn() && suFlown(s) && !!suSite(s); }
   const _sl = strokeLabel;
   strokeLabel = function (s, tiles) {
     const L = _sl.apply(this, arguments);
-    if (L.plan && L.plan.country) { L.text = L.text.replace(/^Road ·/, 'Curvy road ·'); if (L.plan.whole) L.ok = false; }
+    if (L.plan && L.plan.country) { L.text = L.text.replace(/^Road ·/, 'Curvy road ·'); if (L.plan.whole) L.ok = false; const w = APP.ui.srWound; if (w && L.ok) L.text = L.text.replace(/^Curvy road/, w.wound ? 'Curvy road · wound up the slope' : w.steep ? 'Curvy road · very steep' : 'Curvy road'); }
     return L;
   };
   // Undo keeps which tiles flowed
@@ -66582,7 +67127,7 @@ function srUnder(g, s, L, V) {
   for (const [T, h, dark, mid, lip] of [[HILL, 6, '#7d7460', '#a99c80', '#d9cdae'], [MOUNTAIN, 13, '#665844', '#97866a', '#d3c3a2']]) {
     const l = L.filter((q) => q.t === T);
     if (!l.length) continue;
-    const H = V.top ? 0 : h;
+    const H = V.top || V.h ? 0 : h;   // (with real height the land itself is cut and banked: iso.js relRoads)
     draw(l, 1.06, 'rgba(50,40,28,.22)', (H + 3) * V.k);
     for (let z = H; z > 0; z -= 1.5) draw(l, 0.86, z > H - 1.6 ? dark : (Math.round(z / 1.5) & 1) ? mid : '#9c8f74', z * V.k);
     draw(l, 0.88, lip, 0);
@@ -66656,8 +67201,8 @@ function srOver(g, s, L, V) {
     const slope = q.t === HILL || q.t === MOUNTAIN;
     for (const sd of [-1, 1]) {
       const m = srSide(P, n >> 1, sd), far = srSide(P, n >> 1, 1.5 * sd), sea = at(Math.floor(m[0]), Math.floor(m[1])) === SEA || at(Math.floor(far[0]), Math.floor(far[1])) === SEA;
-      const low = slope && V.SY(m[0], m[1]) > V.SY(P[n >> 1][0], P[n >> 1][1]);
-      const guard = sea || (low && (q.t === MOUNTAIN || Math.abs(q.bend) > 0.25)) || (sharp && sd === out && q.t !== FOREST);
+      const low = V.h ? V.h(...srSide(P, n >> 1, 1.05 * sd)) < V.h(P[n >> 1][0], P[n >> 1][1]) - 0.3 : slope && V.SY(m[0], m[1]) > V.SY(P[n >> 1][0], P[n >> 1][1]);
+      const guard = sea || (low && (V.h || q.t === MOUNTAIN || Math.abs(q.bend) > 0.25)) || (sharp && sd === out && q.t !== FOREST);
       if (guard) { for (const f of n < 6 ? [0] : sharp || sea ? [1, 4, 7] : [2, 6]) { const p = srSide(P, Math.min(n, f), 0.42 * sd); if (clear(p)) put(p, stone); } continue; }
       const v = h(q.i, sd + 2);
       if (q.t === FOREST) { for (const f of [0, 0.5]) { const kk = Math.round(f * n), p = srSide(P, kk, (0.45 + 0.05 * v) * sd); if (clear(p)) put(p, (X, Y) => fern(X, Y, v)); } }
@@ -68702,6 +69247,121 @@ if (typeof BUILDINGS.yachtclub !== 'undefined') {
   audioInit = function () {
     const r = _ai.apply(this, arguments);
     $('card').addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#bpCard')) bpOpen('regatta'); });
+    return r;
+  };
+}
+
+// ---- src/ui/offices_ui.js
+// World Offices on the page (sim/offices.js, docs/OFFICES.md). Nothing at rest, no notice, no goal: a tool on the Services shelf,
+// the tower's own card (who sits there, what would bring more), a picture in Big plans, and a word on the airline's
+// routes: how many firms a plane would bring.
+ICONS.offices = 'M5 21 V7 L11 3 V21 Z M12.500 21 V9 L19 5.500 V21 Z M7 9.500 V11 H9 V9.500 Z M7 13 V14.500 H9 V13 Z M7 16.500 V18 H9 V16.500 Z M14.500 11.500 V13 H17 V11.500 Z M14.500 15 V16.500 H17 V15 Z';
+PLACE_KIND.wtower = 'school';
+if (typeof BUILD_WHY !== 'undefined') BUILD_WHY.wtower = 'World Offices: firms from the cities you fly to rent its floors';
+BUILDINGS.wtower.icon = 'offices';
+if (typeof BP_GIFT !== 'undefined') { BP_GIFT.offices = 'Fuller seats on your own planes'; BP_MIX.splice(BP_MIX.length - 1, 0, ['offices', 'Offices', '#2f8791']); }
+
+const OF_LACK = {
+  transit: 'Nobody can get to it yet: it needs a tram stop, a station or a bus stop near',
+  shut: 'Closed: no firm moves in',
+  staff: 'Too few people work here: no firm moves in',
+  power: 'The firms want electric light: it needs a power station',
+};
+// One plain sentence: what would bring the next firm.
+function ofNextWords(s, b, v) {
+  if (v.lack && v.lack !== 'wip') return OF_LACK[v.lack] + '.';
+  if (v.waiting && v.free) return plural(v.waiting, 'more firm is', 'more firms are') + ' on the way, one a month.';
+  if (!v.free) return 'Every office is let.';
+  if (!coOf(s, 'air')) return 'Your own airline would bring more: ' + OF.seats + ' seats a month to a city bring one firm.';
+  const c = ofUnjoined(s)[0];
+  return c ? 'More seats to ' + ofName(c) + ' would bring more: ' + OF.seats + ' a month for each firm, ' + OF.city + ' firms a city.' : 'Every city sends all the firms it has.';
+}
+function ofCardHtml(s, b) {
+  const v = ofView(s, b);
+  let h = '';
+  if (v.lack === 'transit') { const B = busOffer(s, b); h += '<p class="note">' + esc(OF_LACK.transit + (b.wip ? '. The builders wait.' : '.')) + '</p>' + busChoices(s, tramOffer(s, b), B.at !== undefined ? B : null, b, 'data-ofway'); }
+  if (b.wip) return h;
+  h += '<div class="line"><span>Offices let</span><span>' + v.let + ' of ' + OF.floors + '</span></div>';
+  for (const r of v.rows) if (r.n || r.want > r.all) {
+    h += '<div class="line"><span>' + esc(r.name + (r.n ? ': ' + r.firms.slice(0, r.n).join(', ') : '')) + '</span><span>' + r.n + '</span></div>';
+    if (r.leave && r.n) h += '<p class="note">' + esc('Too few seats fly to ' + r.name + ' now. One of its firms leaves in ' + plural(r.leave, 'month', 'months') + '.') + '</p>';
+  }
+  if (v.lack !== 'transit') h += '<p class="note' + (v.lack ? '' : ' good') + '">' + esc(ofNextWords(s, b, v)) + '</p>';
+  h += '<p class="note">' + esc('An office pays ' + money$(OF.rent) + ' a month. A foreign airline’s seats count half; a far port your ships serve sends one firm. The firms’ people fly with you and need hotel beds.') + '</p>';
+  return h;
+}
+{
+  const T = 'wtower', D = BUILDINGS[T], OU = {};
+  const shut = (s) => (D.stage > s.stage ? STAGES[D.stage].name : yearOf(s) < D.year ? 'from ' + D.year : '');
+  const _bt = barToolsAll;
+  barToolsAll = function (s, group) {
+    const t = _bt.apply(this, arguments);
+    if (group === D.group && ofOn()) t.push({ id: T, name: D.short, icon: D.icon, cost: fmtMoney(D.cost), locked: shut(s), price: D.cost });
+    return t;
+  };
+  const _tap = barToolTap;
+  barToolTap = function (id, locked) {
+    if (id === T && locked) { toastShow('The World Offices open ' + (D.stage > APP.state.stage ? 'at ' + STAGES[D.stage].name : 'in ' + D.year) + '.'); return; }
+    return _tap.apply(this, arguments);
+  };
+  const _hu = hudUpdate;
+  hudUpdate = function () {
+    const r = _hu.apply(this, arguments), k = shut(APP.state);
+    if (OU.k !== undefined && OU.k !== k && APP.ui.tab === D.group && !APP.ui.trayClosed) barBuild();
+    OU.k = k;
+    return r;
+  };
+  const _bs = bStatus;
+  bStatus = function (s, b) {
+    if (b.type !== T || !b.open || b.wip || b.strike || !b.workers || !ofOn()) return _bs.apply(this, arguments);
+    const v = ofView(s, b);
+    return { text: v.lack ? OF_LACK[v.lack] + '.' : v.let ? v.let + ' of ' + OF.floors + ' offices let: ' + money$(v.rent) + ' a month.' : 'No firm yet.', good: !v.lack && v.let > 0 };
+  };
+  const _ch = cardHtml;
+  cardHtml = function (s, b) {
+    let h = _ch.apply(this, arguments);
+    if (!b || b.type !== T || !ofOn()) return h;
+    // (what it brings in is rent, not a ship's money)
+    h = h.replace('ship +$', 'rent +$');
+    h = h.replace(/<div class="line"><span>Homes in reach \(\d+ tiles\)<\/span><span>\d+<\/span><\/div>/, '');
+    const x = ofCardHtml(s, b), at = h.indexOf('<div class="btns">');
+    return at >= 0 ? h.slice(0, at) + x + h.slice(at) : h + x;
+  };
+  const _rp = reachPicture;
+  reachPicture = function (s, b) { return b && b.type === T ? null : _rp.apply(this, arguments); };
+  const _bc = calmBuildingCard;
+  calmBuildingCard = function (s, b) {
+    const m = _bc.apply(this, arguments);
+    if (!m || b.type !== T || !ofOn()) return m;
+    const v = ofView(s, b);
+    if (v.lack === 'transit') {
+      m.line = 'Nobody can get to it yet'; m.ok = false; m.plain = false;
+      const w = ['tram', 'bus'].filter((k) => calmCardQ('[data-ofway="' + k + '"]')).map((k) => ({ sel: '[data-ofway="' + k + '"]', label: k === 'tram' ? 'Tram line' : 'Bus · ' + money$(BUS.cost), cls: 'fixb' }));
+      if (w.length) m.btns = w;
+    } else if (!b.wip) { m.line = v.lack ? { shut: 'Closed', staff: 'Too few people work here', power: 'It needs a power station' }[v.lack] : v.let + ' of ' + OF.floors + ' offices let'; m.ok = !v.lack; m.plain = !v.lack; }
+    return m;
+  };
+  // the airline's routes say what they would bring to the tower
+  const _rf = coRoutesFor;
+  coRoutesFor = function (state, kind, k, id) {
+    const R = _rf.apply(this, arguments);
+    if (kind !== 'air' || !ofOn() || !ofTowers(state).length) return R;
+    for (const r of R) { const n = r.why ? 0 : ofMore(state, k, r.to, id); if (n > 0) r.say += ' · ' + plural(n, 'firm', 'firms') + ' for your offices'; }
+    return R;
+  };
+  const _pic = bpPic;
+  bpPic = function (id, label) {
+    if (id !== 'offices') return _pic.apply(this, arguments);
+    const ln = 'stroke="#3a2a1f" stroke-width="2" stroke-linejoin="round"', C = ['#e4694b', '#f0b84a', '#2e9a91', '#f3e3bd', '#c65b7c', '#6fa8c9'];
+    const blade = (x, y, w, n) => Array.from({ length: n }, (_, k) => '<rect x="' + (x + 3) + '" y="' + (120 - (k + 1) * 9.5) + '" width="' + (w - 6) + '" height="6" fill="' + (k % 3 ? '#3d7480' : C[k % 6]) + '"/>').join('');
+    return '<svg class="bp-pic" viewBox="0 0 320 140" role="img" aria-label="' + esc(label) + '"><rect width="320" height="140" fill="#f9d7b6"/><circle cx="62" cy="40" r="15" fill="#f4c95a"/><path d="M0 104 Q60 84 120 98 T240 94 T320 100 V140 H0 Z" fill="#4f9fae"/><path d="M0 122 H320 V140 H0 Z" fill="#e3d8bd"/>' +
+      '<path d="M176 122 V24 L218 8 V122 Z" fill="#fbf6ea" ' + ln + '/>' + blade(176, 0, 42, 9) + '<path d="M134 122 V48 L172 34 V122 Z" fill="#fbf6ea" ' + ln + '/>' + blade(134, 0, 38, 7) +
+      '<path d="M238 52 l34 -11 q8 -2 10 2 q-2 4 -8 6 l-10 3 l-10 15 l-6 1 l5 -13 l-12 4 l-5 6 l-4 0 l2 -10 z" fill="#fff8e8" ' + ln + '/>' + [0, 1, 2, 3, 4].map((k) => '<path d="M' + (30 + k * 20) + ' 128 V104" stroke="#3a2a1f" stroke-width="2"/><path d="M' + (30 + k * 20) + ' 104 h12 v8 h-12 Z" fill="' + C[k] + '" stroke="#3a2a1f" stroke-width="1.200"/>').join('') + '</svg>';
+  };
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    $('card').addEventListener('click', (e) => { const t = e.target.closest && e.target.closest('[data-ofway]'), b = t && bById(APP.state, APP.ui.sel); if (b) busHand(t.dataset.ofway, b); });
     return r;
   };
 }
