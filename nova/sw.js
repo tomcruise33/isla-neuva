@@ -33,7 +33,7 @@ async function keepFiles(files, client) {
   const want = [];
   for (const f of files) { const u = new URL(String(f), scope).href; if (u.indexOf(scope + 'audio/') === 0 && !want.includes(u)) want.push(u); }
   const have = new Set((await c.keys()).map((r) => r.url));
-  for (const u of have) if (u !== page && !want.includes(u) && u !== scope + 'rally/' && u !== scope + 'airsea/') await c.delete(u);
+  for (const u of have) if (u !== page && !want.includes(u) && u !== scope + 'rally/' && u !== scope + 'airsea/' && u !== scope + 'tram/') await c.delete(u);
   let n = want.filter((u) => have.has(u)).length, failed = 0, pageOk = have.has(page);
   const tell = (done) => { try { if (client) client.postMessage({ type: 'kept', n, of: want.length, page: pageOk, failed, done }); } catch (err) { /* the page went away */ } };
   if (!pageOk) {
@@ -63,7 +63,7 @@ self.addEventListener('fetch', (e) => {
   const path = req.url.slice(scope.length).split(/[?#]/)[0];
   if (path === '' || path === 'index.html') { e.respondWith(pageServe(req)); return; }
   // (the rally and the planes and boats, pages of their own: kept once she has opened them with the network)
-  const side = /^(rally|airsea)\/(index\.html)?$/.exec(path);
+  const side = /^(rally|airsea|tram)\/(index\.html)?$/.exec(path);
   if (side) { e.respondWith(pageServe(req, scope + side[1] + '/')); return; }
   if (path.indexOf('audio/') === 0) e.respondWith(soundServe(req));
 });
