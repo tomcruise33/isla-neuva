@@ -286,6 +286,7 @@ body.armed.doneup #lower { bottom: calc(var(--bar-h) + 2 * var(--gap) + 66px + v
 .seg button, .exp button { border-radius: 12px; background: var(--paper2); padding: 8px; min-height: 56px; text-align: left; box-shadow: inset 0 0 0 1.5px rgba(58, 42, 31, 0.35); }
 .seg button b, .exp button b { display: block; font-size: 15px; }
 .seg button span, .exp button span { font-size: 12px; color: var(--ink2); }
+.exp button em { font-style: inherit; }
 .seg button.on, .exp button.on { background: var(--teal); color: #fff7ea; box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); }
 .seg button.on span, .exp button.on span { color: #e3f4f1; }
 .exp { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
@@ -4359,15 +4360,21 @@ function previewText(money, happy, came, left, boat) {
 }
 
 // changes: [{ id, change }] -> { id: { money, happy, text } }, all against one shared baseline run.
-function deskPreviews(state, changes) {
-  const base = previewRun(simClone(state));
+// runs (optional): { base, [id]: previewRun's answer } already counted elsewhere (ui/desk_run.js counts them beside the
+// game); a choice whose run is not there yet says "counting…" and only what is known at once. Without runs, all are run here.
+function deskPreviews(state, changes, runs) {
+  const base = runs ? runs.base : previewRun(simClone(state));
   const out = {};
   for (const c of changes) {
-    const s = simClone(state);
-    deskApply(s, c.change);
-    const r = previewRun(s);
-    const money = r.result - base.result, happy = r.happy - base.happy, came = r.came - base.came, left = r.left - base.left;
     const boat = c.change.lever === 'rent' ? { to: shipSettlers(state, c.change.value), now: shipSettlers(state) } : null;
+    let r = runs && runs[c.id];
+    if (!runs) { const s = simClone(state); deskApply(s, c.change); r = previewRun(s); }
+    if (!base || !r) {
+      const known = previewText(0, 0, 0, 0, boat);
+      out[c.id] = { wait: true, boat, text: 'counting…' + (known === 'no change' ? '' : ' · ' + known) };
+      continue;
+    }
+    const money = r.result - base.result, happy = r.happy - base.happy, came = r.came - base.came, left = r.left - base.left;
     out[c.id] = { money, happy, came, left, boat, text: previewText(money, happy, came, left, boat) };
   }
   return out;
@@ -34120,7 +34127,10 @@ function dvDraw(state, q, key) {
       const own = dvTiles(p), n0 = steps.length, got0 = new Set(got);
       for (const i of own) keep.add(i);
       for (let n = 0; n < DV.tries && !v.ok; n++) {
-        const H = p.ids.map((id) => bById(c, id)), h = H.slice().sort((a, b) => (b.res > 0) - (a.res > 0) || b.level - a.level || a.id - b.id)[0];
+        const H = p.ids.map((id) => bById(c, id));
+        // (one of its homes went with an earlier step of the plan: no plot any more. Reading it stopped the payday, month 794 of herplay 1904)
+        if (H.some((x) => !x)) break;
+        const h = H.slice().sort((a, b) => (b.res > 0) - (a.res > 0) || b.level - a.level || a.id - b.id)[0];
         need = 1;
         const f = fix(v, p, h, LEVELS[level].people - p.res);
         need = 0;
@@ -40896,6 +40906,9 @@ const ISO = (() => {
       g.restore();
       R.stats.litNight = 1;
     }
+    // (every lit lot off the screen: "Build homes" armed, 21 lots lit beyond the edge and nothing to say where; an arrow at
+    // the edge points to the nearest, the view stays hers)
+    if (BUILDINGS[ui.tool] && sp.valid.anchors && sp.valid.anchors.length) spaceAway(R, ui, sp.valid.anchors, BUILDINGS[ui.tool], t);
     const pz = ui.calmPulse;
     if (pz && performance.now() - pz.t < 1600) {
       const u = (performance.now() - pz.t) / 1600, k = Math.sin(u * Math.PI * 3) * 0.5 + 0.5;
@@ -40908,6 +40921,31 @@ const ISO = (() => {
       g.restore();
       R.stats.litPulse = 1;
     }
+  }
+  function spaceAway(R, ui, anchors, def, t) {
+    const sh = Math.max(0, (R.w - R.canvas.clientWidth) / 2), sv = Math.max(0, (R.h - R.canvas.clientHeight) / 2), g = R.ctx;
+    const x0 = sh + 34, x1 = R.w - sh - 34, y0 = sv + 34, y1 = R.h - sv - 34, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    const H = (ui.hudRects || []).map((q) => [q[0] + sh, q[1] + sv, q[2] + sh, q[3] + sv]), under = (x, y, m) => H.some((q) => x > q[0] - m && x < q[2] + m && y > q[1] - m && y < q[3] + m);
+    let to = null, best = Infinity;
+    for (const a of anchors) {
+      const p = P(a[0] + def.w / 2, a[1] + def.h / 2, 0);
+      if (p[0] > sh && p[0] < R.w - sh && p[1] > sv && p[1] < R.h - sv && !under(p[0], p[1], 0)) return;
+      const d = Math.hypot(p[0] - cx, p[1] - cy);
+      if (d < best) { best = d; to = p; }
+    }
+    if (!to) return;
+    // from the middle toward it, to the last place on the screen that no panel covers
+    const n = 80, dx = to[0] - cx, dy = to[1] - cy;
+    let at = null;
+    for (let k = 1; k <= n; k++) { const x = cx + dx * k / n, y = cy + dy * k / n; if (x < x0 || x > x1 || y < y0 || y > y1) break; if (!under(x, y, 26)) at = [x, y]; }
+    if (!at) at = [cx, cy];
+    const a = Math.atan2(dy, dx), k = 3 * Math.sin(t * 4), d = R.dpr;
+    g.save(); g.setTransform(d, 0, 0, d, 0, 0); g.translate(at[0] + Math.cos(a) * k, at[1] + Math.sin(a) * k);
+    circ(0, 0, 21, '#2e9a91', INK, 2);
+    g.rotate(a); g.strokeStyle = '#fffaf0'; g.lineWidth = 4; g.lineCap = 'round'; g.lineJoin = 'round';
+    g.beginPath(); g.moveTo(-9, 0); g.lineTo(9, 0); g.moveTo(2, -7); g.lineTo(9, 0); g.lineTo(2, 7); g.stroke();
+    g.restore();
+    R.stats.litAway = [Math.round(at[0] - sh), Math.round(at[1] - sv)];
   }
   function reachBadge(R, x, y, st) {
     const g = R.ctx, col = st === 'in' ? '#2e9a91' : st === 'cut' ? '#e0a52e' : '#df684c';
@@ -49507,21 +49545,22 @@ function sheetClose() {
 
 function deskOpen() {
   const s = APP.state;
-  const pv = deskPreviews(s, deskChanges(s));
+  // the sheet opens at once; ui/desk_run.js counts the choices beside the game and fills them in
+  const pv = deskPreviews(s, deskChanges(s), deskRunStart(s));
   // M4: under each lever its rule in one line, and the last change's effect after the fact (green or coral)
   const seg = (lever, label) => {
     const fx = levFxText(s, lever), f = s.levFx && s.levFx[lever];
     const good = f && f.months && (lever === 'rent' ? f.came >= 0 && !f.left : !f.strikes);
     return '<h4>' + label + '</h4><div class="seg">' + ['low', 'fair', 'high'].map((v) => {
       const on = s.lev[lever] === v, p = pv[lever + ':' + v];
-      return '<button data-lever="' + lever + '" data-v="' + v + '" class="' + (on ? 'on' : '') + '"><b>' + v[0].toUpperCase() + v.slice(1) + '</b><span>' + (on ? 'now' : esc(p.text)) + '</span></button>';
+      return '<button data-lever="' + lever + '" data-v="' + v + '" class="' + (on ? 'on' : '') + '"><b>' + v[0].toUpperCase() + v.slice(1) + '</b><span' + (on ? '>now' : ' data-pv="' + lever + ':' + v + '">' + esc(p.text)) + '</span></button>';
     }).join('') + '</div><p class="rule">' + esc(leverRule(lever)) + '</p>' + (fx ? '<p class="after' + (good ? ' good' : '') + '" id="after-' + lever + '">' + esc(fx) + '</p>' : '');
   };
   const harbor = countType(s, 'harbor') > 0;
   const goods = harbor ? EXPORTABLE.filter((g) => goodSeen(s, g)) : [];
   const exp = !harbor ? '<h4>The ship buys</h4><p class="sub">Exports start with a harbor (opens at ' + STAGES[BUILDINGS.harbor.stage].name + '): rum ' + money$(GOODS.rum.price) + ', fish ' + money$(GOODS.fish.price) + ' each.</p>' : goods.length ? '<h4>The ship buys</h4><p class="sub">Exported goods go to the harbor once the markets have what homes need. The ship buys up to ' + TUNE.shipBuys + ' of each good a month' + (BUILDINGS.quay.stage <= s.stage ? ' (the steamship ' + BUILDINGS.quay.buys + ', twice a month)' : '') + '.</p><div class="exp">' + goods.map((g) => {
     const p = pv['exp:' + g];
-    return '<button data-exp="' + g + '" class="' + (s.exp[g] ? 'on' : '') + '"><b>' + esc(GOODS[g].name) + ': ' + (s.exp[g] ? 'export' : 'keep') + '</b><span>' + money$(exportPrice(s, g)) + ' each · switch: ' + esc(p.text) + '</span></button>';
+    return '<button data-exp="' + g + '" class="' + (s.exp[g] ? 'on' : '') + '"><b>' + esc(GOODS[g].name) + ': ' + (s.exp[g] ? 'export' : 'keep') + '</b><span>' + money$(exportPrice(s, g)) + ' each · switch: <em data-pv="exp:' + g + '">' + esc(p.text) + '</em></span></button>';
   }).join('') + '</div>' : '';
   sheetOpen('<h2>Governor\'s desk</h2><p class="sub">Each choice shows what it would change over a month, simulated on your island; under it, what your last change did.</p>' +
     seg('rent', 'Rent ($' + (LEVELS[1].rent / LEVELS[1].people).toFixed(2) + ' a person at fair, at every home level)') +
@@ -49585,6 +49624,141 @@ function happyPop() {
   el.onclick = () => el.classList.remove('show');
   clearTimeout(APP.popTimer);
   APP.popTimer = setTimeout(() => el.classList.remove('show'), 6000);
+}
+
+// ---- src/ui/desk_run.js
+// The desk's previews, counted beside the game. Each choice at the desk is two months of the island simulated on a copy;
+// on a big island all of them together took many seconds, and the page stood still until the last one was done (tom,
+// 31 Dec 2026: "when I press Open the desk it freezes for a few seconds"). Now the sheet opens at once, workers run the
+// same simulation (the sim part of this page's own script) and each number is written into its button when it is ready.
+// Nothing here changes a rule or a number. Where a worker cannot start, the page counts them itself, one at a time.
+
+const DESK_RUN = { save: '', gen: 0, runs: {}, queue: [], busy: {}, ws: null, max: 4, idle: 0, main: false, idleMs: 60000 };
+
+function deskRunsNow() { return DESK_RUN.runs; }
+
+// The island as it is now: what is counted for exactly this island is kept, the rest is queued (never the choice in force).
+function deskRunStart(s) {
+  const D = DESK_RUN, save = JSON.stringify(saveGame(s));
+  if (save !== D.save) { D.save = save; D.gen++; D.runs = {}; D.busy = {}; }
+  const inForce = (c) => (c.lever ? s.lev[c.lever] === c.value : c.price ? priceOf(s, c.price) === c.value : false);
+  D.queue = [{ id: 'base', change: null }].concat(deskChanges(s).filter((c) => !inForce(c.change))).filter((c) => !D.runs[c.id] && !D.busy[c.id]);
+  // after the sheet is drawn
+  setTimeout(deskRunNext, 0);
+  return D.runs;
+}
+
+function deskRunShown() { const sh = $('sheet'); return !!(sh && sh.classList.contains('show') && sh.querySelector('[data-pv]')); }
+
+// The sim files as a worker's source: this page's script up to the first renderer file (build.sh writes the file names).
+function deskRunSource() {
+  const mark = '// ---- src/' + 'render/';
+  for (const sc of document.scripts) {
+    const t = sc.textContent, k = t.indexOf(mark);
+    if (k > 0) return t.slice(0, k) + '\n;(' + deskRunWorker.toString() + ')();';
+  }
+  return '';
+}
+
+// (runs inside the worker) the same steps as deskPreviews: a copy of the island, the change, two months
+function deskRunWorker() {
+  let save = '';
+  self.onmessage = (e) => {
+    const d = e.data;
+    if (d.save) { save = d.save; Object.assign(TUNE, d.tune); }
+    try {
+      const s = loadGame(save);
+      s.ev = null; s.walk = null;
+      if (d.change) deskApply(s, d.change);
+      self.postMessage({ gen: d.gen, id: d.id, run: previewRun(s) });
+    } catch (err) { self.postMessage({ gen: d.gen, id: d.id, err: String(err) }); }
+  };
+}
+
+function deskRunWorkers() {
+  const D = DESK_RUN;
+  if (D.ws || D.main) return;
+  try {
+    const src = deskRunSource();
+    if (!src) throw new Error('no source');
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    const n = Math.max(1, Math.min(D.max, (navigator.hardwareConcurrency || 2) - 1));
+    D.ws = [];
+    for (let k = 0; k < n; k++) {
+      const w = { w: new Worker(url), job: null, gen: -1 };
+      w.w.onmessage = (e) => deskRunDone(w, e.data);
+      w.w.onerror = () => deskRunFail();
+      D.ws.push(w);
+    }
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (e) { deskRunFail(); }
+}
+
+function deskRunStop() { for (const w of DESK_RUN.ws || []) w.w.terminate(); DESK_RUN.ws = null; }
+
+// No worker here (or one broke): the page counts what is left itself, with a pause between two choices.
+function deskRunFail() {
+  const D = DESK_RUN;
+  if (D.main) return;
+  D.main = true;
+  deskRunStop();
+  D.queue = Object.values(D.busy).concat(D.queue); D.busy = {};
+  setTimeout(deskRunNext, 50);
+}
+
+function deskRunDone(w, d) {
+  const D = DESK_RUN;
+  w.job = null;
+  if (d.gen === D.gen) {
+    if (d.err) { deskRunFail(); return; }
+    delete D.busy[d.id];
+    D.runs[d.id] = d.run;
+    deskRunFill();
+  }
+  deskRunNext();
+}
+
+function deskRunNext() {
+  const D = DESK_RUN;
+  // the desk was closed: nothing more is counted
+  if (!deskRunShown()) D.queue = [];
+  if (D.queue.length && !D.main) deskRunWorkers();
+  clearTimeout(D.idle);
+  if (D.main) {
+    const c = D.queue.shift();
+    if (!c) return;
+    try { const s = loadGame(D.save); s.ev = null; s.walk = null; if (c.change) deskApply(s, c.change); D.runs[c.id] = previewRun(s); } catch (e) { D.queue = []; console.error(e); }
+    // (the run set the month's prices of its copy: back to the island's own)
+    pricesApply(APP.state);
+    deskRunFill();
+    if (D.queue.length) D.idle = setTimeout(deskRunNext, 50);
+    return;
+  }
+  for (const w of D.ws || []) {
+    if (w.job || !D.queue.length) continue;
+    const c = D.queue.shift(), m = { gen: D.gen, id: c.id, change: c.change };
+    if (w.gen !== D.gen) { w.gen = D.gen; m.save = D.save; m.tune = deskRunTune(); }
+    w.job = c; D.busy[c.id] = c;
+    w.w.postMessage(m);
+  }
+  if ((D.ws || []).every((w) => !w.job)) D.idle = setTimeout(deskRunStop, D.idleMs);
+}
+
+// The rules' switches as they stand in the page (numbers, words, yes and no).
+function deskRunTune() { const o = {}; for (const k in TUNE) if (TUNE[k] === null || typeof TUNE[k] !== 'object' && typeof TUNE[k] !== 'function') o[k] = TUNE[k]; return o; }
+
+// Each number into its button, as soon as it and the island without a change are both counted.
+function deskRunFill() {
+  const D = DESK_RUN;
+  if (!D.runs.base || !deskRunShown()) return;
+  const s = APP.state, by = {};
+  for (const c of deskChanges(s)) by[c.id] = c;
+  for (const el of $('sheet').querySelectorAll('[data-pv]')) {
+    const id = el.dataset.pv;
+    if (el.dataset.done || !by[id] || !D.runs[id]) continue;
+    el.textContent = deskPreviews(s, [by[id]], D.runs)[id].text;
+    el.dataset.done = '1';
+  }
 }
 
 // ---- src/ui/works_ui.js
@@ -53811,7 +53985,7 @@ function deskPricesHtml(s, pv) {
     const now = priceOf(s, need);
     return '<h4 class="ph">' + esc(LOCAL_NAME[need]) + ' (fair: $' + LOCAL_BASE[need] + ' a ' + LOCAL_UNIT[need] + ')</h4><div class="seg">' + ['cheap', 'fair', 'dear'].map((v) => {
       const p = pv['price:' + need + ':' + v];
-      return '<button data-price="' + need + '" data-v="' + v + '" class="' + (now === v ? 'on' : '') + '"><b>' + v[0].toUpperCase() + v.slice(1) + '</b><span>' + (now === v ? 'now' : esc(p ? p.text : '')) + '</span></button>';
+      return '<button data-price="' + need + '" data-v="' + v + '" class="' + (now === v ? 'on' : '') + '"><b>' + v[0].toUpperCase() + v.slice(1) + '</b><span' + (now === v ? '>now' : ' data-pv="price:' + need + ':' + v + '">' + esc(p ? p.text : '')) + '</span></button>';
     }).join('') + '</div><p class="rule">' + esc(priceRule(need)) + '</p>';
   }).join('');
 }
@@ -53833,7 +54007,7 @@ function deskPricesHtml(s, pv) {
     const ch = [];
     for (const need of LOCAL_GOODS) if (localSeen(s, need)) for (const v of ['cheap', 'fair', 'dear']) if (v !== priceOf(s, need)) ch.push({ id: 'price:' + need + ':' + v, change: { price: need, value: v } });
     if (ch.length) {
-      const pv = deskPreviews(s, ch);
+      const pv = deskPreviews(s, ch, deskRunsNow());
       const last = [...sh.querySelectorAll('p.sub')].pop();
       if (last) last.insertAdjacentHTML('beforebegin', deskPricesHtml(s, pv));
       sh.querySelectorAll('[data-price]').forEach((b) => b.addEventListener('click', () => {
@@ -74768,7 +74942,7 @@ body.titled #yrSign, body.pcframing #yrSign, body.fac-on #yrSign { display: none
 #sheet .yr-go { min-height: 50px; padding: 6px 14px; border-radius: 12px; background: var(--coral); color: #fff7ea; font-weight: 800; font-size: 15.5px; line-height: 1.15; box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); } #sheet .yr-go.soft { background: var(--paper2); color: var(--ink); } #sheet .yr-go small { display: block; font-size: 12px; font-weight: 700; }
 #calmGoals .yr-gl { display: block; width: 100%; min-height: 42px; margin-top: 10px; padding: 6px 12px; border-radius: 12px; background: var(--paper2); color: var(--ink); font-weight: 800; font-size: 14.5px; box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); }
 #sheet.yrwide { width: min(720px, calc(100% - 20px - var(--sl) - var(--sr))); }
-#sheet .yr-doors { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; margin: 10px 0 6px; } #sheet .yr-doors button { padding: 0 0 8px; border-radius: 12px; overflow: hidden; background: var(--paper2); box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); } #sheet .yr-doors .bp-pic, #sheet .yr-doors .yr-ic { display: block; width: 100%; height: 66px; object-fit: cover; } #sheet .yr-doors .yr-ic { display: flex; } #sheet .yr-doors b { display: block; margin-top: 7px; font-size: 14.5px; }
+#sheet .yr-doors { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; margin: 10px 0 6px; } #sheet .yr-doors button:only-child { max-width: 260px; } #sheet .yr-doors button { padding: 0 0 8px; border-radius: 12px; overflow: hidden; background: var(--paper2); box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); } #sheet .yr-doors .bp-pic, #sheet .yr-doors .yr-ic { display: block; width: 100%; height: 66px; object-fit: cover; } #sheet .yr-doors .yr-ic { display: flex; } #sheet .yr-doors b { display: block; margin-top: 7px; font-size: 14.5px; }
 #sheet .yr-arc { position: relative; display: grid; grid-template-columns: 52px repeat(5, 1fr); align-items: start; margin-top: 12px; } #sheet .yr-arc::before { content: ''; position: absolute; left: 62px; right: 24px; top: 23px; border-top: 4px dotted var(--c); opacity: .55; }
 #sheet .yr-arc > i { align-self: start; line-height: 46px; font: italic 700 18px/46px var(--serif); color: var(--c); } #sheet .yr-arc button { position: relative; padding: 0; min-height: 78px; text-align: center; }
 #sheet .yr-arc span { display: flex; align-items: center; justify-content: center; width: 46px; height: 46px; margin: 0 auto; border-radius: 50%; background: var(--paper); border: 2px dashed rgba(58, 42, 31, .4); } #sheet .yr-arc .ic { width: 24px; height: 24px; fill: rgba(58, 42, 31, .38); color: rgba(58, 42, 31, .38); }
