@@ -2667,9 +2667,22 @@ function cartLeast(state, src, d, g, room) {
 // other workshops; the ship takes the rest.
 // Within each: where a full cart load fits, then the nearest by road (block 3: before, only the nearest, so a harbor's
 // carts took one sack at a time to the bakery next door and the bakeries across town never got flour).
+// Who can ever take g (roomFor is 0 for every other building): kept for the tick. On an island of 429 buildings the carts
+// asked every home, park and school, some 400 times a tick, whether it takes planks: 39 % of all the rules' time.
+const TAKERS = new WeakMap();
+function takersOf(state, g) {
+  const k = state.tick + '|' + state.ver + '|' + state.b.length;
+  let c = TAKERS.get(state);
+  if (!c || c.k !== k || c.list !== state.b) {
+    const L = [];
+    for (const d of state.b) { const def = defOf(d); if (def.kind === 'market' || def.kind === 'harbor' || (def.kind === 'producer' && (def.uses || def.takes))) L.push(d); }
+    TAKERS.set(state, c = { k, list: state.b, L, g: {} });
+  }
+  return c.g[g] || (c.g[g] = c.L.filter((d) => { const def = defOf(d); return def.kind !== 'producer' || (def.uses && def.uses[g] !== undefined) || (def.takes && def.takes[g] !== undefined); }));
+}
 function consumerFind(state, src, g) {
   let best = null;
-  for (const d of state.b) {
+  for (const d of takersOf(state, g)) {
     if (d === src) continue;
     const room = Math.floor(roomFor(state, d, g) + 1e-9);
     if (room < 1) continue;
@@ -9966,8 +9979,10 @@ const ISLE_KINDS = { quarter: 1, railpair: 1, upgrade: 1 };
 // ---------- 4. decorations: only where homes need them, one ask per kind in three years, near those homes ----------
 // The homes whose level, or the next level open at her stage, needs a decoration nearby, and have none.
 function decoWant(s) {
-  const c = simCache(s);
-  if (c.decoWant) return c.decoWant;
+  // (kept for the hour: people move in and a stage opens without the map changing, and a saved island counted anew)
+  const c = simCache(s), key = s.month + ':' + s.mt + ':' + s.stage;
+  if (c.decoWant && c.decoWantK === key) return c.decoWant;
+  c.decoWantK = key;
   return (c.decoWant = homesOccupied(s).filter((h) => !homeHas(s, h, 'deco') && (LEVELS[h.level].needs.includes('deco') || (LEVELS[h.level + 1] && LEVELS[h.level + 1].stage <= s.stage && LEVELS[h.level + 1].needs.includes('deco')))));
 }
 function decoRested(s, t) { const m = isleState(s).decoLast[t]; return m !== undefined && s.month - m < ISLE.decoRest; }
@@ -16989,10 +17004,35 @@ function landParts(s, i, src, skip, fast) {
   return { v, parts };
 }
 
+// The sources that can reach the block of tiles q, in their own order.
+function landNear(src, q) {
+  const o = Object.assign({}, src), svc = {};
+  o.park = src.park.filter((b) => footDist(b, q) <= Math.max(LANDV.parkR[0], LANDV.parkR[1]));
+  o.deco = src.deco.filter(([b, r]) => footDist(b, q) <= r);
+  for (const k in src.svc) svc[k] = src.svc[k].filter(([b, r]) => footDist(b, q) <= r);
+  o.svc = svc;
+  o.stops = Array.from(src.stops).filter((i) => footDist(tile1(i), q) <= TR.tramWalk);
+  o.stations = src.stations.filter((b) => footDist(b, q) <= LANDV.stationR);
+  o.smoke = src.smoke.filter((c) => footDist(c[0], q) <= c[2]);
+  o.smell = src.smell.filter((b) => footDist(b, q) <= 2);
+  if (src.qt) o.qt = src.qt.filter((c) => footDist(c[0], q) <= c[3]);
+  return o;
+}
+
 // Every land tile's value this month (0 on the sea), worked out at the month's end and saved: state.lval = { m, v }.
 function landCompute(s) {
   const n = MAP_W * MAP_H, v = new Array(n).fill(0), src = landSources(s);
-  for (let i = 0; i < n; i++) if (s.terrain[i] !== SEA) v[i] = landParts(s, i, src, 0, true).v;
+  // (block by block, asking only what reaches the block: every tile asked every shop and chimney of the island, and the
+  // month's end stood still for a second on a big one)
+  const B = 8;
+  for (let by = 0; by < MAP_H; by += B) for (let bx = 0; bx < MAP_W; bx += B) {
+    const q = { x: bx, y: by, w: Math.min(B, MAP_W - bx), h: Math.min(B, MAP_H - by) };
+    let near = null;
+    for (let y = by; y < by + q.h; y++) for (let x = bx; x < bx + q.w; x++) {
+      const i = tileIdx(x, y);
+      if (s.terrain[i] !== SEA) v[i] = landParts(s, i, near || (near = landNear(src, q)), 0, true).v;
+    }
+  }
   s.lval = { m: s.month, v };
   if (s._c) s._c.lvH = null;
   return s.lval;
@@ -17014,7 +17054,10 @@ function landWorks(s, b) {
   if (!c.lvW) c.lvW = {};
   if (c.lvW[key]) return c.lvW[key];
   const i = tileIdx(b.x + ((b.w - 1) >> 1), b.y + ((b.h - 1) >> 1));
-  return (c.lvW[key] = landParts(s, i, null, b.id, !!c.lvFast));
+  // (the sources once a tick: every works asked for the whole island's list and its noise again)
+  const k = s.tick + ':' + s.ver + ':' + (s.lval ? s.lval.m : -1);
+  if (!c.lvS || c.lvS.k !== k) c.lvS = { k, src: landSources(s) };
+  return (c.lvW[key] = landParts(s, i, c.lvS.src, b.id, !!c.lvFast));
 }
 // The rent factor for land worth v, and the works' upkeep factor.
 function landRentK(v) { return 1 + LANDV.rentK * (v - LANDV.rentPivot) / 100; }
@@ -23851,6 +23894,49 @@ function chSpanTiles(state, tiles) {
   return out;
 }
 
+// Can the sea tile (x, y) carry a bridge at all: a straight run of at most CH.span sea tiles through it, land a road can
+// stand on at both ends, one of them in new land she holds. The finger asks this while it draws (ui/roads_ui.js).
+function chSpanOk(state, x, y) {
+  if (!chOn(state) || !state.world || !inMap(x, y) || state.terrain[tileIdx(x, y)] !== SEA) return false;
+  const T = state.terrain, occ = occMap(state);
+  const walk = (dx, dy) => {
+    let k = 1;
+    while (k <= CH.span && inMap(x + dx * k, y + dy * k) && T[tileIdx(x + dx * k, y + dy * k)] === SEA) { if (occ[tileIdx(x + dx * k, y + dy * k)]) return null; k++; }
+    const X = x + dx * k, Y = y + dy * k;
+    if (!inMap(X, Y) || T[tileIdx(X, Y)] === SEA) return null;
+    const i = tileIdx(X, Y);
+    return state.road[i] || canRoad(state, X, Y) === '' ? { k, r: state.region[i] >= WORLD.r0 } : null;
+  };
+  if (occ[tileIdx(x, y)]) return false;
+  for (const [dx, dy] of [[1, 0], [0, 1]]) {
+    const a = walk(dx, dy), b = a && walk(-dx, -dy);
+    if (a && b && a.k + b.k - 1 <= CH.span && (a.r || b.r)) return true;
+  }
+  return false;
+}
+// New land she holds that no road of hers reaches yet, and the nearest strait a bridge can cross from a road's own land:
+// { id, at: [x, y] } or null.
+function chApart(state, id) {
+  if (!chOn(state) || !worldIsOpen(state, id)) return null;
+  for (let i = 0; i < state.road.length; i++) if (state.road[i] && state.region[i] === id) return null;
+  let best = null;
+  for (let i = 0; i < state.terrain.length; i++) {
+    if (state.region[i] !== id || state.terrain[i] === SEA) continue;
+    const x = i % MAP_W, y = (i / MAP_W) | 0;
+    for (const [dx, dy] of DIRS4) {
+      let k = 1;
+      while (k <= CH.span && inMap(x + dx * k, y + dy * k) && state.terrain[tileIdx(x + dx * k, y + dy * k)] === SEA) k++;
+      const X = x + dx * k, Y = y + dy * k;
+      if (k < 2 || !inMap(X, Y) || state.terrain[tileIdx(X, Y)] === SEA || state.region[tileIdx(X, Y)] === id || !chSpanOk(state, x + dx, y + dy)) continue;
+      let far = 99;
+      for (let b = -6; b <= 6; b++) for (let a = -6; a <= 6; a++) if (inMap(X + a, Y + b) && state.road[tileIdx(X + a, Y + b)]) far = Math.min(far, Math.abs(a) + Math.abs(b));
+      const sc = far * 2 + k;
+      if (!best || sc < best.sc) best = { sc, id, at: [x + (dx * k) / 2 + 0.5, y + (dy * k) / 2 + 0.5] };
+    }
+  }
+  return best;
+}
+
 {
   // the road tool's plan: a stroke's sea tiles that make a bridge are laid at the bridge's price
   const _rp = roadPlan;
@@ -28412,6 +28498,14 @@ function c4Trouble(s, b) {
 }
 function c4Fix(s, t) { return BUILDINGS[t] && BUILDINGS[t].stage <= s.stage ? { tool: t, cost: BUILDINGS[t].cost } : null; }
 function c4GoodName(g) { return GOODS[g] ? GOODS[g].name.toLowerCase() : g; }
+// A building on a street of its own: no way by road to the pier's town, where most of the homes stand.
+function c4Apart(s, b) {
+  const pier = s.b.find((o) => o.type === 'pier');
+  if (!pier || !bNets(s, b).length || roadJoined(s, b, pier)) return false;
+  let n = 0, on = 0;
+  for (const h of s.b) if (h.type === 'casita') { n++; if (roadJoined(s, h, pier)) on++; }
+  return n >= 4 && on * 2 > n;
+}
 function c4WorksRoot(s, b, depth) {
   const k = c4Trouble(s, b), d = defOf(b);
   if (!k) return null;
@@ -28421,6 +28515,9 @@ function c4WorksRoot(s, b, depth) {
   try { f = stopFix(s, b); } catch (e) { f = null; }
   if (k === 'yard') {
     const g = d.makes;
+    // (31 Dec, played to 1985: two roasteries and five markets on a street of their own, no road to the town, each
+    // roastery "Nothing takes its coffee · Market". The street is what is missing, whatever stands on it)
+    if (c4Apart(s, b)) return { why: 'road', icon: 'road', line: 'No road to the town', fix: { tool: 'road', cost: TUNE.roadCost }, loss };
     // (food, bread and meat for the homes: a full yard there is plenty while a market takes it, not a stop: lossOf)
     if (typeof LOCAL_GOODS !== 'undefined' && LOCAL_GOODS.includes(goodNeed(g)) && takerState(s, b) !== 'none') return null;
     // nothing leaves the island: the ship takes it once a harbour stands
@@ -28443,6 +28540,10 @@ function c4WorksRoot(s, b, depth) {
     // (a crop: a market never takes cane; the works that uses it does. The smoke's 1930 cane field said "Nothing takes its
     // cane · Market · $2,000": more cane than the distillery uses, so the fix is another works that takes cane)
     if (GOODS[g] && GOODS[g].inner) return { why: 'yard', icon: c4Icon(g), line: 'More ' + c4GoodName(g) + ' than the works use', fix: c4Fix(s, takerTool(g)), loss };
+    // (what the ship takes and no home eats: the car works, 58 tiles from the harbor, "Nothing takes its cars · Market",
+    // and the panel sold a market every month. A market never takes a car; its carts are on a long road)
+    const far = longCart(s, b);
+    if (!NEED_GOODS.includes(goodNeed(g))) return { why: 'yard', icon: c4Icon(g), line: far ? 'Its harbor is ' + (far.path.length - 1) + ' tiles away' : 'The ship takes no more ' + c4GoodName(g), fix: c4Fix(s, 'harbor'), loss };
     return { why: 'yard', icon: c4Icon(g), line: 'Nothing takes its ' + c4GoodName(g), fix: c4Fix(s, EXPORTABLE.includes(g) && !countHarbors(s) ? 'harbor' : 'market'), loss };
   }
   if (k === 'input') {
@@ -28451,6 +28552,16 @@ function c4WorksRoot(s, b, depth) {
     if (g === 'flour') return countHarbors(s) ? null : { why: 'harbor', icon: 'anchor', line: 'Lacks flour (no harbor)', fix: c4Fix(s, 'harbor'), loss };
     if (f && f.plan) { let p = null; try { p = planOf(s, f.plan); } catch (e) { p = null; } return { why: 'road', icon: 'road', line: 'No road to its ' + c4GoodName(g), fix: p ? { plan: f.plan, cost: p.cost } : { tool: 'road', cost: TUNE.roadCost }, loss }; }
     const src = (f && f.tool) || makerOf(g);
+    // (the works that make it stand, and stand still for want of their own input: that is the root. The car works lacked
+    // planks, three sawmills waited for logs, and the panel went on selling a fourth sawmill)
+    if (!TUNE.sameWorksOff && (depth || 0) < 3) {
+      const makers = s.b.filter((o) => o !== b && o.open !== false && defOf(o).kind === 'producer' && defOf(o).makes === g);
+      if (makers.length) {
+        const roots = makers.map((o) => c4WorksRoot(s, o, (depth || 0) + 1));
+        // (one just built, or one at work: another would be too many too soon)
+        if (roots.every((r) => r && r.fix)) return { why: 'input', icon: roots[0].icon, line: 'Lacks ' + c4GoodName(g) + ': the ' + defOf(makers[0]).name.toLowerCase() + ' ' + roots[0].line.replace(/^./, (x) => x.toLowerCase()), fix: roots[0].fix, loss };
+      }
+    }
     return { why: 'input', icon: c4Icon(g), line: 'Lacks ' + c4GoodName(g), fix: c4Fix(s, src), loss };
   }
   return null;
@@ -29077,6 +29188,8 @@ function wallFind(s) {
     if (occ[i]) {
       const b = bById(s, occ[i]), d = b && defOf(b);
       if (!b || !d || b.type === 'pier' || b.type === 'residence' || d.kind === 'fixed' || d.project || b.wip || b.build) return -1;
+      // (the island's only market stays: its loss halved a town of 460 people, 31 Dec)
+      if (d.kind === 'market' && folkOn() && s.b.filter((o) => defOf(o).kind === 'market').length < 2) return -1;
       return WALL.cost;
     }
     if (s.terrain[i] === FOREST) return canClear && tileOpenAt(s, i) ? 4 : -1;
@@ -29316,6 +29429,9 @@ function isleWish(s) {
   if (m) { out.n = +m[1].replace(/,/g, ''); out.of = +m[2].replace(/,/g, ''); out.frac = out.of ? out.n / out.of : 0; }
   const st = g.step, p = g.p, pl = st && st.plan;
   if (p && p.kind === 'g3up') return Object.assign(out, { part: pl, label: p.name.replace(/^the /, '').replace(/^./, (x) => x.toUpperCase()), cost: p.cost });
+  // (the airport's next part: it may move the field, so the button opens the building's own card and she decides there.
+  // The row stood with no button at all: "Jet-age airport 0 / 5")
+  if (p && pl && pl.id && p.name && !pl.type) return Object.assign(out, { card: pl.id, label: p.name.replace(/^the /, '').replace(/^./, (x) => x.toUpperCase()) });
   // (a street planned for the new land, a line of trams: she draws the road, she picks the school's lot)
   const t = !st ? '' : pl && (pl.kind === 'quarter' || (pl.kind === 'land' && !pl.build)) ? 'road' : pl && pl.type && BUILDINGS[pl.type] ? pl.type : st.tool || '';
   if (t && t !== 'tram') { out.tool = t; out.cost = BUILDINGS[t] ? BUILDINGS[t].cost : 0; }
@@ -31494,6 +31610,173 @@ function srWind(state, trail, a, b, hgt) {
   return null;
 }
 
+// ---- src/sim/rallyroute.js
+// A route drawn in the rally, kept on the island (31 Dec 2026, nova/keeproute). Tomáš: "when I draw the map there, roads
+// are made there, but when I go back to the island they are gone again".
+// The rally still never writes the island: it leaves the tiles its drawn stage runs over in its own store
+// (rally/src/ui/ui.js, `laid`). Here they become a plan for a curvy road (sim/highroad.js): the same rules and prices as a
+// road drawn by hand, so nothing is pulled down and nothing is free. Where a road cannot stand (a home or a field, too much
+// water, land that is not hers) the road goes round when there is a short way round; else that piece is left out and shown.
+// State (saved, only once such a route came): state.rr = { k: the route's key, t: its tiles, off: 1 (put away) or 2 (built) }.
+// Kill switch: TUNE.rrOff.
+
+const RR = {
+  round: 8,    // tiles a way round may be longer than the straight way
+  min: 3,      // a piece with fewer new tiles that touches no road is not worth having
+  max: 1500,   // tiles kept
+  join: 12,    // the longest link from the route to the nearest street
+};
+function rrOn(state) { return !TUNE.rrOff && srOn() && !!state && MAP_W > 0; }
+
+// The route the rally left: true if it is a new one. Anything odd is ignored.
+function rrTake(state, laid) {
+  if (!rrOn(state) || !laid || typeof laid.k !== 'string' || laid.w !== MAP_W || !Array.isArray(laid.t) || laid.t.length < 2) return false;
+  if (state.rr && state.rr.k === laid.k) return false;
+  const t = laid.t.filter((i) => Number.isInteger(i) && i >= 0 && i < MAP_W * MAP_H).slice(0, RR.max);
+  if (t.length < 2) return false;
+  state.rr = { k: laid.k.slice(0, 20), t };
+  return true;
+}
+
+// What can be built of it now: { legs: [[tile, ...], ...], add: new tiles, n, cost, bridges, gaps: [{ t: [tiles], why }],
+// links: ways added to reach her streets, alone: pieces no street is near, old: 1 when all of it stands }. Nothing in state changes.
+function rrPlan(state) {
+  if (!rrOn(state) || !state.rr || state.rr.off === 2) return null;
+  const key = state.ver + ':' + state.rr.k + ':' + state.stage + ':' + state.month;
+  if (state._rrC && state._rrC.key === key) return state._rrC.p;
+  const p = rrWork(state);
+  // (not saved and not counted: a place to keep the answer)
+  Object.defineProperty(state, '_rrC', { value: { key, p }, enumerable: false, configurable: true, writable: true });
+  return p;
+}
+function rrWork(state) {
+  const T = state.terrain, X = (i) => i % MAP_W, Y = (i) => (i / MAP_W) | 0, far = (a, b) => Math.abs(X(a) - X(b)) + Math.abs(Y(a) - Y(b));
+  // a copy with its own roads: each leg sees the ones before it, so the route may cross itself
+  const v = Object.assign({}, state, { road: state.road.slice(), sr: Object.assign({}, state.sr || {}), _srOn: true, _roadKind: 1 });
+  v._c = null; simCache(v).occ = occMap(state);
+  const wet = (i) => !v.road[i] && (T[i] === SEA || terrWet(T[i])), why = (i) => (v.road[i] ? '' : srWhy(v, i));
+  const legs = [], gaps = [], gap = (t, w) => { t = t.filter((i) => !v.road[i]); if (t.length) gaps.push({ t, why: w || 'No way there' }); };
+  const lay = (leg) => { for (const i of leg) if (!v.road[i]) { v.road[i] = 1; v.sr[i] = 1; } if (leg.length > 1) legs.push(leg); };
+  let leg = [], miss = [];
+  // (the leg lies on the copy at once: a later part that meets it is a crossing, not a second road beside it)
+  const end = () => { lay(leg); leg = []; };
+  for (const w of state.rr.t) {
+    if (wet(w)) { miss.push(w); continue; }
+    if (why(w)) { miss.push(w); continue; }
+    if (!leg.length) { gap(miss, rrWhy(state, miss)); miss = []; leg = [w]; continue; }
+    const last = leg[leg.length - 1];
+    if (w === last) { miss = []; continue; }
+    const pv = leg[leg.length - 2], dir = pv === undefined ? -1 : DIRS4.findIndex(([dx, dy]) => last - pv === dx + dy * MAP_W);
+    const way = srFind(v, last, w, dir, leg.length > 1 ? new Set(leg.slice(-6)) : null) || (leg.length > 1 ? srFind(v, last, w, dir, null) : null);
+    let ok = way && way.length <= far(last, w) + RR.round;
+    if (ok) {
+      const run = [last].concat(way), wets = way.filter(wet);
+      if (wets.length) {
+        // over water: whole or not at all
+        const p = roadPlan(v, run);
+        if (p.whole || p.bad.length) ok = false;
+      }
+    }
+    if (ok) { for (const i of way) { leg.push(i); if (!v.road[i]) { v.road[i] = 1; v.sr[i] = 1; } } miss = []; } else {
+      end(); gap(miss, rrWhy(state, miss)); miss = []; leg = [w];
+    }
+  }
+  end(); gap(miss, rrWhy(state, miss));
+  // a piece of a single tile is no road, and must not count as a neighbour of the others below
+  for (let q = legs.length - 1; q >= 0; q--) if (legs[q].length < 2) legs.splice(q, 1);
+  const kept = new Set(legs.flat());
+  for (let i = 0; i < v.road.length; i++) if (v.road[i] && !state.road[i] && !kept.has(i)) { v.road[i] = 0; if (!(state.sr && state.sr[i])) delete v.sr[i]; }
+  // where it meets itself or a street, a corner that only doubles the tile across the square is no road: the leg takes that tile
+  for (let round = 0, any = true; any && round < 6; round++) {
+    any = false;
+    for (let q = 0; q < legs.length; q++) for (let k = 0; k < legs[q].length; k++) {
+      const x = legs[q][k]; if (state.road[x] || !v.road[x]) continue;
+      const nb = srNb(v.road, x);
+      // (a step out and straight back: the line only grazed that tile, and it would be a stub beside the road)
+      if (nb.length === 1 && k > 0 && k < legs[q].length - 1 && legs.every((L) => L[0] !== x && L[L.length - 1] !== x)) {
+        v.road[x] = 0; if (!(state.sr && state.sr[x])) delete v.sr[x]; any = true;
+        for (let j = 0; j < legs.length; j++) if (legs[j].includes(x)) legs[j] = rrChain(legs[j].filter((i) => i !== x));
+        k = Math.max(-1, k - 2); continue;
+      }
+      if (terrWet(T[x]) || T[x] === SEA || nb.length !== 2 || X(nb[0]) === X(nb[1]) || Y(nb[0]) === Y(nb[1])) continue;
+      const c = nb[0] + nb[1] - x; if (!v.road[c] || terrWet(T[c]) || T[c] === SEA) continue;
+      v.road[x] = 0; if (!(state.sr && state.sr[x])) delete v.sr[x]; any = true;
+      for (let j = 0; j < legs.length; j++) if (legs[j].includes(x)) legs[j] = rrChain(legs[j].map((i) => (i === x ? c : i)));
+    }
+  }
+  for (let q = legs.length - 1; q >= 0; q--) if (legs[q].length < 2) legs.splice(q, 1);
+  // a road leads somewhere: a leg that meets no street of hers gets a link from its nearer end to the nearest one
+  let links = 0, alone = 0;
+  const town = (from) => { // the road tiles joined to `from`, over the copy
+    const seen = new Set([from]), q = [from]; let hers = false;
+    for (let h = 0; h < q.length && !hers; h++) { if (state.road[q[h]]) hers = true; for (const j of srNb(v.road, q[h])) if (!seen.has(j)) { seen.add(j); q.push(j); } }
+    return hers;
+  };
+  for (const L of legs.slice()) {
+    if (town(L[0])) continue;
+    let best = null;
+    for (const e of [L[0], L[L.length - 1]]) {
+      const near = [];
+      for (let y = Math.max(0, Y(e) - RR.join); y <= Math.min(MAP_H - 1, Y(e) + RR.join); y++) for (let x = Math.max(0, X(e) - RR.join); x <= Math.min(MAP_W - 1, X(e) + RR.join); x++) { const i = tileIdx(x, y); if (state.road[i] && far(i, e) <= RR.join) near.push(i); }
+      near.sort((a, b) => far(a, e) - far(b, e));
+      for (const i of near.slice(0, 6)) {
+        const w = srFind(v, e, i, -1, null); if (!w || w.length > RR.join + 4 || (best && w.length >= best.length)) continue;
+        const run = [e].concat(w), p = roadPlan(v, run); if (!p.whole && !p.bad.length) best = run;
+      }
+    }
+    if (best) { links++; lay(best); } else alone++;
+  }
+  // the price, leg by leg on a copy as it is today
+  const u = Object.assign({}, v, { road: state.road.slice(), sr: Object.assign({}, state.sr || {}) });
+  u._c = null; simCache(u).occ = occMap(state);
+  const out = { legs: [], add: [], n: 0, cost: 0, bridges: 0, gaps, old: 0, links, alone };
+  for (const L of legs) {
+    // (a step out and back that only led to a leg left out above is a stub: not built)
+    for (let k = 0; k + 2 < L.length; k++) if (L[k] === L[k + 2] && !u.road[L[k + 1]]) { L.splice(k + 1, 2); k = Math.max(-1, k - 2); }
+    const p = roadPlan(u, L);
+    if (!p.add.length) continue;
+    if (p.bad.length) { gap(L, p.bad[0].why); continue; }
+    if (p.add.length < RR.min && !L.some((i) => u.road[i])) continue;
+    let was = false;
+    for (const i of L) { const b = !u.road[i] && (T[i] === SEA || T[i] === WATER); if (b && !was) out.bridges++; was = b; }
+    for (const i of p.add) { u.road[i] = 1; u.sr[i] = 1; }
+    out.legs.push(L); out.add.push(...p.add); out.cost += p.cost;
+  }
+  out.n = out.add.length; out.old = !out.n && !gaps.length ? 1 : 0;
+  return out;
+}
+// A chain of tiles after a corner was moved: no tile twice in a row, no step out and back at its ends.
+function rrChain(t) {
+  const L = t.filter((i, k) => !k || i !== t[k - 1]), next = (a, b) => Math.abs(a % MAP_W - b % MAP_W) + Math.abs(((a / MAP_W) | 0) - ((b / MAP_W) | 0)) === 1;
+  while (L.length > 1 && !next(L[0], L[1])) L.shift();
+  while (L.length > 1 && !next(L[L.length - 1], L[L.length - 2])) L.pop();
+  return L;
+}
+// Why a piece is left out, in her words.
+function rrWhy(state, t) {
+  const T = state.terrain, occ = occMap(state);
+  if (t.some((i) => occ[i])) return 'Something stands there';
+  const n = t.filter((i) => T[i] === SEA || terrWet(T[i])).length;
+  if (n && n * 2 >= t.length) return 'Water too wide for a bridge';
+  for (const i of t) { const w = T[i] === SEA ? '' : srWhy(state, i); if (w) return w; }
+  return 'No way there';
+}
+
+// Builds what the plan says, whole or not at all: { built, cost, why }.
+function rrBuild(state) {
+  const p = rrPlan(state);
+  if (!p || !p.n) return { built: 0, cost: 0, why: 'Nothing to build' };
+  if (state.money < p.cost) return { built: 0, cost: 0, why: 'Not enough money' };
+  const on = state._srOn, kind = state._roadKind;
+  let built = 0, cost = 0;
+  state._srOn = true; state._roadKind = 1;
+  for (const L of p.legs) { const r = placeRoad(state, L); built += r.built; cost += r.cost; }
+  state._srOn = on; state._roadKind = kind;
+  // (what it left out she may draw by hand: the offer does not come back)
+  if (built) state.rr.off = 2;
+  return { built, cost, why: '' };
+}
+
 // ---- src/sim/gardens.js
 // The vertical garden (30 Dec 2026, nova/up-gardens). Tomáš, 30 Dec: the game "must simulate all of life ... from atomic
 // research through building vertical gardens to supplying space". A glass tower in the city that grows food where no
@@ -32721,11 +33004,19 @@ function wiBooks(state) {
 function wiWhyNot(state, id) {
   const V = WI[id], d = BUILDINGS[V.type];
   if (!wiOn()) return 'Not on this island';
-  if (id === 'supply') return wiOwned(state, id).length ? '' : 'After the first crew has flown';
+  // (once they have flown: what the Station itself still waits for. It said "After the first crew has flown" for ever,
+  // so the plan never showed)
+  if (id === 'supply') return wiOwned(state, id).length ? '' : typeof suFlown === 'function' && suFlown(state) && suSite(state) ? suOpenWhy(state, SU_ORDER[0]) : 'After the first crew has flown';
   if (state.b.some((b) => b.type === V.type)) return '';
   if (d.stage > state.stage) return 'Opens at ' + (typeof STAGES !== 'undefined' && STAGES[d.stage] ? STAGES[d.stage].name : 'a later stage');
   if (d.year && yearOf(state) < d.year) return 'Opens in ' + d.year;
-  return '';
+  const f = wiFirst(state, id);
+  return f.length ? 'Needs ' + listAnd(f.map((t) => 'the ' + BUILDINGS[t].name.toLowerCase())) : '';
+}
+// What the plan's own building cannot stand without (types of buildings): the shelf locks it for that, so the plan may not
+// put it in her hand either ("Build" armed a car works the ground then refused with "No room left for it").
+function wiFirst(state, id) {
+  return ({ cars: ['power'], space: ['power'], gardens: ['waterworks', 'power'] }[id] || []).filter((t) => BUILDINGS[t] && !projectOn(state, BUILDINGS[t].gives || t));
 }
 function wiEst(state, id) {
   const V = WI[id], d = BUILDINGS[V.type], cost = () => Math.round(d.jobs * wageNow(state) + upkeepOf(d));
@@ -35191,6 +35482,444 @@ function gdView(state) {
     shop: gdShop(state).map((k) => Object.assign({ k, why: gdBuyWhy(state, k), poor: state.money < GD_UNITS[k].price }, GD_UNITS[k])),
     room: { sea: gdRoom(state, 'sea'), air: gdRoom(state, 'air') },
   };
+}
+
+// ---- src/sim/year.js
+// The island's year (31 Dec 2026, `nova/flow`; docs/YEAR.md). Tomáš, 31 Dec (from Slovak): "it never occurs to the player
+// that he could drive a rally or look after the army; the game looks very fragmented, some flow is missing".
+// THE RULE, in one sentence: once a year something comes to the island, and what was there last brings the next.
+// Two kinds take turns: a DAY (the regatta, the rally, the air day, the Guard's day: she may take part herself, on that
+// part's own page) and a VISITOR (somebody who wants the next big thing, because of what the island already has).
+// This file holds what is remembered and what a day does to the mood; who can come is asked by ui/year_ui.js, so an
+// island nobody looks at (the tests' players) is the same to the byte.
+// State: state.yv = { m (the month the last one came), k (its id), a: 0 waits | 1 answered, seen, days: { id: { n, best, last } },
+//   off: { visitor or 'd-' + day: the month it came last }, mood: { id, v, place, of, by, m } }. Absent until the first one.
+// The same day comes back after three years at the earliest: with nothing else to come, a year may stay quiet.
+// What a day gives: happiness for 12 months, never a minus, no money (docs/MONEY.md 3.7). TUNE.yearOff: nothing of this.
+TUNE.yearOff = false;
+const YR = { every: 12, mood: 12, again: 36, back: 72, dev: 30, stage: 2, win: 5, podium: 4, part: 3, crew: 1 };
+function yrOn() { return !TUNE.yearOff; }
+function yrState(s) { return s.yv || (s.yv = { m: s.month - YR.every, k: '', a: 1, seen: 0, days: {}, off: {}, mood: null }); }
+// What waits for her now (null: nothing).
+function yrNow(s) { const y = yrOn() && s && s.yv; return y && y.k && !y.a && s.month - y.m < YR.every ? y.k : null; }
+function yrDue(s) { return yrOn() && s.stage >= YR.stage && (!s.yv || s.month - s.yv.m >= YR.every); }
+function yrRest(s, id) { const m = s.yv && s.yv.off['d-' + id]; return m !== undefined && m !== null && s.month - m < YR.again; }
+function yrCome(s, id, visitor) { const y = yrState(s); y.m = s.month; y.k = id; y.a = 0; y.seen = 0; if (visitor) y.off[id] = s.month; }
+function yrAnswer(s) { const y = yrState(s); y.a = 1; }
+function yrHash(a, b) { let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263)) | 0; h = Math.imul(h ^ (h >>> 13), 1103515245); h ^= h >>> 16; return (h >>> 0) / 4294967296; }
+function yrGain(place, by) { return by !== 'you' ? YR.crew : place === 1 ? YR.win : place > 0 && place <= 3 ? YR.podium : YR.part; }
+// The day is over: the town talks about it for a year.
+function yrHeld(s, id, place, of, by) {
+  const y = yrState(s), d = y.days[id] || (y.days[id] = { n: 0, best: 0, last: 0 });
+  d.n++; d.last = s.month;
+  if (by === 'you' && place > 0 && (!d.best || place < d.best)) d.best = place;
+  y.mood = { id, v: yrGain(place, by), place, of, by, m: s.month };
+  if (y.k === id) y.a = 1;
+  s.happy = happyCalc(s).value;
+  return y.mood;
+}
+// Nobody of hers drove: the island's own man comes home second to fifth.
+function yrCrew(s, id, of) {
+  // (the rally's crew is the car works' own: the place its yearly result will say, sim/carworks.js)
+  if (id === 'rally' && s.cw && typeof cwkCrewPlace === 'function') return yrHeld(s, id, cwkCrewPlace(s, yearOf(s)), CWK.field, 'crew');
+  return yrHeld(s, id, 2 + Math.floor(yrHash(s.seed + id.length * 7, s.month) * Math.min(4, of - 1)), of, 'crew');
+}
+function yrMood(s) { const w = yrOn() && s.yv && s.yv.mood; return w && s.month - w.m < YR.mood ? w : null; }
+{
+  const _hc = happyCalc;
+  happyCalc = function (state) {
+    const r = _hc.apply(this, arguments), w = yrMood(state);
+    if (w) { r.parts.push({ label: YR_NAME[w.id] || 'The year\'s day', v: w.v }); r.value = Math.max(0, Math.min(100, r.value + w.v)); }
+    return r;
+  };
+}
+const YR_NAME = { regatta: 'The regatta', rally: 'The rally', air: 'The air day', guard: 'The Guard\'s day' };
+
+// ---- src/sim/folk.js
+// People, work and markets (31 Dec 2026, `nova/people`; docs/PEOPLE.md). Tom, 30 Dec: "a market is meant to serve 400
+// people, I have 900 on the island and already had to build about 10 markets"; "something must be devised for migration";
+// "employment and unemployment are not clear".
+// Measured first: on the island of 1,444 people eleven markets had room for 400 each and most of them served 8 to 60:
+// what ran out was their reach (8 tiles), not their room. And the panel went on offering "Market" where no lot could
+// reach the homes without one: the on-screen player built 24 markets for 400 people and three homes still had none.
+// 1. Reach: a market 12 tiles (was 8), a covered market 14 (10), a department store 17 (13): the room it promises is the
+//    limit now. Food and bread shelves grow with the room (a covered market kept the small market's shelf).
+// 2. Room: people go to the nearest market, school, clinic or church that has room, not to the full one next door.
+// 3. Advice: a market, school, clinic, church or park is offered only when a free lot reaches homes that lack one, and
+//    the button goes to the lot that reaches most of them. None: the fix is another one (enlarge, move), never one more.
+// 4. Migration: work that waits brings half as many again by the boat; in a town of 300 and more with over a third of its
+//    hands without work the boats bring fewer, down to three quarters. Nobody is sent away for want of work.
+// No price, wage or rent changes. Nothing is saved. Off: TUNE.folkOff (all), folkReachOff (1), folkBoatOff (4).
+const FOLK = { reach: { market: 12, covered: 14, store: 17 }, old: { market: TUNE.marketReach, covered: BUILDINGS.covered.reach, store: BUILDINGS.store.reach },
+  shelf: ['food', 'bread'], shelfMax: 4, over: 1.25, wait: 3, seen: 0.2, easy: 0.35, hard: 0.7, few: 0.75, many: 1.5, from: 60, slowFrom: 300 };
+for (const k of ['folkOff', 'folkReachOff', 'folkBoatOff']) if (TUNE[k] === undefined) TUNE[k] = false;
+function folkOn() { return !TUNE.folkOff; }
+// (after a switch is changed: the reaches as they are to be)
+function folkApply() {
+  const r = folkOn() && !TUNE.folkReachOff ? FOLK.reach : FOLK.old;
+  TUNE.marketReach = r.market; BUILDINGS.covered.reach = r.covered; BUILDINGS.store.reach = r.store;
+}
+folkApply();
+
+// ---------- 1. the shelf follows the room ----------
+{
+  const _rf = roomFor;
+  roomFor = function (state, d, g) {
+    const r = _rf.apply(this, arguments);
+    if (!folkOn() || TUNE.folkReachOff || defOf(d).kind !== 'market' || !d.open || !(d.workers > 0) || !FOLK.shelf.includes(goodNeed(g)) || !marketWants(state, d, g)) return r;
+    return r + Math.round(TUNE.marketCap * (Math.max(1, Math.min(FOLK.shelfMax, vtCap(d) / VT.cap.market)) - 1));
+  };
+}
+
+// The homes the old reach had shop first; those from farther away take what is left (on an island short of food the wider
+// reach takes nothing from anybody). And of the ship's goods (rum, coffee, cigars ...) a market stocks for them only what
+// no nearer market does: eleven shelves of cigars would be the ship's loss ($870 a month on the island of 1,444).
+let folkPart = '';
+function folkSplit(state, m) {
+  const c = simCache(state);
+  if (!c.fkSplit) c.fkSplit = {};
+  if (c.fkSplit[m.id]) return c.fkSplit[m.id];
+  const near = [], far = [], own = [], R = FOLK.old[m.type] || TUNE.marketReach, reach = homeReach(state);
+  for (const h of marketHomes(state, m.id)) {
+    if (footDist(m, h) <= R) { near.push(h); continue; }
+    far.push(h);
+    let best = m, bd = footDist(m, h);
+    for (const id of reach[h.id].markets) { const o = bById(state, id), d = footDist(o, h); if (o.open && (d < bd || (d === bd && id < best.id))) { best = o; bd = d; } }
+    if (best === m) own.push(h);
+  }
+  return (c.fkSplit[m.id] = { near, far, own });
+}
+{
+  const _mh = marketHomes;
+  marketHomes = function (state, mid) {
+    if (!folkPart) return _mh.apply(this, arguments);
+    const p = folkPart, m = bById(state, mid);
+    folkPart = '';
+    try { return folkSplit(state, m)[p]; } finally { folkPart = p; }
+  };
+  const _mt = marketTick;
+  marketTick = function (state, m) {
+    if (!folkOn() || TUNE.folkReachOff || !m.open || !m.workers || !folkSplit(state, m).far.length) return _mt.apply(this, arguments);
+    try { folkPart = 'near'; _mt.apply(this, arguments); folkPart = 'far'; return _mt.apply(this, arguments); } finally { folkPart = ''; }
+  };
+  const _mw = marketWants;
+  marketWants = function (state, m, g) {
+    const r = _mw.apply(this, arguments), need = goodNeed(g);
+    if (!r || !folkOn() || TUNE.folkReachOff || FOLK.shelf.includes(need)) return r;
+    const q = folkSplit(state, m), want = (h) => homeWants(state, h).includes(need);
+    return q.near.some(want) || q.own.some(want);
+  };
+}
+
+// ---------- 2. the nearest one with room ----------
+{
+  const _vl = vtLoads;
+  vtLoads = function (state) {
+    if (!folkOn()) return _vl.apply(this, arguments);
+    const c = simCache(state), key = state.month + ':' + state.mt;
+    if (c.fkLoad && c.fkLoad.key === key) return c.fkLoad.by;
+    const by = {}, reach = homeReach(state), ok = {};
+    const up = (id) => (ok[id] === undefined ? (ok[id] = serviceOk(state, id)) : ok[id]);
+    for (const h of state.b) {
+      const r = h.type === 'casita' && h.res ? reach[h.id] : null;
+      if (!r) continue;
+      for (const k of VT_KINDS) {
+        // (the square under Market Arches: its people take no room at the market, sim/quarters.js)
+        if (k === 'market' && typeof qtTower === 'function' && qtTower(h) && h.qt && h.qt.form === 1) continue;
+        let best = null, bf = 2, bd = 1e9;
+        for (const id of k === 'market' ? r.markets : r.svc[k] || []) {
+          if (!up(id)) continue;
+          const s = bById(state, id), cap = vtCap(s), full = cap && (by[id] || 0) + h.res > cap ? 1 : 0, d = footDist(s, h);
+          if (full < bf || (full === bf && (d < bd || (d === bd && id < best.id)))) { best = s; bf = full; bd = d; }
+        }
+        if (best) by[best.id] = (by[best.id] || 0) + h.res;
+      }
+    }
+    c.fkLoad = { key, by };
+    return by;
+  };
+}
+
+// ---------- 3. a building that helps, or none ----------
+function folkGives(t) { const d = BUILDINGS[t]; return !d ? '' : d.kind === 'market' ? 'market' : d.kind === 'service' && SERVICE_NEEDS.includes(d.gives) ? d.gives : ''; }
+// The providers of a need that a home reaches (open or not, with workers or not).
+function folkHas(s, h, need) { const r = homeReach(s)[h.id]; return !r ? [] : need === 'market' ? r.markets : r.svc[need] || []; }
+// The homes with people that reach none.
+function folkWithout(s, need) {
+  const c = simCache(s), k = need + s.month + ':' + s.mt;
+  if (!c.fkNo) c.fkNo = {};
+  return c.fkNo[k] || (c.fkNo[k] = homesOccupied(s).filter((h) => !folkHas(s, h, need).length));
+}
+// How many of the homes list a building of type t on lot (x, y) would reach.
+function folkReached(s, t, x, y, list, w, h) {
+  const d = BUILDINGS[t], f = { x, y, w: w || d.w, h: h || d.h }, R = bReach(d);
+  const near = list.filter((o) => footDist(f, o) <= R);
+  return needsRoad(d) && near.length ? near.filter((o) => roadJoined(s, f, o)) : near;
+}
+// The free lot from which t reaches the most of these homes: { at, n } or null (no lot reaches any).
+function folkSpot(s, t, list) {
+  if (!list.length || !folkGives(t)) return null;
+  const c = simCache(s), key = t + '|' + s.month + '|' + list.map((h) => h.id).join();
+  if (!c.fkSpot) c.fkSpot = {};
+  if (key in c.fkSpot) return c.fkSpot[key];
+  const W = MAP_W + 1, P = new Int32Array(W * (MAP_H + 1)), d = BUILDINGS[t], R = bReach(d);
+  for (const h of list) P[(h.y + 1) * W + h.x + 1]++;
+  for (let y = 1; y <= MAP_H; y++) for (let x = 1; x < W; x++) P[y * W + x] += P[y * W + x - 1] + P[(y - 1) * W + x] - P[(y - 1) * W + x - 1];
+  const at = homesAt(list), cand = [];
+  for (const [x, y] of fitAnchors(s, t)) { const n = boxSum(P, x - R, y - R, x + d.w - 1 + R, y + d.h - 1 + R); if (n) cand.push([n, Math.hypot(x - at[0], y - at[1]), x, y]); }
+  cand.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+  let best = null;
+  for (const q of cand) {
+    if (best && q[0] <= best.n) break;
+    const n = folkReached(s, t, q[2], q[3], list).length;
+    if (n && (!best || n > best.n)) best = { at: [q[2], q[3]], n };
+  }
+  return (c.fkSpot[key] = best);
+}
+// No lot at all reaches these homes: the one home whose plot would make one: { id, at, n } or null. (The playthrough's
+// island of 1914: houses on both sides of a street, 180 people for three years, and no button on the panel.)
+const FOLK_WAY = {};
+function folkInWay(s, t, list) {
+  // (one or two far homes are not worth a neighbour's; and it is a costly look, about 10 ms a home on a large island, so
+  // it is kept while the same homes and the same number of buildings stand)
+  if (!folkOn() || list.length < 3 || !folkGives(t) || folkSpot(s, t, list)) return null;
+  const key = s.b.length + '|' + list.map((h) => h.id).join(), was = FOLK_WAY[t];
+  if (was && was.b === s.b && was.key === key && s.month - was.month >= 0 && s.month - was.month < 6 && (!was.v || bById(s, was.v.id))) return was.v;
+  const at = homesAt(list), R = bReach(BUILDINGS[t]), far = (h) => Math.hypot(h.x - at[0], h.y - at[1]);
+  const cand = s.b.filter((h) => h.type === 'casita' && !h.build && !h.wip && far(h) <= R + 4).sort((a, b) => far(a) - far(b) || a.id - b.id).slice(0, 16);
+  const keep = { b: s.b, ver: s.ver, c: s._c };
+  let best = null;
+  try {
+    for (const h of cand) {
+      s.b = keep.b.filter((o) => o !== h); s.ver = -1e9 - (++landSeq);
+      const L = list.filter((o) => o !== h), q = folkSpot(s, t, L);
+      if (q && (!best || q.n > best.n)) best = { id: h.id, at: q.at, n: q.n };
+      if (best && best.n >= list.length - 1) break;
+    }
+  } finally { s.b = keep.b; s.ver = keep.ver; s._c = keep.c; }
+  FOLK_WAY[t] = { b: s.b, key, month: s.month, v: best };
+  return best;
+}
+// One that stands and, made bigger, would reach some of these homes: its id, or 0.
+function folkGrow(s, need, list) {
+  let best = 0, bn = 0;
+  for (const b of s.b) {
+    if (folkGives(b.type) !== need || !b.open || b.wip) continue;
+    const q = vtUpInfo(s, b);
+    if (!q || (q.why && !/^Not enough money/.test(q.why)) || !q.plot || bReach(BUILDINGS[q.to]) <= bReach(defOf(b))) continue;
+    const n = folkReached(s, q.to, q.plot.x, q.plot.y, list, q.plot.w, q.plot.h).length;
+    if (n > bn) { bn = n; best = b.id; }
+  }
+  return best;
+}
+// What helps homes that lack a market or a service: the advice r, mended.
+function folkReachFix(s, need, homes, r) {
+  const no = homes.filter((h) => !folkHas(s, h, need).length), t = r.tool, nm = need === 'church' ? 'chapel' : need;
+  if (!no.length) {
+    // (one is near: it is shut or has no hands)
+    const b = homes.length ? folkHas(s, homes[0], need).map((id) => bById(s, id)).find((o) => o && !serviceOk(s, o.id)) : null;
+    if (!b) return r;
+    const bn = (defOf(b).short || defOf(b).name).toLowerCase();
+    return { text: b.open ? 'the ' + bn + ' near them has no workers: every pair of hands works elsewhere' : 'the ' + bn + ' near them is shut: open it on its card', tool: '', select: b.id, at: [b.x, b.y] };
+  }
+  const q = folkSpot(s, t, no);
+  if (q) return Object.assign({}, r, { text: 'build ' + comA(t) + ' near them' + (q.n < no.length ? ': the best free lot reaches ' + q.n + ' of the ' + no.length + ' homes' : ''), at: q.at, select: undefined });
+  const g = folkGrow(s, need, no);
+  if (g) return { text: 'no free lot reaches them, but the nearest ' + nm + ' would if it were enlarged (Upgrade on its card)', tool: '', select: g, at: [no[0].x, no[0].y] };
+  return { text: 'no free lot is within ' + bReach(BUILDINGS[t]) + ' tiles of ' + (no.length === 1 ? 'this home: move it' : 'these homes: move them') + ' nearer to a ' + nm + ' (Move on the card, the people stay)', tool: '', select: no[0].id, at: [no[0].x, no[0].y] };
+}
+// Hungry homes whose markets are full (the scripted novice had one market for 902 people, room for 400, food made for
+// twice as many, and every line said "build a fruit grove"): the most crowded market and what helps, or null.
+// { m, load, cap, tool: 'market', at } or, with no lot that reaches these homes, { m, load, cap, tool: '', select } to enlarge it.
+function folkFull(s, homes) {
+  if (!folkOn() || goodSupply(s, 'food') < goodDemand(s, 'food')) return null;
+  const L = vtLoads(s), all = homes || homesOccupied(s);
+  // (full: a quarter over its room; a market built in the last three months gets time to open and fill its shelves first)
+  const over = (id) => { const m = bById(s, id); return (L[id] || 0) > FOLK.over * vtCap(m) && s.month - (m.built || 0) >= FOLK.wait; };
+  const H = all.filter((h) => !c4Fed(h) || (h.miss || []).includes('food')).filter((h) => { const a = folkHas(s, h, 'market'); return a.length && a.every(over); });
+  if (!H.length || H.length < all.filter((h) => !c4Fed(h)).length / 2) return null;
+  const id = folkHas(s, H[0], 'market').slice().sort((a, b) => L[b] / vtCap(bById(s, b)) - L[a] / vtCap(bById(s, a)) || a - b)[0], m = bById(s, id);
+  const o = { m, load: L[id], cap: vtCap(m) }, q = folkSpot(s, 'market', H);
+  if (q) return Object.assign(o, { tool: 'market', at: q.at });
+  const u = vtUpInfo(s, m);
+  return u && (!u.why || /^Not enough money/.test(u.why)) ? Object.assign(o, { tool: '', select: id }) : null;
+}
+function folkFullText(q) {
+  return 'the ' + defOf(q.m).name.toLowerCase() + ' serves ' + q.load.toLocaleString('en-US') + ' people and has room for ' + q.cap.toLocaleString('en-US') + ': ' + (q.tool ? 'build a second one' : 'enlarge it (Upgrade on its card)');
+}
+{
+  const _nc = needCause;
+  needCause = function (s, need, homes) {
+    const r = _nc.apply(this, arguments);
+    if (!folkOn() || !r) return r;
+    // (a plan that moves homes to make room: her buttons only put the building in her hand, and it had no lot that
+    // reaches them: "More bread first · Market" gave the on-screen player nine markets for nobody. Say what does help)
+    if (r.plan && !(r.plan.kind === 'room' && folkGives(r.tool) && !TUNE.handsOff && c4On())) return r;
+    const H = homes && homes.length ? homes : homesOccupied(s).filter((h) => (h.miss || []).includes(need) || (h.missNext || []).includes(need));
+    if (!H.length) return r;
+    if (need === 'market' || SERVICE_NEEDS.includes(need)) return folkGives(r.tool) === need ? folkReachFix(s, need, H, Object.assign({}, r, { plan: undefined })) : r;
+    if (need === 'food') { const q = folkFull(s, H); if (q) return { text: folkFullText(q), tool: q.tool, at: q.at || [q.m.x, q.m.y], select: q.select }; }
+    if (r.tool !== 'market' || !NEED_GOODS.includes(need)) return r;
+    // goods: one more market only for homes that reach none, or whose markets are all full
+    const no = H.filter((h) => !folkHas(s, h, 'market').length);
+    if (no.length) {
+      const f = folkReachFix(s, 'market', no, Object.assign({}, r, { plan: undefined }));
+      if (f.tool) return f;
+      if (homes) { if (no.length === H.length) return f; }
+      else {
+        // (asked for the island, not for these homes: "More bread first" for 62 homes ready to move up is a matter of the
+        // bread that is made, one far home without a market must not hide it)
+        const on = homesOccupied(s).filter((h) => folkHas(s, h, 'market').length), q = on.length ? _nc.call(this, s, need, on) : null;
+        return q && q.tool && !q.plan && !folkGives(q.tool) ? q : { text: 'the homes that want to move up need more ' + (need === 'food' ? 'food' : GOODS[need].name.toLowerCase()) + ' than the island makes', tool: need === 'food' ? 'grove' : makerOf(need) };
+      }
+    }
+    const L = vtLoads(s), at = H.find((h) => folkHas(s, h, 'market').length), ids = folkHas(s, at, 'market'), over = (id) => { const m = bById(s, id); return (L[id] || 0) > FOLK.over * vtCap(m) && s.month - (m.built || 0) >= FOLK.wait; };
+    if (ids.every(over)) {
+      // (a second one on a lot that takes some of them over, else a bigger one)
+      const q = folkSpot(s, 'market', H.filter((h) => { const a = folkHas(s, h, 'market'); return a.length && a.every(over); }));
+      if (q) return Object.assign({}, r, { at: q.at });
+      const u = ids.map((id) => bById(s, id)).find((o) => { const v = vtUpInfo(s, o); return v && (!v.why || /^Not enough money/.test(v.why)); });
+      if (u) return { text: folkFullText({ m: u, load: L[u.id], cap: vtCap(u) }), tool: '', select: u.id, at: [u.x, u.y] };
+    }
+    const m = ids.map((id) => bById(s, id)).sort((a, b) => (a.stock[need] || 0) - (b.stock[need] || 0) || a.id - b.id)[0];
+    return { text: 'enough ' + (need === 'food' ? 'food' : GOODS[need].name.toLowerCase()) + ' is made and the market has room: the carts bring it too slowly. ' +
+      'A shorter or a paved road to the market helps, one more market does not', tool: '', select: m.id, at: [m.x, m.y] };
+  };
+  const _ff = c4FoodFix;
+  c4FoodFix = function (s, homes) {
+    const r = _ff.apply(this, arguments), qf = countType(s, 'market') ? folkFull(s, homes) : null;
+    if (qf) return qf.tool ? { tool: 'market', at: qf.at } : { tool: 'market', at: [qf.m.x, qf.m.y], none: true };
+    if (!folkOn() || r.tool !== 'market' || !countType(s, 'market')) return r;
+    const H = (homes || homesOccupied(s)).filter((h) => !c4Fed(h)), no = H.filter((h) => !c4MarketNear(s, h)), q = folkSpot(s, 'market', no);
+    if (q) return { tool: 'market', at: q.at };
+    // (no lot reaches them: what the other hungry homes need)
+    const near = H.filter((h) => c4MarketNear(s, h));
+    let c = null;
+    if (near.length) { try { c = needCause(s, 'food', near); } catch (e) { c = null; } }
+    return c && c.tool && BUILDINGS[c.tool] ? { tool: c.tool, at: c.at || null } : { tool: 'market', at: no.length ? homesAt(no) : r.at, none: true };
+  };
+  // "Cigar factory · nothing takes its cigars · Market": with markets standing, one more sells them only to homes that want
+  // them and reach none (the on-screen player bought five for one full yard)
+  const _wr = c4WorksRoot;
+  c4WorksRoot = function (s, b) {
+    const r = _wr.apply(this, arguments);
+    if (!folkOn() || !r || !r.fix || folkGives(r.fix.tool) !== 'market' || !countType(s, 'market')) return r;
+    const g = defOf(b).makes, q = r.why === 'yard' ? folkSpot(s, r.fix.tool, folkWithout(s, 'market').filter((h) => homeWants(s, h).includes(goodNeed(g)))) : null;
+    return Object.assign({}, r, q ? { fix: Object.assign({}, r.fix, { at: q.at }) } : { line: 'More ' + c4GoodName(g) + ' than the homes buy', fix: null });
+  };
+  // Rosa's hungry line (Details)
+  for (const P of GUIDE_PROBLEMS) {
+    const _ck = P.check;
+    P.check = function (s) {
+      const m = _ck.apply(this, arguments);
+      if (P.key === 'food' && m && m.act && ['grove', 'fishing', 'bakery', 'market'].includes(m.act.tool) && countType(s, 'market')) {
+        const q = folkFull(s);
+        if (q) return { text: 'Homes go hungry: ' + folkFullText(q) + '.', btn: q.tool ? 'Market' : 'Show', act: q.tool ? { tool: 'market', at: q.at } : { select: q.select, at: [q.m.x, q.m.y] } };
+      }
+      if (!folkOn() || !m || !m.act || m.act.tool !== 'market' || !countType(s, 'market')) return m;
+      const no = folkWithout(s, 'market'), q = folkSpot(s, 'market', no);
+      if (q) return Object.assign({}, m, { act: Object.assign({}, m.act, { at: q.at }) });
+      if (!no.length) return m;
+      const f = folkReachFix(s, 'market', no, { tool: 'market' });
+      return Object.assign({}, m, { text: plural(no.length, 'home has', 'homes have') + ' no market in reach: ' + f.text + '.', btn: 'Show', act: { select: f.select } });
+    };
+  }
+}
+// What one on this lot brings: { n: homes that get their first, in: homes in reach } (the price tag in her hand).
+function folkGhost(s, t, x, y, w, h) {
+  const need = folkGives(t);
+  if (!need) return null;
+  return { need, n: folkReached(s, t, x, y, folkWithout(s, need), w, h).length, in: folkReached(s, t, x, y, homesOccupied(s), w, h).length };
+}
+// A market nobody would miss: every home in its reach has another with room for them. (It says so on its card.)
+function folkSpareMarket(s, b) {
+  if (!folkOn() || defOf(b).kind !== 'market' || b.vup) return false;
+  const hs = marketHomes(s, b.id).filter((h) => h.res), L = vtLoads(s), free = {};
+  if (s.b.filter((o) => defOf(o).kind === 'market').length < 2) return false;
+  for (const h of hs) {
+    const o = folkHas(s, h, 'market').find((id) => { if (id === b.id || !serviceOk(s, id)) return false; if (free[id] === undefined) free[id] = vtCap(bById(s, id)) - (L[id] || 0); return free[id] >= h.res; });
+    if (!o) return false;
+    free[o] -= h.res;
+  }
+  return true;
+}
+
+// ---------- 4. work and the boats ----------
+// { pop, hands (half of the people), work (at work), seek (without work), open (jobs nobody fills), far (of them, those
+//   too far from the homes of the people without work), beds, wait, share }
+function folkWork(s) {
+  let work = 0, open = 0;
+  for (const b of s.b) { const d = defOf(b); if (!d.jobs) continue; work += b.workers || 0; if (b.open && !b.wip) open += Math.max(0, d.jobs - (b.workers || 0)); }
+  const pop = popCount(s), hands = workforceOf(pop), seek = Math.max(0, hands - work);
+  return { pop, hands, work, seek, open, far: Math.min(seek, open), beds: freeBeds(s), wait: s.waiting || 0, share: hands ? seek / hands : 0 };
+}
+// How the work on the island changes what a boat brings (1: as before).
+function folkBoatK(s) {
+  if (!folkOn() || TUNE.folkBoatOff) return 1;
+  const w = folkWork(s);
+  if (w.pop < FOLK.from) return 1;
+  if (w.open >= 4 && w.share < 0.05) return FOLK.many;
+  if (w.pop < FOLK.slowFrom) return 1;
+  return 1 - (1 - FOLK.few) * Math.max(0, Math.min(1, (w.share - FOLK.easy) / (FOLK.hard - FOLK.easy)));
+}
+{
+  const _ss = shipSettlers;
+  shipSettlers = function (state) { const n = _ss.apply(this, arguments), k = folkBoatK(state); return k === 1 ? n : Math.round(n * k); };
+  // "Homes without food +3": most homes have it, that is what the points are for
+  const _hc = happyCalc;
+  happyCalc = function (state) {
+    const o = _hc.apply(this, arguments), g = folkGentle(state);
+    if (g) {
+      // (the share of what missing food and work take, growing; a part's size is a whole number, as on the card)
+      for (const p of o.parts) if (p.v < 0 && FOLK_GENTLE.test(p.label)) p.v = Math.round(p.v * g.k) || 0;
+      o.parts = o.parts.filter((p) => p.v || !FOLK_GENTLE.test(p.label));
+      o.value = Math.max(0, Math.min(100, 50 + o.parts.reduce((a, p) => a + p.v, 0)));
+    }
+    if (folkOn()) for (const p of o.parts) if (p.label === 'Homes without food' && p.v > 0) p.label = 'Most homes have food';
+    return o;
+  };
+}
+// ---------- 5. the first year is not a cliff ----------
+// The critic, 31 Dec 2026: a beginner who followed the red buttons fell from 60 % to 23 % in one month, when the opening's
+// grace (c4Grace, sim/flow.js) ended. Missing food and work now begin at a sixth of their weight and count in full after
+// six months; the happiness card says it. An island older than its first year and a half is as before.
+FOLK.gentle = 6;
+const FOLK_GENTLE = /^(Homes without food|No jobs at all|[\d,]+ (person|people) without work)$/;
+// { k: the share that counts now, full: the month it counts in full } or null.
+function folkGentle(s) {
+  if (!folkOn() || TUNE.folkGentleOff || !c4On() || s.month >= 18 || c4Grace(s)) return null;
+  const first = (f) => s.b.reduce((m, b) => (f(b) ? Math.min(m, b.built || 0) : m), 1e9);
+  const from = Math.max(0, Math.min(5, 1 + Math.max(first((b) => b.type === 'market'), first((b) => defOf(b).food && defOf(b).makes))));
+  const k = (s.month - from + 1) / FOLK.gentle;
+  return k < 1 ? { k: Math.max(1 / FOLK.gentle, k), full: from + FOLK.gentle - 1 } : null;
+}
+// The parts as they stood when the number in the top bar was made (the month's end), or as they are now after a load.
+// { value: the number shown, parts, rest: what the parts do not explain, now: the number if the month ended now }
+const FOLK_HAP = { s: null, v: 0, parts: [] };
+function folkHappy(s) {
+  const q = happyCalc(s), kept = FOLK_HAP.s === s && FOLK_HAP.v === s.happy;
+  const parts = (kept ? FOLK_HAP.parts : q.parts).filter((p) => p.v);
+  return { value: s.happy, parts, rest: s.happy - 50 - parts.reduce((a, p) => a + p.v, 0), kept, now: q.value };
+}
+{
+  // (peopleMonth runs right after the month's number is made, sim/sim.js monthEnd)
+  const _pm = peopleMonth;
+  peopleMonth = function (state) {
+    const q = happyCalc(state);
+    FOLK_HAP.s = state; FOLK_HAP.v = q.value; FOLK_HAP.parts = q.parts.map((p) => ({ label: p.label, v: p.v }));
+    return _pm.apply(this, arguments);
+  };
+}
+// Why the next boat brings what it brings, in one sentence.
+function folkWhy(s) {
+  const w = folkWork(s), k = folkBoatK(s);
+  if (foodStood(s) && s.happy < TUNE.happyArrive) return 'Nobody comes below ' + TUNE.happyArrive + ' % happiness.';
+  if (w.wait || !w.beds) return 'No free home: ' + (w.wait ? plural(w.wait, 'person waits', 'people wait') + ' in tents at the pier.' : 'newcomers would wait in tents.');
+  if (k > 1) return 'Work waits for hands: more people come.';
+  if (k < 1) return 'Too few jobs: fewer people come.';
+  const room = plural(w.beds, 'free place', 'free places') + ' in the homes';
+  if (w.open) return 'There is room and work.';
+  return w.seek ? room + ', but no free job: ' + (w.seek === 1 ? 'one looks' : w.seek.toLocaleString('en-US') + ' look') + ' for work.' : room + ', and everyone has work.';
 }
 
 // ---- src/render/icons.js
@@ -40110,6 +40839,23 @@ const ISO = (() => {
   function spaceNight(R, s, ui, t) {
     const calm = typeof calmOn === 'function' && calmOn(), sp = ui.space, c = R.spaceC, g = R.ctx;
     if (!calm || !sp || !sp.valid || !c || c.key !== sp.valid.key + relTag(R)) return;
+    // (lots in the wood, which the building's own price clears: the trees hid their light, the panel said "Build homes ·
+    // $1,200" and no lot was to be seen; they are lit over the trees)
+    if (BUILDINGS[ui.tool]) {
+      if (!c.wood) {
+        const T = sp.valid.tiles, cells = relPath(), w = (i) => T[i] && s.terrain[i] === FOREST;
+        let n = 0;
+        for (let i = 0; i < T.length; i++) if (w(i)) { n++; cells.rect(i % MAP_W + 0.08, ((i / MAP_W) | 0) + 0.08, 0.84, 0.84); }
+        c.wood = { n, lit: n ? runsPath(w) : null, cells };
+      }
+      if (c.wood.n) {
+        g.save(); tileXf(R);
+        g.fillStyle = 'rgba(255,244,206,' + (0.42 + 0.1 * Math.sin(t * 3)).toFixed(3) + ')'; g.fill(c.wood.lit);
+        g.strokeStyle = 'rgba(255,255,255,.95)'; g.lineWidth = 0.05; g.stroke(c.wood.cells);
+        g.restore();
+        R.stats.litWood = c.wood.n;
+      }
+    }
     const dk = dayOn(s) && typeof dayDark === 'function' ? dayDark(dayClock(s)) : 0;
     if (dk >= 0.08) {
       g.save(); tileXf(R);
@@ -43078,7 +43824,7 @@ const ISO = (() => {
     // the anchor off the screen: not drawn (a label on the edge would point at nothing)
     if (!L.keep && (x < L.x0 - w / 2 || x > L.x1 + w / 2 || y < L.y0 - h || y > L.y1 + h)) { L.hidden++; return null; }
     const at = (bx, by) => [bx, by, bx + w, by + h], cl = (bx, by) => at(Math.max(L.x0 + m, Math.min(L.x1 - m - w, bx)), Math.max(L.y0 + m, Math.min(L.y1 - m - h, by)));
-    const bx = x - sp.ax, by = y - sp.ay, avoid = L.keep ? L.H : L.H.concat(L.boxes);
+    const bx = x - sp.ax, by = y - sp.ay, avoid = L.keep ? L.H.concat(L.mine || []) : L.H.concat(L.boxes);
     const ok = (b) => !avoid.some((q) => lblHit(b, q));
     let b = cl(bx, by);
     if (!ok(b)) {
@@ -43095,6 +43841,8 @@ const ISO = (() => {
       if (best) { b = best[1]; L.moved++; } else if (!L.keep) { L.hidden++; return null; }
     } else if (b[0] !== bx || b[1] !== by) L.moved++;
     L.boxes.push(b);
+    // (the ghost's own lines keep off each other: a tram line's riders and its price met beside the panel)
+    if (L.keep && w > 60) (L.mine = L.mine || []).push([b[0] + 4, b[1] + 4, b[2] - 4, b[3] - 4]);
     return [b[0] + sp.ax, b[1] + sp.ay];
   }
   function labelClear(R, ui, cands, sp) {
@@ -43295,6 +44043,19 @@ const ISO = (() => {
   function ghostDraw(R, s, ui, t, calm) {
     const g = R.ctx, d = R.dpr, z = R.hw;
     if ((ui.tool === 'tram' || ui.tool === 'bus') && ui.tramFor && !(ui.stroke && ui.stroke.length > 1)) tramLitDraw(R, s, t);
+    // the route from the rally that waits to be built (ui/rallyroute_ui.js): as a drawn road, red where it cannot stand
+    if (ui.rrLit && !(ui.stroke && ui.stroke.length) && typeof rrGhost === 'function') {
+      const p = ui.rrLit, set = new Set(p.add);
+      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+      for (const i of set) { const x = i % MAP_W, y = (i / MAP_W) | 0; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+      if (set.size) {
+        worldXf(g, d, z, R.ox, R.oy, R.rot || 0);
+        g.lineDashOffset = -t * 0.25;
+        roadsStroke(g, roadGeom((x, y) => inMap(x, y) && set.has(tileIdx(x, y)), x0, y0, x1, y1, rrGhost(s, p), true), true);
+      }
+      g.setTransform(d, 0, 0, d, 0, 0);
+      for (const q of p.gaps) for (const i of q.t) diamond(R, i % MAP_W + 0.12, ((i / MAP_W) | 0) + 0.12, i % MAP_W + 0.88, ((i / MAP_W) | 0) + 0.88, 'rgba(196,85,63,.4)', '#a33a28', 1.4);
+    }
     if (ui.stroke && ui.stroke.length && (ui.tool === 'tram' || ui.tool === 'rail' || ui.tool === 'belt')) { trackGhost(R, s, ui, t); return; }
     if (ui.stroke && ui.stroke.length) {
       const plan = roadPlan(s, ui.stroke), bad = new Set(plan.bad.map((b) => b.i)), set = new Set(plan.kind === 3 ? avenueWiden(ui.stroke) : ui.stroke);
@@ -43425,7 +44186,10 @@ const ISO = (() => {
       // C4 (ui/calmflow.js calmGhostTag): a producer's or a service's tag says its month too ("$9,000 · about +$900 a month")
       let tag = mvb ? money$(moveCost(mvb)) : '$' + (pl ? pl.cost : def.cost).toLocaleString('en-US');
       if (!mvb && typeof calmGhostTag === 'function') tag = calmGhostTag(s, gh.type, tag);
-      if (!gh.why || poor) uiDraw(R, labelSprite(R, tag, !poor), p[0], p[1] - 14);
+      // (a lot on a street of its own is lit like any other: what stands there never sends a cart to the town)
+      const apart = !gh.why && !pl && needsRoad(def) && typeof c4Apart === 'function' && c4Apart(s, { x: gh.x, y: gh.y, w: def.w, h: def.h });
+      if (apart) tag = 'This street does not reach the town';
+      if (!gh.why || poor) uiDraw(R, labelSprite(R, tag, !poor && !apart), p[0], p[1] - 14);
       R.stats.ghostPoor = poor ? 1 : 0; R.stats.ghostTag = tag;
       return;
     }
@@ -45679,7 +46443,7 @@ const ISO = (() => {
     const _cc = commutersCollect; commutersCollect = function (R, s, out) { const r = _cc.apply(this, arguments); dvaItems(s, out); return r; };
     const person = (x, y, v, fr, k) => { const s0 = S; S = s0 * k; try { paintPerson(x, y, v, fr, false); } finally { S = s0; } };
     const _ds = dynSprite; dynSprite = function (R, q) {
-      if (q.k !== 'dv-men' && q.k !== 'dv-sign') return _ds.apply(this, arguments);
+      if (q.k !== 'dv-men' && q.k !== 'dv-sign' && q.k !== 'yr-day') return _ds.apply(this, arguments);
       return sprite(R, q.k + '|' + q.text, [0.01, 0.01, 1.1, 0.5], 1.9, () => dvaPaint(Object.assign(palKit(), { person, top: TOP, dpr: DP }), q));
     };
     dvaRoof = (b) => bubbleZ(b) * (TOP ? KT * ZT : ZS);
@@ -47475,6 +48239,66 @@ function gaDish(K, c, yaw, pitch, rw, rh, dp, col, mesh) {
   } else { horn(); K.poly(rim, K.sh(col), K.INK, 1 * S); K.poly(all, K.mix(col, K.sh(col), 0.35), K.INK, 1 * S); ribs(K.rgba('#5a6b70', 0.6)); K.poly(all, null, K.INK, 1 * S); }
 }
 
+// ---- src/render/year_art.js
+// The island's day on the map (docs/YEAR.md): two striped poles with bunting between them and a few people under it, on a
+// free tile beside the day's own place (the harbor, the car works, the airfield, the Guard house). It stands while the day
+// waits for her; after a day she drove herself the bunting stays gold for three months. It goes through the moving things
+// of render/iso.js, as the developer's surveyors do (render/developer_art.js). Nothing here writes to the state.
+const YRA = { k: '', at: null };
+function yraPlace(s, id) {
+  const T = { regatta: ['yachtclub', 'quay', 'harbor', 'pier'], rally: ['carworks', 'residence'], air: ['airfield'], guard: ['guardhouse'] }[id] || [];
+  for (const t of T) { const b = s.b.find((q) => q.type === t); if (b) return b; }
+  return null;
+}
+function yraSpot(s, id) {
+  const k = [id, s.ver, s.b.length].join();
+  if (YRA.k === k) return YRA.at;
+  const b = yraPlace(s, id), occ = occMap(s);
+  let best = null;
+  if (b) for (let y = b.y - 4; y < b.y + b.h + 4; y++) for (let x = b.x - 4; x < b.x + b.w + 4; x++) {
+    if (!inMap(x, y)) continue;
+    const i = tileIdx(x, y);
+    if (occ[i] || s.road[i] || terrNoBuild(s.terrain[i]) || s.terrain[i] === FOREST) continue;
+    const by = DIRS4.some(([p, q]) => inMap(x + p, y + q) && s.road[tileIdx(x + p, y + q)]), hid = [[1, 0], [0, 1], [1, 1]].filter(([p, q]) => inMap(x + p, y + q) && occ[tileIdx(x + p, y + q)]).length;
+    const n = Math.hypot(x + 0.5 - b.x - b.w / 2, y + 0.5 - b.y - b.h / 2) - (by ? 2 : 0) + 1.5 * hid;
+    if (!best || n < best.n) best = { n, x: x + 0.5, y: y + 0.5 };
+  }
+  YRA.k = k;
+  return (YRA.at = best);
+}
+function yraItems(s, out) {
+  if (typeof APP === 'undefined' || s !== APP.state || typeof yrNow !== 'function') return;
+  const id = yrNow(s), w = yrMood(s), gold = !id && w && w.by === 'you' && s.month - w.m < 3 ? w.id : '', p = YR_NAME[id] ? yraSpot(s, id) : gold ? yraSpot(s, gold) : null;
+  if (p) out.push({ k: 'yr-day', x: p.x, y: p.y, text: gold ? 'gold' : id });
+}
+function yraPaint(K, text) {
+  const { P, S, poly, seg, ell } = K, INK = K.INK, o = P(0, 0, 0), W = 30 * S, H = 46 * S, tone = text === 'gold' ? ['#eab33e', '#fff3cf', '#e0913a'] : ['#df684c', '#fff8e8', '#2e9a91'];
+  ell(o[0], o[1] + 2 * S, W * 1.1, 7 * S, 'rgba(40,28,50,.2)');
+  for (const [dx, k] of [[-11, 0], [2, 1], [13, 0]]) K.person((dx + 1) / 80, (6 - dx) / 80, k, 0, 1.3);
+  for (const x of [-W, W]) {
+    seg([o[0] + x, o[1]], [o[0] + x, o[1] - H], INK, 5 * S);
+    for (let i = 0; i < 6; i++) seg([o[0] + x, o[1] - H * i / 6], [o[0] + x, o[1] - H * (i + 1) / 6], i % 2 ? tone[1] : tone[0], 3 * S);
+    poly([[o[0] + x, o[1] - H - 12 * S], [o[0] + x + 13 * S, o[1] - H - 8 * S], [o[0] + x, o[1] - H - 3 * S]], tone[0], INK, 1.2 * S);
+    seg([o[0] + x, o[1] - H + S], [o[0] + x, o[1] - H - 12 * S], INK, 1.8 * S);
+  }
+  const at = (t) => [o[0] - W + 2 * W * t, o[1] - H + 2 * S + 34 * S * t * (1 - t)], n = 7;
+  for (let i = 0; i < n; i++) seg(at(i / n), at((i + 1) / n), INK, 1.4 * S);
+  for (let i = 0; i < n; i++) { const a = at((i + 0.12) / n), b = at((i + 0.88) / n); poly([a, b, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2 + 9 * S]], tone[i % 3], INK, 1 * S); }
+}
+{
+  const _it = dvaItems;
+  dvaItems = function (s, out) { _it.apply(this, arguments); yraItems(s, out); };
+  const _pt = dvaPaint;
+  dvaPaint = function (K, q) { if (q.k === 'yr-day') yraPaint(K, q.text); else _pt.apply(this, arguments); };
+}
+// A finger on the bunting.
+function yraHit(sx, sy) {
+  const s = APP.state, id = yrNow(s), a = YR_NAME[id] && APP.R ? yraSpot(s, id) : null;
+  if (!a) return false;
+  const p = tileToScreen(APP.R, APP.view, a.x, a.y), k = Math.max(0.7, APP.view.z / 44);
+  return Math.abs(sx - p.x) < 38 * k && sy > p.y - 60 * k && sy < p.y + 14 * k;
+}
+
 // ---- src/render/palace_art.js
 // The palace going up on the hill, a part at a time (sim/palace.js): what stands after each part she has built. Drawn
 // with the island's own pen (render/iso.js hands it over: palKit), in ink and flat colour like every other building:
@@ -47817,7 +48641,7 @@ function hudUpdate() {
     const mo = MONTHS[s.month % 12], yr = dateLabel(s.month).slice(mo.length);
     $('date').innerHTML = '<em class="ml">' + mo + '</em><em class="ms">' + mo.slice(0, 3) + '</em>' + esc(yr);
     // M1: a phone shows big sums short ("$12.3k"): the stats row holds six numbers now
-    const sm = Math.abs(s.money) >= 10000 ? (s.money < 0 ? '−$' : '$') + (Math.abs(s.money) / 1000).toFixed(Math.abs(s.money) >= 100000 ? 0 : 1) + 'k' : fmtMoney(s.money);
+    const sm = Math.abs(s.money) >= 1e6 ? (s.money < 0 ? '−$' : '$') + (Math.abs(s.money) / 1e6).toFixed(2) + 'M' : Math.abs(s.money) >= 10000 ? (s.money < 0 ? '−$' : '$') + (Math.abs(s.money) / 1000).toFixed(Math.abs(s.money) >= 100000 ? 0 : 1) + 'k' : fmtMoney(s.money);
     $('sMoney').innerHTML = statHtml('coin', '<em class="ml">' + fmtMoney(s.money) + '</em><em class="ms">' + sm + '</em>');
     $('sMoney').classList.toggle('neg', s.money < 0);
     $('sHappy').innerHTML = statHtml('smile', s.happy + '%');
@@ -48491,6 +49315,13 @@ function cardConfirm(id, what, act) {
   APP.ui.confirm = { id, what, until: performance.now() + 4000 };
   clearTimeout(APP.confirmTimer);
   APP.confirmTimer = setTimeout(() => { APP.ui.confirm = null; APP.cardKey = ''; if (APP.ui.sel) cardRender(); }, 4000);
+  // (the card holds still for 1.2 s after a tap (dom.js uiHeld), and "Tap again ..." came only then: for a second the
+  // button seemed dead, and the next impatient tap did it without her having read the question)
+  cardAnswer();
+}
+// The card shows at once what her own tap on it did.
+function cardAnswer() {
+  if (!APP.holdDown) APP.holdUntil = 0;
   cardRender();
 }
 
@@ -48589,7 +49420,7 @@ function cardRender() {
   cardHold(el);
   $('cardX').addEventListener('click', cardClose);
   const op = $('cardOpen');
-  const flip = () => { b.open = !b.open; jobsAssign(s); s.ver++; toastShow(defOf(b).name + (b.open ? ' is open again.' : ' is shut down: no wages, half the upkeep.')); cardRender(); };
+  const flip = () => { b.open = !b.open; jobsAssign(s); s.ver++; toastShow(defOf(b).name + (b.open ? ' is open again.' : ' is shut down: no wages, half the upkeep.')); cardAnswer(); };
   if (op) op.addEventListener('click', () => { if (b.open) cardConfirm(b.id, 'shut', flip); else flip(); });
   const rd = $('cardRoads');
   if (rd) rd.addEventListener('click', () => { if (APP.ui.roadShow === b.id) APP.ui.roadShow = 0; else roadsShow(b.id); });
@@ -48599,7 +49430,7 @@ function cardRender() {
   const db = $('cardDesk');
   if (db) db.addEventListener('click', () => deskOpen());
   const rb = $('cardRes');
-  if (rb) rb.addEventListener('click', () => { const r = resBuild(s); toastShow(r.ok ? 'The ' + RESIDENCE[s.res].name + ' is built.' : r.why + '.'); cardRender(); });
+  if (rb) rb.addEventListener('click', () => { const r = resBuild(s); toastShow(r.ok ? 'The ' + RESIDENCE[s.res].name + ' is built.' : r.why + '.'); cardAnswer(); });
   const pal = $('cardPalace');
   if (pal) pal.addEventListener('click', () => {
     if (palNext(s)) { palTap(); APP.cardKey = ''; cardRender(); return; }
@@ -49536,6 +50367,21 @@ function tapBlocked(gesture, p, pointerType) {
   return !!why;
 }
 
+// Escape goes one step back: with nothing in the hand and no card open it closes the "..." tray, then the layer on the
+// map (before, both stayed and only their own button closed them). True when it did one of these.
+function escapeBack() {
+  const ui = APP.ui;
+  if (ui.tool !== 'look' || ui.sel || ui.jsel >= 0 || document.querySelector('#calmCard.show')) return false;
+  const tray = $('calmTray');
+  if (tray && tray.classList.contains('show') && typeof calmTraySet === 'function') { calmTraySet(false); return true; }
+  if (ui.layer === 'traffic') trafficToggle(false);
+  else if (ui.land) landLayer(false);
+  else if (ui.beauty) beautyLayer(false);
+  else if (ui.money) moneyLayer(false);
+  else return false;
+  return true;
+}
+
 function inputInit(canvas) {
   const ptrs = new Map();
   let gesture = null;
@@ -49713,7 +50559,7 @@ function inputInit(canvas) {
   }, { passive: false });
   window.addEventListener('keydown', (e) => {
     if (APP.titleOn) return;
-    if (e.key === 'Escape') { if ($('sheet').classList.contains('show')) sheetClose(); else { toolSet('look'); cardClose(); } }
+    if (e.key === 'Escape') { if ($('sheet').classList.contains('show')) sheetClose(); else if (!escapeBack()) { toolSet('look'); cardClose(); } }
     if (e.key === ' ') { speedSet(APP.speed ? 0 : APP.runSpeed === 0.5 ? 0.5 : 1); e.preventDefault(); }
   });
 }
@@ -49737,7 +50583,11 @@ function strokeTileWhy(s, x, y) {
   const t = APP.ui.tool;
   if (t === 'tram') return tramWhy(s, x, y);
   if (t === 'rail') return railAt(s, tileIdx(x, y)) ? '' : railWhy(s, x, y);
-  return s.road[tileIdx(x, y)] ? '' : canRoad(s, x, y);
+  // (a sea bridge: the finger stopped at the first sea tile, so the bridge the plan knows could never be drawn and land
+  // bought across the water stayed out of reach)
+  if (s.road[tileIdx(x, y)] || (t !== 'unroad' && typeof chSpanOk === 'function' && chSpanOk(s, x, y))) return '';
+  if (s.terrain[tileIdx(x, y)] === SEA && typeof chOn === 'function' && chOn(s) && s.world && Object.keys(s.world.open).length) return 'A bridge spans at most ' + CH.span + ' tiles of sea';
+  return canRoad(s, x, y);
 }
 
 // Tiles from (ax, ay) to (tx, ty), the first leg along `first` ('x' or 'y'); stops before anything in the way.
@@ -49766,7 +50616,7 @@ function strokeReach(s, set, x, y, dx, dy) {
     if (!inMap(nx, ny)) return null;
     const i = tileIdx(nx, ny);
     if (s.road[i] && !set.has(i)) return k === 1 ? null : add;
-    if (k > STROKE_REACH || strokeTileWhy(s, nx, ny)) return null;
+    if (k > STROKE_REACH || s.terrain[i] === SEA || strokeTileWhy(s, nx, ny)) return null;
     add.push(i);
   }
   return null;
@@ -49805,8 +50655,15 @@ function strokeJoins(s, tiles) {
     if (tx === ax && ty === ay) ui.strokeAxis = '';
     else if (!ui.strokeAxis) ui.strokeAxis = adx >= ady ? 'x' : 'y';
     let w;
-    if (tx === ax || ty === ay) w = strokeWalk(s, ax, ay, tx, ty, tx === ax ? 'y' : 'x');
-    else {
+    if (tx === ax || ty === ay) {
+      w = strokeWalk(s, ax, ay, tx, ty, tx === ax ? 'y' : 'x');
+      // (the straight line runs into something and the finger went round it, one tile beside: the L that gets there.
+      // From the end of a street between houses no road could be drawn along the next row: it went into the house)
+      if (!w.full && (tx !== x || ty !== y)) {
+        const round = ['y', 'x'].map((f) => strokeWalk(s, ax, ay, x, y, f)).find((q) => q.full);
+        if (round) w = round;
+      }
+    } else {
       const A = strokeWalk(s, ax, ay, tx, ty, 'x'), B = strokeWalk(s, ax, ay, tx, ty, 'y');
       const over = (q) => q.tiles.filter((i) => s.road[i]).length;
       const score = (q, ax2) => (q.full ? 1000 : 0) + q.tiles.length * 4 + over(q) + (ui.strokeAxis === ax2 ? 3 : 0);
@@ -53274,7 +54131,8 @@ function landMoveSpotsN(s, b) {
   const _sn = snapFoot;
   snapFoot = function (type, sx, sy) {
     const f = _sn.apply(this, arguments);
-    if (type === 'casita' && !f.why && inMap(f.x, f.y) && landStubs(APP.state).has(tileIdx(f.x, f.y))) return Object.assign({}, f, { why: 'Kept free: the road goes on here' });
+    // (the snap knows only the lit lots and says "No room here" of a free lot that is kept)
+    if (type === 'casita' && inMap(f.x, f.y) && landStubs(APP.state).has(tileIdx(f.x, f.y)) && (!f.why || canPlace(APP.state, type, f.x, f.y, { free: true }) === '')) return Object.assign({}, f, { why: 'Kept free: the road goes on here' });
     return f;
   };
 }
@@ -53748,7 +54606,8 @@ function isleGuideFit() {
 // ---------- the controls' boxes (labels keep clear of them; places are panned out from under them) ----------
 function isleHudRects() {
   const out = [];
-  for (const id of ['top', 'pill', 'rotbtns', 'guide', 'comstack', 'bar', 'done', 'receipt', 'trlegend', 'toast', 'card']) {
+  // (the calm screen's own panels too: the price of a tram line ran under the goals panel, beside her finger)
+  for (const id of ['top', 'pill', 'rotbtns', 'guide', 'comstack', 'bar', 'done', 'receipt', 'trlegend', 'toast', 'card', 'calmChip', 'calmGoals', 'calmCard', 'calmMore', 'calmUndo', 'calmTray', 'handsLine', 'yrSign']) {
     const e = $(id);
     if (!e) continue;
     const st = getComputedStyle(e);
@@ -57403,7 +58262,10 @@ function facPins() {
       for (const b of K.pins(s)) {
         const p = renderToScreen(R, APP.view, b.x + b.w / 2, b.y + b.h / 2);
         if (p.x < 30 || p.y < 90 || p.x > innerWidth - 30 || p.y > innerHeight - 110) continue;
-        out.push({ id: b.id, kind: k, x: Math.round(p.x), y: Math.round(p.y - Math.min(110, APP.view.z * 2.4)), label: K.pinLabel(s, b), warn: K.pinWarn ? K.pinWarn(s, b) : '' });
+        // (the pin stands over its building: one that would be cut by the top bar is not there)
+        const py = Math.round(p.y - Math.min(110, APP.view.z * 2.4));
+        if (py - 46 < $('top').getBoundingClientRect().bottom) continue;
+        out.push({ id: b.id, kind: k, x: Math.round(p.x), y: py, label: K.pinLabel(s, b), warn: K.pinWarn ? K.pinWarn(s, b) : '' });
       }
     }
   }
@@ -60508,7 +61370,8 @@ function nlCardNote(s) {
     const el = $('cardNl');
     if (el && !el.dataset.nl) {
       el.dataset.nl = '1';
-      el.addEventListener('click', () => { const at = nlMid(APP.state); cardClose(); cameraFlyTo(at[0] + 0.5, at[1] + 0.5); });
+      // (she asked to be shown: hands.js keeps a button from moving the view, and this one did nothing on the calm screen)
+      el.addEventListener('click', () => { const at = nlMid(APP.state); cardClose(); HANDS.allow++; try { cameraFlyTo(at[0] + 0.5, at[1] + 0.5); } finally { HANDS.allow--; } });
     }
     return r;
   };
@@ -60546,12 +61409,15 @@ const CH_DEP_NAME = { oil: 'Oil', oilsea: 'Oil under the sea', iron: 'Iron', cop
 function chSheet(id) {
   const s = APP.state, I = chInfo(s, id);
   if (!I) return;
+  const A = I.open ? chApart(s, id) : null;
   const found = [...new Set(I.deposits.map((d) => CH_DEP_NAME[d.k] || d.k))];
   const svLine = I.survey.st === 2 ? (found.length ? found.join(' · ') : 'Nothing under the ground') : I.survey.st === 1 ? 'Surveyors there · ' + plural(I.survey.left, 'month', 'months') : '';
   const btn = (bid, label, why) => '<button id="' + bid + '" style="margin-right:10px' + (why ? ';opacity:.55' : '') + '"' + (why ? ' disabled title="' + esc(why) + '"' : '') + '>' + esc(label) + (why ? '<small style="display:block;opacity:.7">' + esc(why) + '</small>' : '') + '</button>';
   sheetOpen('<h2>' + esc(I.name) + '</h2><p class="sub">' + esc(I.land.toLocaleString('en-US') + ' tiles of land' + (I.open ? ' · yours' : '')) + '</p>' +
     (svLine ? '<p class="note">' + esc(svLine) + '</p>' : '') +
+    (A ? '<p class="note">' + esc('No road reaches it yet. Draw one across the water: up to ' + CH.span + ' tiles of sea, ' + money$(CH.spanCost) + ' a tile.') + '</p><div class="btns"><button id="chWay">' + iconSvg('road') + 'Road</button></div>' : '') +
     (I.open ? '' : '<div class="btns">' + (I.survey.st ? '' : btn('chSv', 'Survey · ' + money$(I.survey.cost), I.sv)) + btn('chBuy', 'Buy · ' + money$(I.price), I.buy) + '</div>'));
+  if (A) $('chWay').addEventListener('click', () => { sheetClose(); chWayShow(id); });
   const sv = $('chSv'), buy = $('chBuy');
   if (sv) sv.addEventListener('click', () => { const r = chSurveyStart(APP.state, id); if (r.ok) { audioCue('place'); chSheet(id); } });
   if (buy) buy.addEventListener('click', () => {
@@ -60561,7 +61427,19 @@ function chSheet(id) {
     // the ground is drawn anew (the wash lifts), the lit lots are worked out anew
     if (APP.R) { APP.R.terrainKey = ''; } APP.spots = {};
     sheetClose();
+    // (over the water: how she gets there, said once, while she thinks of it)
+    if (chApart(APP.state, id)) chSheet(id);
   });
+}
+
+// The road tool in her hand and the narrow water in view (she asked for the way there); where she crosses is hers.
+function chWayShow(id) {
+  const A = chApart(APP.state, id);
+  toolSet('road');
+  // (with her hands on, a button never moves the view to a place: cameraFlyTo drops it, ui/hands.js section 3)
+  if (!A) return;
+  HANDS.btn++;
+  try { cameraFlyTo(A.at[0], A.at[1]); } finally { HANDS.btn--; }
 }
 
 {
@@ -62151,7 +63029,7 @@ function pcFrameEls() {
 function pcFrameOpen() {
   if (APP.pc || pcBtnHide()) return;
   const s = APP.state, y = pcYearOf(s.month), st = pcStyleOf(y);
-  APP.pc = { st, y, speed: APP.speed, layers: { tr: APP.ui.layer === 'traffic', land: !!APP.ui.land, money: !!APP.ui.money }, box: null, t0: performance.now() };
+  APP.pc = { st, y, speed: APP.speed, layers: { tr: APP.ui.layer === 'traffic', land: !!APP.ui.land, money: !!APP.ui.money, beauty: !!APP.ui.beauty }, box: null, t0: performance.now() };
   const P = APP.pc;
   uiGone($('bPost'));
   speedSet(0);
@@ -62159,6 +63037,7 @@ function pcFrameOpen() {
   if (P.layers.tr) trafficToggle(false);
   if (P.layers.land && typeof landLayer === 'function') landLayer(false);
   if (P.layers.money && typeof moneyLayer === 'function') moneyLayer(false);
+  if (P.layers.beauty && typeof beautyLayer === 'function') beautyLayer(false);
   pcFrameEls();
   $('pcTake').disabled = false; $('pcTake').textContent = 'Take';
   const head = '<b>' + esc(st.name[0].toUpperCase() + st.name.slice(1)) + ' of ' + y + '</b> ';
@@ -62186,6 +63065,7 @@ function pcFrameClose() {
   if (P.layers.tr) trafficToggle(true);
   if (P.layers.land && typeof landLayer === 'function') landLayer(true);
   if (P.layers.money && typeof moneyLayer === 'function') moneyLayer(true);
+  if (P.layers.beauty && typeof beautyLayer === 'function') beautyLayer(true);
   speedSet(P.speed);
   APP.rotKey = '';
   APP.hudKey = '';
@@ -63508,7 +64388,7 @@ function calmRender() {
   const on = calmOn(), s = APP.state;
   if (!on || !s) { ['calmTray', 'calmGoals', 'calmUndo', 'calmLine'].forEach((id) => $(id) && $(id).classList.remove('show')); return; }
   // (the rows are worked out again when the island changed: a build, a month, a payday, the stage)
-  const rk = [s.ver, s.month, s.stage, s.money, s.res, s.palace, s.b.length].join('|');
+  const rk = [s.ver, s.month, s.stage, s.money, s.res, s.palace, s.b.length, s.jobless].join('|');
   if (CALM.rowsK !== rk) { CALM.rowsK = rk; CALM.rows = calmRows(s); }
   const G = CALM.rows;
   const pop = popCount(s);
@@ -63532,7 +64412,9 @@ function calmRender() {
 function calmPlace(force) {
   if (!calmOn() || APP.titleOn) return;
   const tb = $('top').getBoundingClientRect(), bar = $('bar').getBoundingClientRect(), ins = safeInsets(), W = window.innerWidth, H = window.innerHeight, gap = 8;
-  const key = [Math.round(tb.bottom), Math.round(bar.top), W, H, $('calmTray').classList.contains('show') ? 1 : 0, $('calmGoals').classList.contains('show') ? 1 : 0, $('calmUndo').classList.contains('show') ? 1 : 0].join(',');
+  // (Done over the bar, where the bar is as wide as the screen: the goals panel ends above it, its last line was under it)
+  const dn = $('done').getBoundingClientRect(), low = dn.height && dn.top < bar.top ? dn.top : bar.top;
+  const key = [Math.round(tb.bottom), Math.round(bar.top), Math.round(bar.left), Math.round(low), W, H, $('calmTray').classList.contains('show') ? 1 : 0, $('calmGoals').classList.contains('show') ? 1 : 0, $('calmUndo').classList.contains('show') ? 1 : 0].join(',');
   if (!force && key === CALM.key) return;
   CALM.key = key;
   const top = Math.round(tb.bottom + gap);
@@ -63544,9 +64426,15 @@ function calmPlace(force) {
   Object.assign(tray.style, { top: (top + 60) + 'px', right: (10 + ins.r) + 'px' });
   const g = $('calmGoals');
   const gTop = top + 60;
-  Object.assign(g.style, { top: gTop + 'px', right: (10 + ins.r) + 'px', maxHeight: Math.max(160, Math.round(bar.top - gap - gTop)) + 'px' });
+  Object.assign(g.style, { top: gTop + 'px', right: (10 + ins.r) + 'px', maxHeight: Math.max(160, Math.round(low - gap - gTop)) + 'px' });
   const u = $('calmUndo');
-  if (u.classList.contains('show')) { const uw = u.offsetWidth || 110; u.style.left = Math.round(Math.max(10, Math.min(W - uw - 10, bar.left + bar.width / 2 - uw / 2))) + 'px'; u.style.top = Math.round(bar.top - 54) + 'px'; }
+  // (playthrough, 31 Dec 2026: over the bar it lay on lit lots, and the next quick tap on one took the last home back;
+  // where there is room it stands beside the bar, opposite Done, and over the bar only on a narrow screen)
+  if (u.classList.contains('show')) {
+    const uw = u.offsetWidth || 110, side = bar.left - ins.l - uw - 20 >= 0;
+    u.style.left = Math.round(side ? bar.left - uw - 10 : Math.max(10, Math.min(W - uw - 10, bar.left + bar.width / 2 - uw / 2))) + 'px';
+    u.style.top = Math.round(side ? bar.bottom - (u.offsetHeight || 44) - 8 : bar.top - 54) + 'px';
+  }
   $('calmLine').style.top = (top + 58) + 'px';
 }
 
@@ -64555,7 +65443,8 @@ function calmPeopleRow(s, target) {
   try { p = planOf(s, { kind: 'land', type: 'casita' }); } catch (e) { p = null; }
   // (v44's plan is offered only once no lot is lit: the last few lots first, then the road; the smoke's novice stood in
   // Village with 2 lots, $263k and a bare Road tool for 250 months)
-  if (!p && (lots > 0 || landLit(s, 'casita').length)) { row.fix = home; row.line = say; return row; }
+  // (she is told the lots run out: one lit lot behind the houses is easily missed)
+  if (!p && (lots > 0 || landLit(s, 'casita').length)) { row.fix = home; row.line = lots ? plural(lots, 'free spot', 'free spots') + ' left · then a road' : say; return row; }
   row.line = (!lots ? 'No free spot' : lots === 1 ? '1 free spot' : lots + ' free spots') + ' · draw a road';
   row.fix = p ? { key: 'plan:road', label: 'Road · ' + money$(p.cost), sub: calmWhen(p.cost), poor: s.money < p.cost } : { key: 'tool:road', label: 'Road · ' + money$(TUNE.roadCost) + ' a tile' };
   return row;
@@ -64631,7 +65520,8 @@ function calmKeepRows(s) {
   rows.push(calmTrafficRow(s, (STAGE_GOALS[STAGE_GOALS.length - 1] || {}).flow || 95, true));
   rows.push(calmFoodRow(s, true));
   const r = s.lastReceipt, res = r ? r.result : 0;
-  const mo = { k: 'money', icon: 'coin', name: 'Money a month', n: r ? fmtSigned(res) : '—', of: '', ok: !r || res >= 0, nobar: true, line: '', fix: null };
+  // (last payday's number; the top bar's "a month" is a year's mean, and the two stood side by side under one name)
+  const mo = { k: 'money', icon: 'coin', name: 'Money last month', n: r ? fmtSigned(res) : '—', of: '', ok: !r || res >= 0, nobar: true, line: '', fix: null };
   if (!mo.ok) {
     const m = typeof moneySources === 'function' ? moneySources(s) : null;
     const inn = m ? m.income.reduce((a, o) => a + (o.n || 0), 0) : 0, out = m ? -m.costs.reduce((a, o) => a + (o.n || 0), 0) : 0;
@@ -65111,6 +66001,8 @@ function calmNewGroups(s) {
     'body.calm.cardfull #card p.note.car, body.calm.cardfull #card .earn { display: none; }',
     'body.calm #pcHow:empty { display: none; }',
     'body.calm #trlegend.calmkey > :not(b):not(.g):not(i) { display: none !important; }',
+    'body.calm #trlegend.calmkey i { margin-right: 5px !important; }',
+    'body.calm #bmlegend > button.x { height: 100%; }',
     'body.calm #trFix { display: none !important; }',
   ].join('\n');
   document.head.appendChild(st);
@@ -65469,7 +66361,7 @@ function c4EarnFix(s) {
   // money there is; the novice of the smoke built three distilleries and a cigar factory with no harbour and went
   // $133,000 into the red while Earn more offered a bigger distillery)
   const w = c4FootWorks(s);
-  if (w) { const f = w.fix; if (f.plan) return { key: 'c4works', label: 'Earn more · Road · ' + money$(f.cost) }; const fx = calmToolFix(f.tool, f.at); fx.label = 'Earn more · ' + toolLabel(f.tool) + ' · ' + money$(fx.cost); return fx; }
+  if (w) { const f = w.fix; if (f.plan) return { key: 'c4works', label: 'Earn more · Road · ' + money$(f.cost) }; const fx = calmToolFix(f.tool, f.at); fx.label = 'Earn more · ' + (f.tool === 'road' ? 'Road · ' + money$(TUNE.roadCost) + ' a tile' : toolLabel(f.tool) + ' · ' + money$(fx.cost)); return fx; }
   // (R1: only a safe investment, never pale: c4EarnPick)
   const e = c4EarnPick(s);
   if (!e) return null;
@@ -65533,7 +66425,7 @@ function c4EarnAt(s, e) {
   const _fx = calmFix;
   calmFix = function (key) {
     const s = APP.state;
-    if (key === 'c4works' && s) { const w = c4FootWorks(s); if (w) { const b = bById(s, w.id); if (b) calmWorksGo(s, b, w.fix); } return; }
+    if (key === 'c4works' && s) { const w = c4FootWorks(s); if (w) { const b = bById(s, w.id); if (b) calmWorksGo(s, b, w.fix, true); } return; }
     if ((key === 'earn' || key === 'earnhome') && s) {
       if (key === 'earnhome') return calmFix('tool:casita');
       const e = c4EarnPick(s);
@@ -65572,10 +66464,10 @@ function calmWorksBubble(s, b) {
   const r = c4WorksRoot(s, b);
   if (!r) return null;
   const f = r.fix;
-  const fix = !f ? null : f.plan ? { plan: f.plan, label: 'Road · ' + money$(f.cost), at: [b.x, b.y] } : { tool: f.tool, label: (f.tool === 'casita' ? 'Homes' : toolLabel(f.tool)) + ' · ' + money$(f.cost), at: [b.x, b.y] };
+  const fix = !f ? null : f.plan ? { plan: f.plan, label: 'Road · ' + money$(f.cost), at: [b.x, b.y] } : { tool: f.tool, label: (f.tool === 'casita' ? 'Homes' : toolLabel(f.tool)) + ' · ' + money$(f.cost) + (f.tool === 'road' ? ' a tile' : ''), at: [b.x, b.y] };
   return { icon: r.icon, why: r.why, line: r.line, fix, waits: r.waits || 0 };
 }
-function calmWorksGo(s, b, f) {
+function calmWorksGo(s, b, f, show) {
   if (!f) return;
   if (f.plan) {
     toolSet('road');
@@ -65583,6 +66475,8 @@ function calmWorksGo(s, b, f) {
     const p = planOf(s, f.plan); if (p && p.at) cameraFlyTo(p.at[0] + 0.5, p.at[1] + 0.5);
     return;
   }
+  // (a street of its own: she must see which one before she can join it; its card, open there, puts the road in hand)
+  if (f.tool === 'road' && show) { toolSet('look'); cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2, null, b.id); cardOpen(b.id); return; }
   calmFix('tool:' + f.tool + (f.at ? ':' + f.at[0] + ',' + f.at[1] : ''));
 }
 function calmWorksOpen(bub) {
@@ -65767,11 +66661,18 @@ function c4Quarter(s, at) {
   if (Math.abs(dx) < 5 && Math.abs(dy) < 5) return 'the old town';
   return 'the ' + (Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'east' : 'west') : (dy > 0 ? 'south' : 'north')) + ' quarter';
 }
+// The home with the most of these homes around it (the mean of two bare quarters lies between them, where a garden reaches
+// neither: the played island was asked for the same garden for ten years).
+function c4Middle(homes) {
+  let best = homes[0], n = -1;
+  for (const h of homes) { const k = homes.filter((o) => Math.abs(o.x - h.x) + Math.abs(o.y - h.y) <= 4).length; if (k > n) { n = k; best = h; } }
+  return [best.x, best.y];
+}
 function c4Ideas(s) {
   const out = [], homes = homesOccupied(s), ok = (t) => BUILDINGS[t] && BUILDINGS[t].stage <= s.stage && !(BUILDINGS[t].year && yearOf(s) < BUILDINGS[t].year);
   // a decoration or a park where homes have none in reach
   const bare = homes.filter((h) => !homeHas(s, h, 'deco'));
-  if (bare.length >= 6) { const t = ok('park') ? 'park' : 'garden', at = homesAt(bare); out.push({ k: 'deco:' + t, t, at, text: (t === 'park' ? 'a park' : 'a flower garden') + ' for ' + c4Quarter(s, at) }); }
+  if (bare.length >= 6) { const t = ok('park') ? 'park' : 'garden', at = c4Middle(bare); out.push({ k: 'deco:' + t, t, at, text: (t === 'park' ? 'a park' : 'a flower garden') + ' for ' + c4Quarter(s, at) }); }
   // a service homes lack
   for (const need of ['church', 'school', 'clinic', 'park']) {
     const lack = homes.filter((h) => !homeHas(s, h, need));
@@ -65820,13 +66721,13 @@ function c4IdeaGo(s) {
 // The panel's foot: one line by priority (sim/flow.js): a works that stands (its fix), jobs, while she saves, the idea.
 function c4Foot(s, G) {
   if (!c4On() || !G) return null;
-  const k = s.ver + '|' + s.month + '|' + Math.floor(s.money / 250) + '|' + JSON.stringify((s.c4idea || {}).away || {}) + '|' + (G.rows || []).map((r) => (r.ok ? 1 : 0) + (r.fix ? r.fix.key + (r.fix.poor ? 'p' : '') : '')).join(',');
+  const k = s.ver + '|' + s.month + '|' + s.jobless + '|' + Math.floor(s.money / 250) + '|' + JSON.stringify((s.c4idea || {}).away || {}) + '|' + (G.rows || []).map((r) => (r.ok ? 1 : 0) + (r.fix ? r.fix.key + (r.fix.poor ? 'p' : '') : '')).join(',');
   if (C4.footK === k) return C4.foot;
   C4.footK = k;
   let o = null;
   try {
     const w = c4FootWorks(s);
-    if (w) o = { k: 'works', label: w.text + ' · ' + calmFootFix(w.fix), fix: w.fix, id: w.id };
+    if (w) o = { k: 'works', label: w.text + ' · ' + calmFootFix(w.fix, w.fix.at), fix: w.fix, id: w.id };
     // (R1a: a works of hers loses money and has no fix she can pay: an honest line, its tap opens its card)
     if (!o) {
       const L = c4Losing(s);
@@ -65843,7 +66744,7 @@ function c4Foot(s, G) {
       }
     }
     // (one button for one thing: not when a row's Earn more already arms the same tool)
-    if (!o) { const j = c4FootJobs(s), e = (G.rows || []).some((r) => r.fix && r.fix.key === 'earn') ? c4EarnPick(s) : null; if (j && !(e && e.t === j.fix.tool)) o = { k: 'jobs', label: j.text + ' · ' + calmFootFix(j.fix), fix: j.fix }; }
+    if (!o) { const j = c4FootJobs(s), e = (G.rows || []).some((r) => r.fix && r.fix.key === 'earn') ? c4EarnPick(s) : null; if (j && !(e && e.t === j.fix.tool)) o = { k: 'jobs', label: j.text + ' · ' + calmFootFix(j.fix, c4EarnAt(s, { t: j.fix.tool, works: j.fix.works })), fix: j.fix }; }
     // (only one "earn" on screen: not while a row's button is Earn more)
     if (!o && !(G.rows || []).some((r) => r.fix && r.fix.key === 'earn') && (G.rows || []).some((r) => (r.k === 'landmark' || r.k === 'palace') && !r.ok)) {
       const v = c4FootSave(s);
@@ -65858,7 +66759,12 @@ function c4Foot(s, G) {
   C4.foot = o;
   return o;
 }
-function calmFootFix(f) { return f.up ? 'next level · ' + money$(f.cost) : f.plan ? 'Road · ' + money$(f.cost) : (f.tool === 'casita' ? 'Homes' : toolLabel(f.tool)) + ' · ' + money$(f.cost); }
+// (at: where the button flies to. The price is that spot's, with its road or clearing, as on the people card and in the
+// charge: the foot said "Distillery · $5,000", the card "$8,000")
+function calmFootFix(f, at) {
+  if (!f.up && !f.plan && BUILDINGS[f.tool] && f.tool !== 'casita') { try { const q = calmToolFix(f.tool, at || null); if (q.cost) f.cost = q.cost; } catch (e) { /* the list price */ } }
+  return f.up ? 'next level · ' + money$(f.cost) : f.plan ? 'Road · ' + money$(f.cost) : (f.tool === 'casita' ? 'Homes' : toolLabel(f.tool)) + ' · ' + money$(f.cost) + (f.tool === 'road' ? ' a tile' : '');
+}
 function c4FootGo(s) {
   const o = C4.foot;
   if (!o) return;
@@ -65867,7 +66773,7 @@ function c4FootGo(s) {
   const f = o.fix;
   if (o.k === 'jobs' && f.tool) c4Use(s, 'jobs:' + f.tool, 'jobs');
   if (f.up) { const b = bById(s, f.up); if (b) { toolSet('look'); cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2, null, b.id); cardOpen(b.id); } return; }
-  if (o.k === 'works') { const b = bById(s, o.id); if (b) return calmWorksGo(s, b, f); }
+  if (o.k === 'works') { const b = bById(s, o.id); if (b) return calmWorksGo(s, b, f, true); }
   let at = f.at || null;
   if (!at && f.works) { const e = { t: f.tool, works: f.works }; at = c4EarnAt(s, e); }
   calmFix('tool:' + f.tool + (at ? ':' + at[0] + ',' + at[1] : ''));
@@ -66030,7 +66936,7 @@ function c4Portrait() { return window.innerHeight > window.innerWidth; }
   // (a fourth line in a 68 px item made it 77 px tall, the shelf jumped and the picture and the tag met its edges: with
   // the tag the picture gives way, 28 to 18 px, and the item keeps its height)
   st.textContent = 'body.calm #bar .tool small.c4m { display: block; font-size: 10px; line-height: 11px; font-weight: 700; white-space: nowrap; margin-top: -1px; }' +
-    'body.calm #bar .tool.c4t { gap: 1px; padding-bottom: 4px; } body.calm #bar .tool.c4t .ic { width: 18px; height: 18px; } body.calm #bar .tool.c4t > span { line-height: 14px; } body.calm #bar .tool small.c4m.c4l { font-size: 9px; letter-spacing: -0.2px; }';
+    'body.calm #bar .tool > span { line-height: 14px; } body.calm #bar .tool.c4t { gap: 1px; padding-bottom: 4px; } body.calm #bar .tool.c4t > small { font-size: 9.5px; letter-spacing: -0.4px; white-space: nowrap; } body.calm #bar .tool.c4t .ic { width: 18px; height: 18px; } body.calm #bar .tool.c4t > span { line-height: 14px; } body.calm #bar .tool small.c4m.c4l { font-size: 9px; letter-spacing: -0.2px; }';
   document.head.appendChild(st);
 }
 function c4ShelfTag() {
@@ -66040,7 +66946,8 @@ function c4ShelfTag() {
       const id = b.dataset.tool, small = b.querySelector('small');
       if (!small) return;
       const on = b.classList.contains('on') && BUILDINGS[id] && !b.classList.contains('locked');
-      const tag = on ? calmGhostTag(s, id, '') : '';
+      // (nor while the item says what is missing first: "beach road first" and "-$450/month" ran over each other)
+      const tag = on && !/first$|^no room$/.test((small.textContent || '').trim()) ? calmGhostTag(s, id, '') : '';
       // (beside the price, not in it: the shelf keeps its price text in small's dataset)
       // ("+$150/month", as the road's "$50/tile": "about +$150 a month" was wider than the item and ran under its neighbours)
       const was = b.querySelectorAll('.c4m'), txt = tag.replace(/^ · /, '').replace(/^about /, '').replace(/ a month$/, '/month');
@@ -67245,6 +68152,34 @@ const HANDS_WAY = 'The way is open · draw a road through';
 
 // ---------- 5. a tool with no lit lot: one line and one button ----------
 const HANDS_NOLOT = 'No free lot by a road';
+// Is there a lot that lacks nothing but a road, and can a road get there over open ground? (v44's plan looks a few tiles
+// far: a whole district of free grass was "No room left for it", and the launch site had fifteen lots on her own coast.)
+function handsRoadLot(s, tool) {
+  const d = BUILDINGS[tool], W = MAP_W, seen = new Uint8Array(s.road.length), q = [];
+  const lots = [];
+  for (let y = 0; y < MAP_H; y++) for (let x = 0; x < W; x++) if (/^Needs a road/.test(canPlace(s, tool, x, y))) lots.push([x, y]);
+  if (!lots.length) return false;
+  for (let i = 0; i < s.road.length; i++) if (s.road[i]) { seen[i] = 1; q.push(i); }
+  for (let k = 0; k < q.length; k++) for (const [dx, dy] of DIRS4) {
+    const x = q[k] % W + dx, y = ((q[k] / W) | 0) + dy;
+    if (!inMap(x, y)) continue;
+    const i = tileIdx(x, y);
+    if (!seen[i] && canRoad(s, x, y) === '') { seen[i] = 1; q.push(i); }
+  }
+  return lots.some(([x, y]) => { for (let j = -1; j <= d.h; j++) for (let i = -1; i <= d.w; i++) { const edge = (i < 0 || i >= d.w) !== (j < 0 || j >= d.h); if (edge && inMap(x + i, y + j) && seen[tileIdx(x + i, y + j)]) return true; } return false; });
+}
+// A district she bought across the water that no road reaches (0: none).
+function handsApart(s) {
+  if (typeof chApart !== 'function' || !s.world) return 0;
+  return Object.keys(s.world.open).map(Number).find((id) => chApart(s, id)) || 0;
+}
+// The cheapest district she could buy today (0: none). "No room left for it" had no way out on an island with $1.9
+// million and four districts for sale: nothing on the screen said that land can be bought.
+function handsNewLand(s) {
+  if (typeof chOn !== 'function' || !chOn(s)) return 0;
+  const L = Object.keys(CH.d).map(Number).filter((id) => { const I = chInfo(s, id); return I && !I.buy; });
+  return L.sort((a, b) => CH.d[a].price - CH.d[b].price)[0] || 0;
+}
 // The line for a building tool with no lit lot anywhere: { text, btn: 'road' | 'clear' | '' } or null (it has lots).
 function handsNoLot(s, tool) {
   const def = BUILDINGS[tool];
@@ -67260,8 +68195,11 @@ function handsNoLot(s, tool) {
     try { pl = planOf(s, h.act.plan); } catch (e) { pl = null; }
     if (pl && pl.path && !(pl.moves || []).length && pl.path.some((i) => s.terrain[i] === FOREST)) step = 'clear';
   }
-  if (step === 'clear') return { text: 'Forest is in the way', btn: 'clear' };
-  if (h && h.short === 'no room') { const W = handsWallAny(s); if (W) { HANDS.wallId = W.id; return { text: 'Buildings wall the town in', btn: 'home', id: W.id }; } return { text: 'No room left for it', btn: '' }; }
+  // (a station has no lot without a track: "No free lot by a road" sent her to lay roads for nothing)
+  if (h && h.act && h.act.tool === 'rail') return { text: 'It stands beside a railway', btn: 'rail' };
+  if (step === 'clear') return { text: def.site === 'forest' ? 'Needs a road into the forest' : 'Forest is in the way', btn: 'clear' };
+  if (h && h.short === 'no room' && handsRoadLot(s, tool)) return { text: def.site === 'coast' ? 'Needs a road along the coast' : def.site === 'beach' ? 'Needs a road to the beach' : HANDS_NOLOT, btn: 'road' };
+  if (h && h.short === 'no room') { const W = handsWallAny(s); if (W) { HANDS.wallId = W.id; return { text: 'Buildings wall the town in', btn: 'home', id: W.id }; } if (tool === 'contyard') return { text: 'No room near a harbor', btn: '' }; const N = handsApart(s); if (N) return { text: chName(N) + ' has no road yet', btn: 'cross', id: N }; const D = handsNewLand(s); return { text: 'No room left for it', btn: D ? 'land' : '', id: D }; }
   // (the home v44's step names is the one in the way)
   if (step === 'move') { const sel = h.act.select ? bById(s, h.act.select) : null, id = sel && sel.type === 'casita' ? sel.id : handsWallHome(s, tool); return id ? { text: 'A home walls the land in', btn: 'home', id } : { text: 'A building walls the land in', btn: 'road' }; }
   const text = def.site === 'coast' ? 'Needs a road along the coast' : def.site === 'beach' ? 'Needs a road to the beach' : def.site === 'forest' ? 'Needs a road by the forest' : HANDS_NOLOT;
@@ -67281,7 +68219,7 @@ function handsLineRender() {
     if (!HANDS.way.gone && !APP.ui.move && (tool === 'look' || tool === 'move')) { HANDS.way.gone = true; toolSet('road'); }
     if (APP.ui.tool === 'road') L = { text: HANDS_WAY, btn: '' };
   }
-  const html = L ? '<span>' + esc(L.text) + '</span>' + (L.btn ? '<button data-h1="' + L.btn + '"' + (L.id ? ' data-id="' + L.id + '"' : '') + '>' + (L.btn === 'clear' ? iconSvg('tree') + 'Clear forest' : L.btn === 'home' ? iconSvg('home') + 'The ' + esc(handsName(s, L.id)) : iconSvg('road') + 'Road') + '</button>' : '') : '';
+  const html = L ? '<span>' + esc(L.text) + '</span>' + (L.btn ? '<button data-h1="' + L.btn + '"' + (L.id ? ' data-id="' + L.id + '"' : '') + '>' + (L.btn === 'clear' ? iconSvg('tree') + 'Clear forest' : L.btn === 'home' ? iconSvg('home') + 'The ' + esc(handsName(s, L.id)) : L.btn === 'rail' ? iconSvg('rail') + 'Railway' : L.btn === 'land' ? iconSvg('tree') + 'Buy land · ' + money$(CH.d[L.id].price) : iconSvg('road') + 'Road') + '</button>' : '') : '';
   if (el.dataset.k !== html) {
     el.dataset.k = html;
     if (!html && el.classList.contains('show')) uiGone(el);
@@ -67323,6 +68261,8 @@ function handsInit() {
     const b = e.target.closest && e.target.closest('button[data-h1]');
     if (!b) return;
     if (b.dataset.h1 === 'home') { const h = bById(APP.state, +b.dataset.id); if (h) { handsWayMark(h.id); toolSet('look'); cameraFlyTo(h.x + 0.5, h.y + 0.5, null, h.id); cardOpen(h.id); } return; }
+    if (b.dataset.h1 === 'cross') { chWayShow(+b.dataset.id); return; }
+    if (b.dataset.h1 === 'land') { toolSet('look'); chSheet(+b.dataset.id); return; }
     toolSet(b.dataset.h1);
   });
   document.addEventListener('click', handsClickCtx, true);
@@ -67439,7 +68379,11 @@ function palTap() {
     const row = { k: 'isle', icon: w.icon, name: w.name, n: w.n === '' ? '' : w.n.toLocaleString('en-US'), of: w.of === '' ? '' : w.of.toLocaleString('en-US'), frac: w.frac, ok: false, nobar: w.of === '', wish: true, line: '', fix: null };
     if (w.people) { const p = calmPeopleRow(s, w.people); row.fix = p.fix; row.line = p.fix ? '' : p.line; }
     else if (w.part) row.fix = { key: 'islepart', label: w.label + ' · ' + money$(w.cost), poor: s.money < w.cost, cost: w.cost };
+    else if (w.card) row.fix = { key: 'islecard:' + w.card, label: w.label, sub: '', poor: false, cost: 0 };
     else if (w.tool) row.fix = BUILDINGS[w.tool] ? calmToolFix(w.tool, null) : { key: 'tool:' + w.tool, label: toolLabel(w.tool), sub: '', poor: false, cost: 0 };
+    // (the land the palace filled: "New land 0 / 6 · Road" named no place, and homes on a district she had bought did not
+    // count. The row says which land; its button only puts the tool in her hand: the view stays, the owner's rule of 16 Nov 2026)
+    if (w.id === 'newland' && w.tool && row.fix) row.line = 'The land filled into the sea';
     if (row.fix && s.money < 0) row.fix.poor = true;
     const rest = G.rows.slice();
     for (const k of ['traffic', 'food', 'happy', 'money']) { if (rest.length < 4) break; const i = rest.findIndex((r) => r.k === k && r.ok); if (i >= 0) rest.splice(i, 1); }
@@ -67459,6 +68403,7 @@ function palTap() {
   const _fx = calmFix;
   calmFix = function (key) {
     if (key === 'pal') { palTap(); return; }
+    if (/^islecard:/.test(key)) { const b = bById(APP.state, +key.slice(9)); if (b) { toolSet('look'); cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2, null, b.id); cardOpen(b.id); } return; }
     if (key === 'islepart') {
       const s = APP.state, w = isleWish(s), b = w && w.part ? bById(s, w.part.id) : null, r = isleWishPart(s);
       if (r.ok && b) { CALM.tapT = performance.now(); floaterAdd(b.x + b.w / 2, b.y + b.h / 2, '−' + money$(r.cost || w.cost), '#c0392b', false, b.id); cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2); }
@@ -68331,7 +69276,9 @@ function flxPanel(s, b, F) {
   const nx = FL.carry[(fl.car || 0) + 1];
   if (nx) {
     const why = flCarryWhy(s, b, (fl.car || 0) + 1), poor = /^Not enough/.test(why), cost = nx.cost - E.car.cost;
-    h += '<div class="fac-btns"><button class="' + (why ? 'alt' : '') + (poor ? ' poor' : '') + '" data-fa="carry"' + (why && !poor ? ' disabled' : '') + '>' + esc(nx.name + ' · ' + (why && !poor ? why.replace(/^Opens in /, '').replace(/^Needs the /, '') : money$(cost))) + '</button></div>';
+    // (one that brings nothing here is not the lit button)
+    const nil = (!why || poor) && !(flGainCarry(s, b, (fl.car || 0) + 1) > 0);
+    h += '<div class="fac-btns"><button class="' + (why || nil ? 'alt' : '') + (poor ? ' poor' : '') + '" data-fa="carry"' + (why && !poor ? ' disabled' : '') + '>' + esc(nx.name + ' · ' + (why && !poor ? why.replace(/^Opens in /, '').replace(/^Needs the /, '') : money$(cost))) + '</button></div>';
     if (!why || poor) { const gn = flGainCarry(s, b, (fl.car || 0) + 1); h += '<p class="fac-p">' + esc(gn > 0 ? 'About +' + money$(gn) + ' a month.' : 'No carrier fewer on this short way.') + '</p>'; }
   }
   h += '</section>';
@@ -69273,6 +70220,120 @@ function srOver(g, s, L, V) {
   things.sort((a, b) => a[0] - b[0]);
   for (const t of things) t[1]();
   g.restore();
+}
+
+// ---- src/ui/rallyroute_ui.js
+// The route she drew in the rally, back on the island (31 Dec 2026; sim/rallyroute.js has the rules). It lies on the map as
+// the pale road a finger draws, red where it cannot stand, with one small card: what it is, what it costs, [Build it],
+// [Show] and [Not now]. Shown when a new route has come from the rally; put away, it comes back while the Curvy road tool is
+// in her hand. The map does not move by itself, nothing is paid before her tap, and Undo takes the whole road back.
+const RRU = { check: true, s: null, key: '', on: false };
+const RR_STORE = 'isla-rally-v1';
+
+function rrFetch() {
+  const s = APP.state;
+  if (!rrOn(s)) return;
+  let d = null;
+  try { d = JSON.parse(storeGet(RR_STORE) || 'null'); } catch (e) { d = null; }
+  if (!d || !d.lines) return;
+  const l = d.laid && d.laid['own' + s.seed];
+  // (the line was cleared in the rally: the offer goes with it)
+  if (!l) { if (s.rr && s.rr.off !== 2 && Array.isArray(d.lines['own' + s.seed]) && !d.lines['own' + s.seed].length) { delete s.rr; RRU.key = ''; } return; }
+  if (rrTake(s, l)) RRU.key = '';
+}
+// The plan her screen shows now, or null.
+function rrShown() {
+  const s = APP.state, ui = APP.ui;
+  if (!rrOn(s) || !s.rr || APP.titleOn || document.body.classList.contains('fac-on')) return null;
+  const hand = ui.tool === 'road' && srTool(s);
+  if (s.rr.off ? !hand : ui.tool !== 'look' && !hand) return null;
+  if (ui.stroke && ui.stroke.length) return null;
+  const sh = $('sheet'), up = (e) => !!e && getComputedStyle(e).display !== 'none' && e.getBoundingClientRect().height > 0;
+  if ((sh && sh.classList.contains('show')) || up($('calmCard')) || up($('calmTray'))) return null;
+  const p = rrPlan(s);
+  return p && (p.n || p.gaps.length) ? p : null;
+}
+function rrSay(p) {
+  const L = [];
+  if (p.n) L.push(plural(p.n, 'tile', 'tiles') + ' of curvy road' + (p.bridges ? ', ' + plural(p.bridges, 'bridge', 'bridges') : ''));
+  if (p.n) L.push(p.alone ? 'No street near it: carts cannot use it yet' : 'Joins your streets');
+  if (p.gaps.length) { const w = [...new Set(p.gaps.map((g) => g.why))].slice(0, 2).map((t) => t.charAt(0).toLowerCase() + t.slice(1)).join('; '); L.push('<span class="no">' + esc(p.n ? 'Red stays out: ' + w : 'It cannot be built: ' + w) + '</span>'); }
+  return L.join('<br>');
+}
+function rrCard() {
+  const el = $('rrCard'), s = APP.state;
+  if (!el) return;
+  const p = rrShown();
+  APP.ui.rrLit = p;
+  if (!p) { if (RRU.on) { el.style.display = 'none'; RRU.on = false; RRU.key = ''; } return; }
+  const wait = p.n ? calmWhen(p.cost) : '', key = [s.rr.k, s.rr.off, p.n, p.cost, p.gaps.length, wait].join('|');
+  if (key !== RRU.key) {
+    RRU.key = key;
+    el.innerHTML = '<b>Your rally route</b><p>' + rrSay(p) + '</p><div class="rb">' + (p.n ? '<button data-rr="build" class="go"' + (wait ? ' disabled' : '') + '>Build it · ' + money$(p.cost) + (wait ? '<small>' + esc(wait) + '</small>' : '') + '</button>' : '') +
+      '<button data-rr="show">Show</button><button data-rr="off">' + (s.rr.off ? 'Forget it' : 'Not now') + '</button></div>';
+  }
+  if (!RRU.on) { el.style.display = 'block'; RRU.on = true; }
+  const bar = $('bar'), r = bar ? bar.getBoundingClientRect() : null, b = Math.round(window.innerHeight - (r && r.height ? r.top : window.innerHeight) + 12) + 'px';
+  if (el.style.bottom !== b) el.style.bottom = b;
+}
+function rrTap(e) {
+  const t = e.target.closest && e.target.closest('button'), s = APP.state;
+  if (!t || t.disabled || !s.rr) return;
+  const p = rrPlan(s), k = t.dataset.rr;
+  if (k === 'build') {
+    const snap = roadUndoBegin(s), r = rrBuild(s);
+    if (r.built) {
+      const i = p.add[p.add.length >> 1];
+      floaterAdd(i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5, '−' + money$(r.cost), '#c0392b'); audioCue('road');
+      roadUndoSet(s, snap, 'Undo road'); if (APP.ui.undo) APP.ui.undo.rr = 1;
+      gameSave();
+    }
+  } else if (k === 'show') {
+    const T = p.n ? p.add.concat(...p.gaps.map((g) => g.t)) : p.gaps[0].t; let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+    for (const i of T) { const x = i % MAP_W, y = (i / MAP_W) | 0; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    // (the whole of it in view: a tile is z wide on the screen's slant)
+    const z = Math.max(12, Math.min(APP.view.z, 0.46 * Math.min(window.innerWidth, window.innerHeight * 1.5) / Math.max(6, (x1 - x0 + y1 - y0) * 0.7)));
+    // (and above the card: the card covers the lower middle)
+    const up = 90 / z; cameraFlyTo((x0 + x1 + 1) / 2 + up * 0.7, (y0 + y1 + 1) / 2 + up * 0.7, z);
+  } else if (k === 'off') { if (s.rr.off) s.rr.off = 2; else s.rr.off = 1; gameSave(); }
+  RRU.key = ''; rrCard();
+}
+{
+  const _hi = hudInit;
+  hudInit = function () {
+    const r = _hi.apply(this, arguments);
+    if (TUNE.rrOff || $('rrCard')) return r;
+    const st = document.createElement('style');
+    st.textContent = '#rrCard { position: fixed; z-index: 6; display: none; left: 50%; transform: translateX(-50%); width: min(400px, calc(100vw - 20px)); box-sizing: border-box; padding: 12px 14px; background: var(--paper); border: 2px solid var(--ink); border-radius: 16px; box-shadow: 0 3px 0 rgba(58, 42, 31, .4), 0 8px 18px rgba(30, 20, 10, .2); }' +
+      '#rrCard b { font: italic 700 20px/1.1 var(--serif); } #rrCard p { margin: 4px 0 0; font-size: 14px; line-height: 1.35; font-weight: 700; color: var(--ink2); } #rrCard .no { color: #a33a28; }' +
+      '#rrCard .rb { display: flex; align-items: stretch; gap: 8px; margin-top: 10px; } #rrCard button { margin: 0; flex: 1 1 auto; min-height: 46px; padding: 4px 10px; border-radius: 12px; font-weight: 800; font-size: 14.5px; line-height: 1.15; background: var(--paper2); box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); } #rrCard button { color: var(--ink); white-space: nowrap; flex: 0 1 auto; } #rrCard .rb .go { margin: 0; flex: 1 1 auto; background: #f2c14e; } #rrCard .go:disabled { background: var(--paper2); color: var(--ink2); } #rrCard small { display: block; font-size: 12px; }' +
+      'body.titled #rrCard, body.pcframing #rrCard, body.fac-on #rrCard { display: none !important; }';
+    document.head.appendChild(st);
+    const c = document.createElement('div');
+    c.id = 'rrCard'; c.setAttribute('role', 'group'); c.setAttribute('aria-label', 'Your rally route'); c.addEventListener('click', rrTap);
+    document.body.appendChild(c);
+    return r;
+  };
+  const _hu = hudUpdate;
+  hudUpdate = function () {
+    const r = _hu.apply(this, arguments), s = APP.state;
+    if (s && !APP.titleOn && (RRU.check || RRU.s !== s)) { RRU.check = false; RRU.s = s; rrFetch(); }
+    if (s) rrCard();
+    return r;
+  };
+  for (const ev of ['focus', 'pageshow']) window.addEventListener(ev, () => { RRU.check = true; });
+  window.addEventListener('storage', (e) => { if (!e.key || e.key.endsWith(RR_STORE)) RRU.check = true; });
+  // taken back, the route is on offer again
+  const _u = roadUndo;
+  roadUndo = function () { const s = APP.state, u = APP.ui.undo, r = _u.apply(this, arguments); if (u && u.rr && s.rr) { s.rr.off = 1; RRU.key = ''; } return r; };
+}
+// What the map draws of it (render/iso.js ghostDraw): the lines of the whole route as it would lie.
+function rrGhost(s, p) {
+  if (rrGhost.p === p) return rrGhost.v;
+  const road = s.road.slice(), sr = Object.assign({}, s.sr || {});
+  for (const i of p.add) { road[i] = 1; sr[i] = 1; }
+  rrGhost.p = p;
+  return (rrGhost.v = srBuild(s, road, sr));
 }
 
 // ---- src/ui/gardens_ui.js
@@ -71167,9 +72228,13 @@ function bpOneHtml(s, v) {
   const world = W0 ? '<div class="bp-box"><h4>' + esc(bpMood(v)) + '</h4>' + bpHill(W0) + '</div>' : '', next = (v.own && bpNextHtml(s, v)) || (BP_GIFT[v.id] ? '<div class="bp-box"><h4>' + (v.own ? 'It also gives' : 'You also get') + '</h4><p>' + esc(BP_GIFT[v.id]) + '</p></div>' : '');
   if (world || next) h += '<div class="bp-two"' + (world && next ? '' : ' style="grid-template-columns:1fr"') + '>' + world + next + '</div>';
   if (v.own) h += v.type && s.b.some((b) => b.type === v.type) ? bpGo('id="bpShow"', 'Show it on the island', '', 'poor') : '';
+  else if (v.id === 'supply' && !v.open) h += bpGo('id="bpSupply"', 'Supply flights', '', '');
+  // (only the power station or the water works is missing: that one goes into her hand)
+  else if (bpFirst(s, v)) { const t = bpFirst(s, v), w = calmWhen(BUILDINGS[t].cost); h += bpGo('id="bpFirst"', 'First the ' + BUILDINGS[t].name.toLowerCase() + ' · ' + money$(BUILDINGS[t].cost), w, w ? 'poor' : '', !!w); }
   else { const w = v.open ? '' : calmWhen(v.cost); h += bpGo('id="bpBuild"', v.open || 'Build · ' + money$(v.cost), w, v.open || w ? 'poor' : '', !!(v.open || w || !BUILDINGS[v.type])); }
   return h + '</div>';
 }
+function bpFirst(s, v) { return (v && !v.own && /^Needs/.test(v.open) && wiFirst(s, v.id).find((t) => !s.b.some((b) => b.type === t) && BUILDINGS[t].stage <= s.stage)) || ''; }
 function bpHtml(s) {
   // (the supply line is not a plan of its own before the first crew has flown)
   const all = bpList(s), v = BP.id && all.find((x) => x.id === BP.id), L = all.filter((x) => x.id !== 'supply' || x.own || !x.open);
@@ -71199,6 +72264,8 @@ function bpTap(e) {
     if (r.ok) { try { audioCue('place'); } catch (x) { /* no sound */ } gameSave(); CALM.rowsK = ''; }
     bpDraw(true);
   } else if (t.id === 'bpBuild') { sheetClose(); toolSet(v.type); } // (H1: the building in her hand; she finds the place)
+  else if (t.id === 'bpSupply') { sheetClose(); suuOpen(); }
+  else if (t.id === 'bpFirst') { const f = bpFirst(s, v); sheetClose(); if (f) toolSet(f); }
   else if (t.id === 'bpShow') {
     const b = s.b.find((x) => x.type === v.type);
     sheetClose(); toolSet('look'); CALM.tapT = performance.now();
@@ -71950,6 +73017,11 @@ body.dv-plan #bar, body.dv-plan #calmGoals, body.dv-plan #calmMore, body.dv-plan
 #dvsheet .sub { margin: 0 44px 0 0; font-size: 14.5px; line-height: 1.35; color: var(--ink2); }
 #dvsheet.pick { left: 0; right: 0; margin: 0 auto; bottom: calc(var(--gap) + var(--sb)); width: min(1000px, calc(100vw - 2 * var(--gap) - var(--sl) - var(--sr))); max-height: calc(100vh - 90px); }
 #dvsheet .trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 12px 0 4px; }
+/* (one or two drawings: the sheet as wide as they are, not a third or two of it empty) */
+@media (min-width: 600px) {
+  #dvsheet.pick:has(.trio button:nth-child(2):last-child) { width: min(680px, calc(100vw - 2 * var(--gap) - var(--sl) - var(--sr))); } #dvsheet .trio:has(button:nth-child(2):last-child) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #dvsheet.pick:has(.trio button:only-child) { width: min(400px, calc(100vw - 2 * var(--gap) - var(--sl) - var(--sr))); } #dvsheet .trio:has(button:only-child) { grid-template-columns: minmax(0, 1fr); }
+}
 #dvsheet .trio button { display: flex; flex-direction: column; text-align: left; border-radius: 14px; overflow: hidden; background: #fdf8ea; box-shadow: inset 0 0 0 2px var(--ink), 0 3px 0 rgba(58, 42, 31, .28); transition: transform .15s; }
 #dvsheet .trio button:active { transform: translateY(2px); }
 @media (hover: hover) { #dvsheet .trio button:hover { transform: translateY(-3px); } }
@@ -72816,6 +73888,13 @@ function guSignWhy(s) {
   const G = gdOn() && s && s.gd;
   if (!G || (!gdRuns(s) && !G.inc)) return null;
   if (G.inc) return { hot: true, k: G.inc.id, text: G.inc.sky ? 'Something falls from the sky' : 'Contact in the ' + GD.seaName[G.inc.side].toLowerCase() };
+  // (how it ended: the sign went out and nothing on the screen said the car works was hit. Until she opens the room, or
+  // three months; a fight she flew herself has just been told)
+  const L = G.last, K = L ? guLastKey(s) : '';
+  if (L && L.c && !L.flown && s.month - L.m < 3 && GU.seen !== K) {
+    const b = L.hit && bById(s, L.hit), at = L.sky ? 'over the island' : 'in the ' + GD.seaName[L.side].toLowerCase();
+    return { hot: false, k: 'end' + K, text: L.end === 'lost' ? (b ? 'The ' + (defOf(b).short || defOf(b).name).toLowerCase() + ' was hit' : 'Beaten ' + at) : L.end === 'won' ? 'Won ' + at : 'Held ' + at };
+  }
   return G.c && !G.c.opt ? { hot: false, k: G.c.id, text: gdHist(G.c.id).title } : null;
 }
 // The first free place: left of the speed buttons, else under them.
@@ -73344,6 +74423,595 @@ function gaMapNight(K, s, dark, items) {
   g.restore();
 }
 
+// ---- src/ui/year_ui.js
+// The island's year on the page (31 Dec 2026, docs/YEAR.md; rules in sim/year.js, the bunting in render/year_art.js).
+// One voice, one sign: a stamp under the island's name when something has come; it waits a year and says nothing. A tap
+// opens one sheet: a picture, one sentence, one button. A day's button leaves for that part's own page (rally/, airsea/,
+// sky/), and the way back ends on the island where she left it, with how it went. A visitor's button puts the building in
+// her hand (docs/CALM.md H1: she finds the place). "Story" in the "⋯" tray: the island's four roads (sea, road, sky, town),
+// what stands on them, what comes next, and the doors to the 3D parts, which stood between "Turn left" and "Sound" before.
+// No toast, no bubble, no goal; TUNE.yearOff: the tray and the island of before.
+const YRU = { open: '', stop: '', month: -1, s: null, key: '', back: null, pics: {} };
+const YR_DAY_KEY = 'isla-day-v1', YR_OUT = 'isla-out';
+const YR_ICON = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20c5 0 3-7 8-7s3-8 8-8" fill="none" stroke="currentColor" stroke-width="2.200" stroke-dasharray="3.500 2.500"/><circle cx="4" cy="20" r="2.600"/><circle cx="12" cy="13" r="2.600"/><circle cx="20" cy="5" r="2.600"/></svg>';
+ICONS.flagday = 'M4 2 H6 V22 H4 Z M7 3 H20 L17 8 L20 13 H7 Z';
+
+// ---------- the days ----------
+const YR_DAYS = {
+  regatta: { arc: 0, short: 'Regatta', icon: 'sail', of: 4, go: 'Sail it', crew: 'Let the fishermen sail', line: 'Four boats round the marks, and the whole town on the shore.',
+    can: (s) => !TUNE.airseaOff && !!yraPlace(s, 'regatta') && s.b.some((b) => defOf(b).kind === 'harbor'), out: () => { window.location.href = 'airsea/index.html?day=sea'; } },
+  rally: { arc: 1, short: 'Rally', icon: 'car', of: 7, go: 'Drive it', crew: 'Let the mechanic drive', line: 'Seven cars on your own streets. One of them is yours.',
+    // (Tomáš, 31 Dec 2026: until the island makes its own cars there need be no rally)
+    can: (s) => yrRally(s) && cwkRallyOpenNow(s), out: () => cwkRallyGo() },
+  air: { arc: 2, short: 'Air day', icon: 'plane', of: 4, go: 'Fly it', crew: 'Let the pilot fly', line: 'Floatplanes low over the roofs. One of them is yours.',
+    can: (s) => !TUNE.airseaOff && !!yraPlace(s, 'air'), out: () => { window.location.href = 'airsea/index.html?day=air'; } },
+  guard: { arc: 2, short: 'Guard day', icon: 'shield', of: 0, go: 'Fly it', crew: 'Let the squadron fly', line: 'Two balloons over the bay, and one fighter to bring them down.',
+    can: (s) => !TUNE.skyOff && !!yraPlace(s, 'guard') && yearOf(s) >= 1917 && !(s.gd && (s.gd.inc || s.gd.c)),
+    out: (s) => skyOpen({ id: 'day-' + yearOf(s), seed: s.seed, y: yearOf(s), kind: 'hunt', wing: 0, foe: { name: 'target balloons', craft: 'balloon', n: 2, skill: 0 }, side: 'e', time: 'noon', title: 'The Guard’s day', brief: 'Bring down the target balloons over the bay. Nobody is on board.' }) },
+};
+// The rally is there from the first car the island's own works has finished; until then nothing leads to it.
+function yrRally(s) { return !TUNE.rallyOff && cwkOn() && !!cwkWorks(s) && !!s.cw && s.cw.made > 0; }
+function yrRoads(s) { let n = 0; for (let i = 0; i < s.road.length; i++) if (s.road[i]) n++; return n; }
+
+// ---------- the visitors: who wants the next big thing, because of what is there ----------
+// b: the building he asks for (it must be on her shelf, open); if: what has to be there; say: who and why
+const YR_ASK = [
+  { id: 'guardhouse', b: 'guardhouse', arc: 0, title: 'A captain of the watch', if: (s) => s.stage >= 2 && !!yrThreat(s), say: (s) => yrThreat(s).title + '. Four seas lie open round your island, and nobody stands on them.' },
+  { id: 'airfield', b: 'airfield', arc: 2, title: 'A pilot in the bay', say: () => 'She came down on the water to mend an engine. She would be back every week, if she had somewhere to land.' },
+  { id: 'yachtclub', b: 'yachtclub', arc: 0, title: 'Sailors from abroad', if: (s) => yrHeldN(s, 'regatta') > 0, say: () => 'They have heard of your regatta. With a club to moor at, they would come every February, and spend.' },
+  { id: 'carworks', b: 'carworks', arc: 1, title: 'An engineer with a drawing', if: (s) => yrRoads(s) >= 80, say: () => 'He has a motor car on paper and nobody to build it. Give him a works, and one day the island races its own cars.' },
+  { id: 'hotel', b: 'hotel', arc: 3, title: 'Guests with no beds', if: (s) => Object.keys(s.yv ? s.yv.days : {}).length > 0, say: () => 'They came to watch the race and slept on the boat. Next time they would rather stay a week.' },
+  { id: 'tram', tool: 'tram', arc: 1, title: 'A man with a rail in his hand', if: (s) => s.stage >= 3 && yrRoads(s) >= 150 && !(s.tram && s.tram.length), say: () => 'Your streets have grown long and people walk them twice a day. A tram would carry them, and you could drive it.' },
+  { id: 'quarter', arc: 3, title: 'A developer and his architects', act: 'See the drawings', if: (s) => typeof dvaVisit === 'function' && !!dvaVisit(s), open: () => dvuOpen(), say: () => 'They have set up their instruments among your old houses and drawn three quarters. Nothing is built without your yes.' },
+  { id: 'atomlab', b: 'atomlab', arc: 2, title: 'A physicist looking for quiet', say: () => 'She needs a laboratory, a lot of power and years. What she finds could light the whole island.' },
+  { id: 'philharm', b: 'philharm', arc: 3, title: 'A conductor without a hall', say: () => 'The town has work, bread and boats. He asks where it goes in the evening.' },
+  { id: 'vgarden', b: 'vgarden', arc: 3, title: 'A gardener with a plan for a tower', say: () => 'Fields need land, and you are running out of it. She would stack them.' },
+  { id: 'wtower', b: 'wtower', arc: 3, title: 'Businessmen off the morning plane', if: (s) => s.b.some((b) => b.type === 'airfield'), say: () => 'They fly in, sign and fly out. With offices high enough they would stay.' },
+  { id: 'launchsite', b: 'launchsite', arc: 2, title: 'Engineers with a map of the equator', say: () => 'The nearer the equator, the more the Earth itself helps a rocket up. They have marked your island.' },
+];
+// a crisis that history brings now or within two years, or one that is on (sim/guardhist.js)
+function yrThreat(s) { if (typeof GD_HIST === 'undefined' || !gdOn()) return null; return GD_HIST.find((h) => !h.sky && gdMonthOf(h.to) >= s.month && gdMonthOf(h.from) - 24 <= s.month) || null; }
+function yrHeldN(s, id) { return s.yv && s.yv.days[id] ? s.yv.days[id].n : 0; }
+function yrHas(s, type) { return s.b.some((b) => b.type === type); }
+// On her shelf and open (every part of the game puts its own buildings there with its own conditions).
+function yrShelf(s, id) {
+  const d = BUILDINGS[id];
+  if (d && (d.stage > s.stage || yearOf(s) < (d.year || 0))) return null;
+  for (const g of (d ? [d.group] : []).concat(BAR_GROUPS.map((q) => q.id))) { let t = null; try { t = barToolsAll(s, g).find((q) => q.id === id); } catch (e) { t = null; } if (t) return t.locked ? null : t; }
+  return null;
+}
+function yrAskOf(id) { return YR_ASK.find((q) => q.id === id) || null; }
+function yrAskOpen(s, q) {
+  if (q.b && yrHas(s, q.b)) return false;
+  try { if (q.if && !q.if(s)) return false; } catch (e) { return false; }
+  return q.open ? true : !!yrShelf(s, q.b || q.tool);
+}
+
+// ---------- who comes this year ----------
+// a visitor who has never been here, for a building whose year came at most three years ago
+function yrFresh(s) { return YR_ASK.find((q) => { const d = BUILDINGS[q.b]; return d && d.year > TUNE.startYear + 20 && yearOf(s) - d.year <= 3 && !(s.yv && s.yv.off[q.id] !== undefined) && yrAskOpen(s, q); }) || null; }
+function yrTurn(s) {
+  if (s.gd && s.gd.inc) return;
+  // the first car of her own works opens the rally, whatever the month
+  if (yrOn() && s.stage >= YR.stage && !yrNow(s) && YR_DAYS.rally.can(s) && !(s.yv && s.yv.off['d-rally'] !== undefined)) { yrCome(s, 'rally', false); s.yv.off['d-rally'] = s.month; return; }
+  // the developer stays two years only: he is announced as soon as nothing else waits, each time he comes
+  if (yrOn() && s.stage >= YR.stage && !yrNow(s) && yrAskOpen(s, yrAskOf('quarter')) && !(s.yv && s.month - s.yv.off.quarter < YR.dev)) { yrCome(s, 'quarter', true); return; }
+  if (!yrDue(s)) return;
+  const y = s.yv, was = y && y.k && !!yrAskOf(y.k), days = Object.keys(YR_DAYS).filter((k) => { try { return !yrRest(s, k) && YR_DAYS[k].can(s); } catch (e) { return false; } });
+  // what has just become possible (the atom, offices, space) is not kept waiting behind a race or an old request
+  const news = yrFresh(s);
+  if (news) { yrCome(s, news.id, true); return; }
+  // (two visitors never in two years running: then the year stays quiet)
+  if (was && !days.length && s.month - y.m < 2 * YR.every) return;
+  const ask = was && days.length ? null : YR_ASK.filter((q) => !(y && y.off[q.id] !== undefined && s.month - y.off[q.id] < YR.back) && yrAskOpen(s, q))
+    // (who has never been here comes before who asks again)
+    .sort((a, b) => (y && y.off[a.id] !== undefined ? y.off[a.id] : -1) - (y && y.off[b.id] !== undefined ? y.off[b.id] : -1))[0];
+  // (the first of all is a day: she plays before anybody asks her for anything)
+  if (ask && (y && Object.keys(y.days).length || !days.length)) { yrCome(s, ask.id, true); return; }
+  if (!days.length) return;
+  // the day that has not been for the longest; one that never was comes first
+  const last = (k) => (y && y.days[k] ? y.days[k].last : -1e6 + (y && y.off['d-' + k] !== undefined ? 5e5 + y.off['d-' + k] : 0));
+  const k = days.sort((a, b) => last(a) - last(b))[0];
+  yrCome(s, k, false); s.yv.off['d-' + k] = s.month;
+}
+
+// ---------- the pictures ----------
+const YR_SKY = '<rect width="320" height="140" fill="#cfe6e6"/><circle cx="270" cy="30" r="14" fill="#f4c95a"/><path d="M0 104 Q60 76 120 96 T240 90 T320 100 V140 H0 Z" fill="#8fae6a"/><path d="M0 122 Q40 116 80 122 T160 122 T240 122 T320 122 V140 H0 Z" fill="#4f9fae"/>';
+const YR_PIC = {
+  air: YR_SKY + '<g stroke="#3a2a1f" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M104 60 H196 Q210 60 214 68 Q208 78 192 78 H120 L96 52 H106 Z" fill="#e0674f"/><path d="M128 44 H190 M128 88 H190" stroke-width="5" stroke="#f6ecd2"/><path d="M128 44 H190 M136 44 V62 M182 44 V62" fill="none"/><path d="M126 96 H200 Q206 90 198 88 H128 Z" fill="#f6ecd2"/><path d="M142 78 V88 M180 78 V88 M216 52 V84"/><circle cx="164" cy="58" r="6" fill="#c98b5a"/></g><path d="M26 34 V74 M26 34 l18 6 l-18 6 M292 60 V104 M292 60 l-18 6 l18 6" stroke="#df684c" stroke-width="3" fill="#df684c"/>',
+  guard: YR_SKY + '<g stroke="#3a2a1f" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">' + [[60, 40], [226, 34], [272, 66]].map((p, i) => '<path d="M' + p[0] + ' ' + (p[1] + 14) + ' V118" stroke-width="1.200"/><ellipse cx="' + p[0] + '" cy="' + p[1] + '" rx="22" ry="12" fill="' + ['#df684c', '#eab33e', '#df684c'][i] + '"/>').join('') + '<path d="M108 82 L150 70 Q168 66 172 72 Q170 80 154 84 L118 92 L100 78 Z" fill="#2e9a91"/><path d="M134 76 L122 50 L136 50 L154 72 Z M136 86 L130 104 L142 102 L156 82 Z" fill="#f6ecd2"/></g><path d="M182 66 l10 -4 M196 60 l10 -4" stroke="#eab33e" stroke-width="3" stroke-linecap="round"/>',
+};
+// the building itself, as the island would draw it (render/iso.js), for a visitor
+function yrBuildPic(s, type) {
+  if (YRU.pics[type] !== undefined) return YRU.pics[type];
+  let u = '';
+  try {
+    const d = BUILDINGS[type], c = ISO.still(s, { b: { id: -7, type, x: 20, y: 20, w: d.w, h: d.h, level: 0, open: true, workers: d.jobs || 0, stock: 0 }, road: true }, 480, 210, 1, true, APP.view.rot || 0);
+    u = c.toDataURL('image/jpeg', 0.88); c.width = 0;
+  } catch (e) { u = ''; }
+  return (YRU.pics[type] = u);
+}
+function yrPic(s, id) {
+  if (id === 'rally' || id === 'regatta') return bpPic(id === 'rally' ? 'cars' : 'regatta', YR_NAME[id]);
+  if (YR_PIC[id]) return '<svg class="bp-pic" viewBox="0 0 320 140" role="img" aria-label="' + esc(YR_NAME[id] || '') + '">' + YR_PIC[id] + '</svg>';
+  const q = yrAskOf(id), u = q && q.b ? yrBuildPic(s, q.b) : '';
+  return u ? '<img class="bp-pic" alt="" src="' + u + '">' : '<div class="yr-ic">' + iconSvg(yrIcon(id)) + '</div>';
+}
+function yrIcon(id) { const q = yrAskOf(id); return YR_DAYS[id] ? YR_DAYS[id].icon : q && q.b && BUILDINGS[q.b].icon || (id === 'tram' ? 'road' : 'home'); }
+function yrNth(n) { return n + (n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th'); }
+
+// ---------- the sheet of the year ----------
+function yrBtn(id, label, sub, cls) { return '<button class="yr-go' + (cls ? ' ' + cls : '') + '" id="' + id + '">' + esc(label) + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</button>'; }
+function yrSheet(html, what) {
+  yrCss(); bpCss();
+  sheetOpen('<div class="yr" id="yrBody">' + html + '</div>', () => { YRU.open = ''; $('sheet').classList.remove('yrwide'); yrSign(); });
+  $('sheet').classList.toggle('yrwide', what === 'story');
+  YRU.open = what; YRU.s = APP.state; YRU.month = APP.state.month;
+  $('yrBody').addEventListener('click', yrTap);
+  yrSign();
+}
+function yrOpen() {
+  const s = APP.state, id = yrNow(s), d = YR_DAYS[id], q = yrAskOf(id);
+  if (!id) { yrStory(); return; }
+  s.yv.seen = 1;
+  let h = '<div class="yr-hero">' + yrPic(s, id) + '</div><div class="yr-k">' + yearOf(s) + '</div>';
+  if (d) h += '<h2>' + esc(YR_NAME[id]) + '</h2><p class="yr-p">' + esc(d.line) + '</p><div class="yr-two">' + yrBtn('yrGo', d.go, '') + yrBtn('yrCrew', d.crew, '', 'soft') + '</div><p class="yr-s">' + iconSvg('smile') + 'Happiness for a year: win +' + YR.win + ', podium +' + YR.podium + ', take part +' + YR.part + ', watch +' + YR.crew + '</p>';
+  else {
+    const cost = q.b ? BUILDINGS[q.b].cost : 0, w = cost ? calmWhen(cost) : '';
+    h += '<h2>' + esc(q.title) + '</h2><p class="yr-p">' + esc(q.say(s)) + '</p><div class="yr-two">' + yrBtn('yrDo', q.act || (q.b ? BUILDINGS[q.b].name + ' · ' + money$(cost) : 'Tram line'), w, w ? 'soft' : '') + yrBtn('yrNo', 'Another time', '', 'soft') + '</div>';
+  }
+  yrSheet(h, 'year');
+}
+// How the day went. What it may start is one line: the visitor the day brings one day, and from when.
+function yrLead(s, id) {
+  // (what the rally does for the works, sim/carworks.js)
+  if (id === 'rally' && s.yv.mood.by === 'you' && cwkPlus(s) > 0) return 'Your cars sell for ' + Math.round(100 * cwkPlus(s)) + ' % more for a year.';
+  const next = { regatta: 'yachtclub', rally: 'workshub', air: 'launchsite', guard: 'radar' }[id], d = BUILDINGS[next];
+  if (!d || yrHas(s, next)) return '';
+  const when = d.stage > s.stage ? 'from ' + STAGES[d.stage].name + (yearOf(s) < (d.year || 0) ? ', ' + d.year : '') : yearOf(s) < (d.year || 0) ? 'from ' + d.year : 'on your shelf now';
+  return 'Where it can lead: ' + d.name.toLowerCase() + ', ' + when + '.';
+}
+function yrDone(w) {
+  const s = APP.state, d = YR_DAYS[w.id], you = w.by === 'you';
+  const big = w.of ? yrNth(w.place) + ' of ' + w.of : w.place === 1 ? 'Every balloon down' : 'Home safe';
+  yrSheet('<div class="yr-hero">' + yrPic(s, w.id) + (you && w.place && w.place <= 3 ? '<span class="yr-ro p' + w.place + '">' + w.place + '</span>' : '') + '</div><div class="yr-k">' + esc(YR_NAME[w.id] + ' · ' + yearOf(s)) + '</div><h2>' + esc(you ? big : d.of ? 'Your man came ' + yrNth(w.place) : 'The squadron flew it') + '</h2>' +
+    '<p class="yr-s">' + iconSvg('smile') + '+' + w.v + ' happiness for a year</p>' + (yrLead(s, w.id) ? '<p class="yr-p">' + esc(yrLead(s, w.id)) + '</p>' : '') + '<div class="yr-two">' + yrBtn('yrX', 'Back to the town', '') + yrBtn('yrSt', 'The island’s story', '', 'soft') + '</div>', 'done');
+}
+
+// ---------- the story: four roads ----------
+// a stop: [type or day, short name]; what stands is filled, what can come is outlined, the rest says when
+const YR_ARCS = [
+  { name: 'Sea', c: '#2f7f9c', stops: [['harbor', 'Harbor'], ['regatta'], ['yachtclub', 'Yacht club'], ['guardhouse', 'Guard'], ['contyard', 'Containers']] },
+  { name: 'Road', c: '#c9473a', stops: [['station', 'Railway'], ['tram', 'Tram'], ['carworks', 'Car works'], ['rally'], ['workshub', 'The Works']] },
+  { name: 'Sky', c: '#4b6aa8', stops: [['airfield', 'Airfield'], ['air'], ['guard'], ['atomlab', 'Atom'], ['launchsite', 'Space']] },
+  { name: 'Town', c: '#b9763f', stops: [['hotel', 'Hotel'], ['vgarden', 'Gardens'], ['quarter', 'Quarter'], ['philharm', 'Music'], ['wtower', 'Offices']] },
+];
+// What has to stand first for a stop that is still shut: the building, when it is on her shelf now ('' when only time is missing).
+function yrLock(s, id) { const b = BUILDINGS[id]; if (!b) return ''; try { const t = barToolsAll(s, b.group).find((q) => q.id === id); return t && t.locked ? t.locked : ''; } catch (e) { return ''; } }
+function yrNeed(s, id, deep) {
+  let n = { rally: 'carworks', air: 'airfield', guard: 'guardhouse', regatta: 'harbor' }[id] || '';
+  if (!n && BUILDINGS[id] && !yrHas(s, id)) { const l = yrLock(s, id); n = /power/i.test(l) ? 'power' : /universit/i.test(l) ? 'university' : /harbor/i.test(l) ? 'harbor' : ''; }
+  if (!n || n === id || !BUILDINGS[n] || yrHas(s, n)) return '';
+  return yrShelf(s, n) ? n : (deep || 0) < 3 ? yrNeed(s, n, (deep || 0) + 1) : '';
+}
+function yrDevWhen(s) { return s.stage < DV.stage ? 'from ' + STAGES[DV.stage].name : yearOf(s) < DV.year ? 'from ' + DV.year : typeof dvReady === 'function' && !dvReady(s) ? 'power, water' : 'he comes'; }
+function yrStop(s, id) {
+  const D = YR_DAYS[id], b = BUILDINGS[id];
+  if (D) { const n = yrHeldN(s, id), best = n ? s.yv.days[id].best : 0; return { on: n > 0, open: D.can(s), sub: best ? 'best ' + yrNth(best) : n ? 'held ' + n + '×' : D.can(s) ? 'will come' : id === 'rally' && !yrRally(s) ? 'own cars' : 'later' }; }
+  if (id === 'tram') { const on = !!(s.tram && s.tram.length); return { on, open: !on && !!yrShelf(s, 'tram'), sub: on ? '' : yrShelf(s, 'tram') ? 'can be' : 'later' }; }
+  if (id === 'quarter') { const n = typeof dvDeals === 'function' ? dvDeals(s).length : 0; return { on: n > 0, open: !!(typeof dvaVisit === 'function' && dvaVisit(s)), sub: n ? '' : typeof dvaVisit === 'function' && dvaVisit(s) ? 'he is here' : yrDevWhen(s) }; }
+  const on = id === 'harbor' ? s.b.some((q) => defOf(q).kind === 'harbor') : yrHas(s, id);
+  if (on || !b) return { on, open: false, sub: '' };
+  const sh = yrShelf(s, id), lk = !sh && b.stage <= s.stage && yearOf(s) >= (b.year || 0) ? (() => { try { const t = barToolsAll(s, b.group).find((q) => q.id === id); return t && t.locked && !/^from/.test(t.locked) ? t.locked : ''; } catch (e) { return ''; } })() : '';
+  return { on, open: !!sh, sub: sh ? fmtMoney(b.cost) : b.stage > s.stage ? STAGES[b.stage].name : yearOf(s) < (b.year || 0) ? 'from ' + b.year : lk || 'later' };
+}
+function yrDoors(s) {
+  const L = [];
+  if (yrRally(s)) L.push(['rally', 'Drive', () => rallyOpen()]);
+  if (!TUNE.airseaOff) L.push(['regatta', 'Sail and fly', () => airseaOpen()]);
+  // (no air force without a Guard: the fights open with the Guard house, as the rally with the car works)
+  if (!TUNE.skyOff && (yrHas(s, 'guardhouse') || TUNE.guardOff)) L.push(['guard', 'Air fights', () => skyOpen()]);
+  if (typeof tmrLine === 'function' && tmrLine(s)) L.push(['tram', 'Your tram', () => tmrOpen()]);
+  return L;
+}
+// what it does now that it stands
+const YR_NOW = {
+  yachtclub: 'Boats from abroad fill its berths every February.', guardhouse: 'Its ships and squadrons hold the sea round the island.', carworks: 'Builds the island’s own cars. The better the rally goes, the dearer they sell.',
+  tram: 'Carries the town to work. You may drive it yourself.', airfield: 'Brings visitors and mail, and the island’s pilots start here.', atomlab: 'Its research opens the atomic power station.', launchsite: 'From here the island reaches orbit.',
+  hotel: 'Beds for the guests who come by ship and plane.', vgarden: 'Food for the town without a field.', quarter: 'Drawn by others, built with your yes.', philharm: 'Its name grows with the years, and the guests with it.', wtower: 'Foreign firms pay for the view, and fly in on your planes.',
+};
+function yrStopHtml(s, id) {
+  const st = yrStop(s, id), D = YR_DAYS[id], q = yrAskOf(id), b = BUILDINGS[id], name = D ? YR_NAME[id] : b ? b.name : id === 'tram' ? 'Tram' : 'A whole new quarter';
+  const line = id === 'rally' && !yrRally(s) ? 'Opens when the island’s own works has built its first car.' : D ? D.line : st.on && YR_NOW[id] ? YR_NOW[id] : q ? (() => { try { return q.id === 'guardhouse' ? 'Ships and planes that hold the sea round the island when the world’s bad years come.' : q.say(s); } catch (e) { return ''; } })() : { harbor: 'Where the island meets the world.', contyard: 'One rule changed the world’s harbors: everything in a box.', station: 'Carries what the carts cannot.', workshub: 'Research for everything the island makes.' }[id] || '';
+  const need = st.on || st.open ? '' : yrNeed(s, id), more = id === 'quarter' && !st.on && !st.open ? 'A developer brings architects to a Capital with power and water, from ' + DV.year + ' on. He draws a whole quarter, and nothing is built without your yes.' : '';
+  let btn = '';
+  if (need) { const w = calmWhen(BUILDINGS[need].cost); btn = '<button class="yr-go' + (w ? ' soft' : '') + '" id="yrArm" data-tool="' + need + '">' + esc('First: ' + BUILDINGS[need].name + ' · ' + money$(BUILDINGS[need].cost)) + (w ? '<small>' + esc(w) + '</small>' : '') + '</button>'; }
+  else if (D && st.open && yrNow(s) !== id && (id === 'air' || id === 'regatta')) btn = yrBtn('yrTry', 'Practise', '', 'soft');
+  else if (D && yrNow(s) === id) btn = yrBtn('yrNowGo', D.go, 'It is on now');
+  else if (st.on && b && s.b.some((x) => x.type === id)) btn = yrBtn('yrShow', 'Show it on the island', '', 'soft');
+  else if (st.open && (b || id === 'tram')) { const w = b ? calmWhen(b.cost) : ''; btn = yrBtn('yrArm', b ? 'Build · ' + money$(b.cost) : 'Lay a line', w, w ? 'soft' : ''); } else if (st.open && id === 'quarter') btn = yrBtn('yrDev', 'See the drawings', '');
+  return '<div class="yr-one"><div><b>' + esc(name) + '</b><p>' + esc(more || line) + '</p></div>' + btn + '</div>';
+}
+function yrStory(stop) {
+  const s = APP.state, now = yrNow(s);
+  YRU.stop = stop || '';
+  let h = '<h2>The island’s story</h2><div class="yr-doors">' + yrDoors(s).map((d, i) => '<button data-door="' + i + '">' + (d[0] === 'tram' ? '<div class="yr-ic">' + TMR_ICON + '</div>' : yrPic(s, d[0]).replace('<svg ', '<svg preserveAspectRatio="xMidYMid slice" ')) + '<b>' + esc(d[1]) + '</b></button>').join('') + '</div>';
+  for (const a of YR_ARCS) {
+    h += '<div class="yr-arc" style="--c:' + a.c + '"><i>' + a.name + '</i>';
+    for (const [id, nm] of a.stops) {
+      if (!YR_DAYS[id] && !['tram', 'quarter'].includes(id) && !BUILDINGS[id]) continue;
+      const t = yrStop(s, id);
+      h += '<button data-stop="' + id + '" class="' + (t.on ? 'on' : t.open ? 'can' : '') + (now === id ? ' now' : '') + (YRU.stop === id ? ' sel' : '') + '"><span>' + (id === 'tram' ? TMR_ICON : iconSvg(yrIcon(id) === 'home' && BUILDINGS[id] ? BUILDINGS[id].icon : yrIcon(id))) + '</span><b>' + esc(nm || YR_DAYS[id].short) + '</b><small>' + esc(t.sub) + '</small></button>';
+    }
+    h += '</div>';
+  }
+  if (YRU.stop) h += yrStopHtml(s, YRU.stop);
+  yrSheet(h, 'story');
+}
+// ---------- the taps ----------
+function yrOut(id) {
+  const s = APP.state;
+  yrLeave();
+  try { gameSave(); } catch (e) { /* a full storage: the page takes the last save */ }
+  YR_DAYS[id].out(s);
+}
+function yrTap(e) {
+  const t = e.target.closest && e.target.closest('button');
+  if (!t || t.disabled) return;
+  const s = APP.state, id = yrNow(s), q = yrAskOf(id);
+  if (t.dataset.door !== undefined) { const d = yrDoors(s)[+t.dataset.door]; if (d) { yrLeave(); d[2](); } return; }
+  if (t.dataset.stop) { const k = $('sheet').scrollTop; yrStory(t.dataset.stop === YRU.stop ? '' : t.dataset.stop); $('sheet').scrollTop = YRU.stop ? 1e4 : k; return; }
+  if (t.id === 'yrGo' || t.id === 'yrNowGo') { if (YR_DAYS[id]) yrOut(id); } else if (t.id === 'yrCrew') { if (YR_DAYS[id]) { const w = yrCrew(s, id, YR_DAYS[id].of || 4); if (!YR_DAYS[id].of) w.of = 0; gameSave(); yrDone(w); } }
+  else if (t.id === 'yrDo') { if (!q) { sheetClose(); return; } yrAnswer(s); sheetClose(); if (q.open) q.open(); else toolSet(q.b || q.tool); }
+  else if (t.id === 'yrNo') { yrAnswer(s); sheetClose(); }
+  else if (t.id === 'yrX') sheetClose();
+  else if (t.id === 'yrSt') yrStory();
+  else if (t.id === 'yrArm') { const k = t.dataset.tool || YRU.stop; sheetClose(); toolSet(k); }
+  else if (t.id === 'yrTry') { yrLeave(); airseaOpen(); }
+  else if (t.id === 'yrDev') { sheetClose(); dvuOpen(); }
+  else if (t.id === 'yrShow') { const b = s.b.find((x) => x.type === YRU.stop); sheetClose(); toolSet('look'); CALM.tapT = performance.now(); if (b) { cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2, null, b.id); cardOpen(b.id); } }
+}
+
+// ---------- out and back ----------
+// She leaves the page for a 3D part: where she looked and how fast the clock ran wait in this tab, and the way back opens
+// the island there, not the title screen.
+function yrLeave() { try { sessionStorage.setItem(YR_OUT, JSON.stringify({ cx: APP.view.cx, cy: APP.view.cy, z: APP.view.z, sp: APP.speed, at: Date.now() })); } catch (e) { /* no storage: the title screen, as before */ } }
+function yrResult() {
+  const s = APP.state;
+  if (!yrOn() || !s || APP.titleOn || !s.yv) return;
+  let id = yrNow(s);
+  let r = null;
+  try { r = JSON.parse(storeGet(YR_DAY_KEY) || 'null'); } catch (e) { r = null; }
+  if (r) { storeDel(YR_DAY_KEY); if (r.v !== 1 || r.seed !== s.seed || r.y !== yearOf(s) || r.id !== id || !(r.place >= 1) || !(r.of >= r.place)) r = null; }
+  // the Guard's day comes back under the air fights' own key
+  if (!r && id === 'guard') {
+    let g = null;
+    try { g = JSON.parse(storeGet(GD_RESULT_KEY) || 'null'); } catch (e) { g = null; }
+    if (g && g.id === 'day-' + yearOf(s) && g.seed === s.seed) { storeDel(GD_RESULT_KEY); storeDel(GD_MISSION_KEY); if (g.outcome !== 'left') r = { place: g.outcome === 'won' ? 1 : g.outcome === 'held' ? 2 : 0, of: 0 }; }
+  }
+  // the rally leaves its result for the car works (CWK_RESULT_KEY, it stays there): told once a year, also when she went by the works' card
+  if (!r && yrRally(s)) {
+    let g = null;
+    try { g = JSON.parse(storeGet(CWK_RESULT_KEY) || 'null'); } catch (e) { g = null; }
+    const d = s.yv.days.rally;
+    if (g && g.v === 1 && g.seed === s.seed && g.y === yearOf(s) && g.place >= 1 && g.of >= g.place && !(d && TUNE.startYear + Math.floor(d.last / 12) === g.y)) { r = g; id = 'rally'; s.yv.off['d-rally'] = s.month; }
+  }
+  if (!r) return;
+  const w = yrHeld(s, id, Math.round(r.place), Math.round(r.of), 'you');
+  gameSave(); CALM.rowsK = '';
+  yrDone(w);
+}
+
+// ---------- the sign ----------
+// A stamp under the island's name; one voice at a time: while the Guard's sign shows, it waits.
+function yrSign() {
+  const el = $('yrSign'), s = APP.state;
+  if (!el) return;
+  const id = yrOn() && calmOn() && s && !APP.titleOn && !YRU.open ? yrNow(s) : null, g = $('guSign');
+  if (!id || (g && g.style.display === 'flex')) { el.style.display = 'none'; return; }
+  if (el.dataset.k !== id + s.yv.m) { const q = yrAskOf(id); el.dataset.k = id + s.yv.m; el.innerHTML = '<span>' + yrPic(s, id).replace('<svg ', '<svg preserveAspectRatio="xMidYMid slice" ') + '</span>'; el.setAttribute('aria-label', q ? q.title : YR_NAME[id]); }
+  el.classList.toggle('new', !s.yv.seen);
+  el.style.display = 'block';
+  const br = document.querySelector('#top .brand').getBoundingClientRect(), under = Math.round($('top').getBoundingClientRect().bottom + 10), W = 84, H = 62;
+  const p = guFree(W, H, [[Math.max(8, br.left), Math.round(br.bottom + 10)], [Math.max(8, br.left), under], [10, under + 56], [10, under + 118], [window.innerWidth - W - 10, under + 62]]);
+  if (!p) { el.style.display = 'none'; return; }
+  el.style.left = Math.round(p[0]) + 'px'; el.style.top = Math.round(p[1]) + 'px';
+}
+function yrCss() {
+  if ($('yrCss')) return;
+  const st = document.createElement('style');
+  st.id = 'yrCss';
+  st.textContent = `
+#yrSign { position: fixed; z-index: 6; display: none; width: 84px; height: 62px; padding: 5px; background: #fffaf0; border: 2px dotted var(--ink); border-radius: 6px; transform: rotate(-3deg); box-shadow: 0 3px 0 rgba(58, 42, 31, .4), 0 8px 16px rgba(30, 20, 10, .2); }
+#yrSign span { display: block; width: 100%; height: 100%; overflow: hidden; border-radius: 2px; } #yrSign .bp-pic { width: 100%; height: 100%; object-fit: cover; display: block; }
+#yrSign.new { animation: yrIn .7s ease-out; } @keyframes yrIn { from { opacity: 0; transform: translateX(-30px) rotate(-14deg); } to { opacity: 1; transform: rotate(-3deg); } }
+@media (prefers-reduced-motion: reduce) { #yrSign.new { animation: none; } }
+body.titled #yrSign, body.pcframing #yrSign, body.fac-on #yrSign { display: none !important; }
+#yrSign .yr-ic, #sheet .yr-ic { display: flex; align-items: center; justify-content: center; height: 100%; min-height: 40px; background: #cfe6e6; } .yr-ic .ic { width: 44px; height: 44px; fill: var(--coral); stroke: var(--ink); stroke-width: 1px; color: var(--coral); }
+#sheet .yr-hero { position: relative; margin: -18px -18px 12px; border-bottom: 2px solid var(--ink); overflow: hidden; max-height: 236px; } #sheet .yr-hero .bp-pic { display: block; width: 100%; height: auto; } #sheet .yr-hero .yr-ic { height: 150px; }
+#sheet .yr-ro { position: absolute; right: 18px; bottom: 14px; width: 62px; height: 62px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font: italic 700 32px var(--serif); border: 2px solid var(--ink); box-shadow: 0 3px 0 rgba(58, 42, 31, .45); background: #d08a52; } #sheet .yr-ro.p1 { background: #f0b429; } #sheet .yr-ro.p2 { background: #c3c9ce; }
+#sheet .yr-k { font-size: 12.5px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; color: var(--ink2); } #sheet .yr h2 { font-size: 27px; }
+#sheet .yr-p { margin: 4px 0 0; font-size: 16px; line-height: 1.4; font-weight: 600; } #sheet .yr-s { display: flex; align-items: center; gap: 7px; margin: 12px 0 0; font-size: 13.5px; font-weight: 700; color: var(--ink2); } #sheet .yr-s .ic { width: 20px; height: 20px; fill: #e0ac3a; stroke: var(--ink); stroke-width: 1px; flex: none; }
+#sheet .yr-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+#sheet .yr-go { min-height: 50px; padding: 6px 14px; border-radius: 12px; background: var(--coral); color: #fff7ea; font-weight: 800; font-size: 15.5px; line-height: 1.15; box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); } #sheet .yr-go.soft { background: var(--paper2); color: var(--ink); } #sheet .yr-go small { display: block; font-size: 12px; font-weight: 700; }
+#calmGoals .yr-gl { display: block; width: 100%; min-height: 42px; margin-top: 10px; padding: 6px 12px; border-radius: 12px; background: var(--paper2); color: var(--ink); font-weight: 800; font-size: 14.5px; box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); }
+#sheet.yrwide { width: min(720px, calc(100% - 20px - var(--sl) - var(--sr))); }
+#sheet .yr-doors { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; margin: 10px 0 6px; } #sheet .yr-doors button { padding: 0 0 8px; border-radius: 12px; overflow: hidden; background: var(--paper2); box-shadow: inset 0 0 0 2px var(--ink), 0 2px 0 var(--ink); } #sheet .yr-doors .bp-pic, #sheet .yr-doors .yr-ic { display: block; width: 100%; height: 66px; object-fit: cover; } #sheet .yr-doors .yr-ic { display: flex; } #sheet .yr-doors b { display: block; margin-top: 7px; font-size: 14.5px; }
+#sheet .yr-arc { position: relative; display: grid; grid-template-columns: 52px repeat(5, 1fr); align-items: start; margin-top: 12px; } #sheet .yr-arc::before { content: ''; position: absolute; left: 62px; right: 24px; top: 23px; border-top: 4px dotted var(--c); opacity: .55; }
+#sheet .yr-arc > i { align-self: start; line-height: 46px; font: italic 700 18px/46px var(--serif); color: var(--c); } #sheet .yr-arc button { position: relative; padding: 0; min-height: 78px; text-align: center; }
+#sheet .yr-arc span { display: flex; align-items: center; justify-content: center; width: 46px; height: 46px; margin: 0 auto; border-radius: 50%; background: var(--paper); border: 2px dashed rgba(58, 42, 31, .4); } #sheet .yr-arc .ic { width: 24px; height: 24px; fill: rgba(58, 42, 31, .38); color: rgba(58, 42, 31, .38); }
+#sheet .yr-arc .can span { border: 2.5px solid var(--c); } #sheet .yr-arc .can .ic { fill: var(--c); color: var(--c); } #sheet .yr-arc .on span { background: var(--c); border: 2px solid var(--ink); } #sheet .yr-arc .on .ic { fill: #fff8e8; color: #fff8e8; }
+#sheet .yr-arc .now span { box-shadow: 0 0 0 5px rgba(234, 179, 62, .75); } #sheet .yr-arc .sel b { text-decoration: underline; text-underline-offset: 3px; }
+#sheet .yr-arc b { display: block; margin-top: 4px; font-size: 13px; line-height: 1.15; } #sheet .yr-arc small { display: block; font-size: 12px; font-weight: 700; color: var(--ink2); min-height: 15px; }
+#sheet .yr-one { display: flex; gap: 14px; align-items: center; margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: var(--paper2); } #sheet .yr-one > div { flex: 1; } #sheet .yr-one b { font: italic 700 18px var(--serif); } #sheet .yr-one p { margin: 2px 0 0; font-size: 14px; line-height: 1.35; font-weight: 600; }
+@media (max-width: 560px) { #sheet .yr-arc { grid-template-columns: repeat(5, 1fr); } #sheet .yr-arc > i { grid-column: 1 / -1; line-height: 1.6; } #sheet .yr-arc::before { left: 24px; top: 52px; } #sheet .yr-arc b { font-size: 12px; } #sheet .yr-one { flex-wrap: wrap; } #sheet .yr-one > div { flex-basis: 100%; } #sheet .yr-doors { grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); } #sheet .yr-doors b { font-size: 13px; } }
+@media (max-height: 520px) { #sheet .yr-hero { max-height: 132px; } #sheet .yr-hero .bp-pic { margin-top: -34px; } #sheet .yr h2 { font-size: 22px; } }`;
+  document.head.appendChild(st);
+}
+{
+  const _hi = hudInit;
+  hudInit = function () {
+    const r = _hi.apply(this, arguments);
+    if (!yrOn()) return r;
+    yrCss(); bpCss();
+    // the 3D parts leave the tools' tray: their doors are in the story
+    for (let i = CALM_TRAY.length - 1; i >= 0; i--) if (['bRally', 'bAirsea', 'bSky', 'bTmr'].includes(CALM_TRAY[i][1])) CALM_TRAY.splice(i, 1);
+    const b = document.createElement('button');
+    b.id = 'bStory'; b.hidden = true; b.innerHTML = YR_ICON; b.setAttribute('aria-label', 'The island’s story: sea, road, sky and town, and the ways out to drive, sail and fly');
+    b.addEventListener('click', () => { calmTraySet(false); yrStory(); });
+    document.body.appendChild(b);
+    CALM_TRAY.splice(0, 0, ['Story', 'bStory', null]);
+    const g = document.createElement('button');
+    g.id = 'yrSign'; g.addEventListener('click', yrOpen);
+    document.body.appendChild(g);
+    return r;
+  };
+  // after the palace "Your island" has a way to what can still come
+  const _cg = calmGoalsHtml;
+  calmGoalsHtml = function (s) { const h = _cg.apply(this, arguments); return yrOn() && s && s.palace ? h + '<button class="yr-gl" data-yrgl="1">What comes next ›</button>' : h; };
+  document.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#calmGoals [data-yrgl]')) { e.stopPropagation(); if (window.innerWidth <= 900) calmGoalsSet(false); yrStory(); } }, true);
+  // back from a 3D part: the island at once, where she left it (the pages' own links say ?play and never see the title)
+  const back = () => {
+    let o = null;
+    try { o = JSON.parse(sessionStorage.getItem(YR_OUT) || 'null'); sessionStorage.removeItem(YR_OUT); } catch (e) { o = null; }
+    if (!yrOn() || !o) return false;
+    if (o.z > 0) { APP.view.cx = o.cx; APP.view.cy = o.cy; APP.view.z = o.z; viewClamp(); }
+    if (o.sp > 0) speedSet(o.sp);
+    return true;
+  };
+  const _to = titleOpen;
+  titleOpen = function (hasSave) { if (hasSave && back()) return undefined; return _to.apply(this, arguments); };
+  const _hu = hudUpdate;
+  hudUpdate = function () {
+    const r = _hu.apply(this, arguments), s = APP.state;
+    if (!yrOn() || !s) return r;
+    if (YRU.seenS !== s || (YRU.check && !APP.titleOn)) { if (!APP.titleOn) { if (!YRU.seenS) back(); YRU.seenS = s; YRU.check = false; YRU.pics = {}; YRU.turn = s.month; yrResult(); } }
+    if (!APP.titleOn && calmOn() && YRU.turn !== s.month) { YRU.turn = s.month; yrTurn(s); }
+    if (YRU.open && YRU.s !== s) sheetClose();
+    yrSign();
+    return r;
+  };
+  for (const ev of ['focus', 'pageshow']) window.addEventListener(ev, () => { YRU.check = true; });
+  // (the page kept in memory by the browser's own Back: its flag is not for the next opening)
+  window.addEventListener('pageshow', (e) => { if (e.persisted) try { sessionStorage.removeItem(YR_OUT); } catch (x) { /* none */ } });
+  // the Guard takes what the air fights left; the Guard's day is taken first
+  const _gt = guTake;
+  guTake = function () { if (GU.check && APP.state && !APP.titleOn && yrNow(APP.state) === 'guard') yrResult(); return _gt.apply(this, arguments); };
+  const _ta = tapAt;
+  tapAt = function (sx, sy) { if (yrOn() && APP.ui.tool === 'look' && yraHit(sx, sy)) { yrOpen(); return; } return _ta.apply(this, arguments); };
+  // the place itself has the door: while its day is on, and always for the airfield and the yacht club
+  const _bc = calmBuildingCard;
+  calmBuildingCard = function (s, b) {
+    const m = _bc.apply(this, arguments);
+    if (!m || !yrOn()) return m;
+    const id = yrNow(s), p = YR_NAME[id] ? yraPlace(s, id) : null;
+    if (p && p.id === b.id) m.btns = [{ sel: 'x-yr', label: YR_NAME[id], cls: 'fixb' }].concat(m.btns || []).slice(0, 2);
+    else if ((b.type === 'airfield' || b.type === 'yachtclub') && !b.wip && (m.btns || []).length < 2) m.btns = (m.btns || []).concat({ sel: 'x-yrgo', label: b.type === 'airfield' ? 'Fly' : 'Sail', cls: '' });
+    return m;
+  };
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest && e.target.closest('#calmCard button[data-src="x-yr"], #calmCard button[data-src="x-yrgo"]');
+    if (!t) return;
+    e.stopPropagation();
+    if (t.dataset.src === 'x-yr') { cardClose(); yrOpen(); } else { yrLeave(); airseaOpen(); }
+  }, true);
+  // every other way out comes back the same way
+  for (const w of [() => { const f = rallyOpen; rallyOpen = function () { yrLeave(); return f.apply(this, arguments); }; }, () => { const f = airseaOpen; airseaOpen = function () { yrLeave(); return f.apply(this, arguments); }; },
+    () => { const f = skyOpen; skyOpen = function () { yrLeave(); return f.apply(this, arguments); }; }, () => { const f = tmrOpen; tmrOpen = function () { yrLeave(); return f.apply(this, arguments); }; }, () => { const f = cwkRallyGo; cwkRallyGo = function () { yrLeave(); return f.apply(this, arguments); }; }]) { try { w(); } catch (e) { /* that part is not in this build */ } }
+}
+
+// ---- src/ui/folk_ui.js
+// People and work on the calm screen (31 Dec 2026, sim/folk.js; docs/PEOPLE.md). Tom: "employment and unemployment are not
+// clear at all". The number of people was a number and nothing more; who works was shown only in Details.
+// - The top bar: under the people, in a few words, only when it matters: "96 without work" or "40 jobs free".
+// - A tap on the people: who works, who looks for work, who is a child or old; the free jobs; who came and left last month
+//   and why the next boat brings what it brings; one button, the thing that helps.
+// - A market, a school, a clinic, a church, a park in the hand: the price tag says how many homes get their first one
+//   here, or that every home here has one.
+// - A market nobody would miss says so on its card.
+function folkBadge(s) {
+  const w = folkWork(s);
+  if (!folkOn() || w.pop < FOLK.from) return null;
+  if (w.share > FOLK.seen) return { cls: 'neg', text: w.seek.toLocaleString('en-US') + ' without work' };
+  if (w.open >= 10 && w.open > w.hands * 0.1) return { cls: 'job', text: w.open.toLocaleString('en-US') + ' jobs free' };
+  return null;
+}
+function folkBar() {
+  const s = APP.state, el = $('sPop');
+  if (!el || !s || !calmOn()) return;
+  const k = s.month + '|' + s.ver + '|' + popCount(s) + '|' + s.jobless + '|' + s.jobs;
+  if (el.dataset.fk === k && (el.querySelector('.fkb') || el.dataset.fkn === '1')) return;
+  const q = folkBadge(s), old = el.querySelector('.fkb');
+  el.dataset.fk = k; el.dataset.fkn = q ? '' : '1';
+  if (old) old.remove();
+  if (q) el.insertAdjacentHTML('beforeend', '<em class="fkb ' + q.cls + '">' + esc(q.text) + '</em>');
+  el.setAttribute('aria-label', popCount(s).toLocaleString('en-US') + ' people' + (q ? ', ' + q.text : '') + ': who works, who comes');
+}
+// The one button: work for those without it, a roof for those who wait, else what the People row would say.
+function folkFix(s) {
+  const w = folkWork(s);
+  if (foodStood(s) && s.happy < TUNE.happyArrive) { const h = calmHappyPick(s); if (h.pick && h.pick.fix) return h.pick.fix; }
+  if (w.share > FOLK.seen) {
+    const j = calmHappyWhys(s).find((o) => /without work|No jobs/.test(o.why));
+    if (j && j.fix) return j.fix;
+  }
+  // (work that waits, a boat with no beds for it: homes)
+  if (!w.beds || w.wait || w.open >= 4) { const r = calmPeopleRow(s, popCount(s) + 1); if (r.fix) return r.fix; }
+  return null;
+}
+function folkPopHtml(s) {
+  const w = folkWork(s), mv = s.lastMoves || {}, rest = Math.max(0, w.pop - w.hands), n = (v) => Math.round(v).toLocaleString('en-US');
+  const came = (mv.came || 0), left = (mv.left || 0) + (mv.rentLeft || 0), boat = shipSettlers(s), pc = (v) => (w.pop ? (100 * v / w.pop).toFixed(1) : 0) + '%';
+  const row = (cls, label, v, sub) => '<div class="line"><span><i class="fkd ' + cls + '"></i>' + esc(label) + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span><span>' + v + '</span></div>';
+  let h = '<b>' + n(w.pop) + ' people</b><div class="fkbar" aria-hidden="true"><i class="w" style="width:' + pc(w.work) + '"></i><i class="s" style="width:' + pc(w.seek) + '"></i></div>';
+  h += row('w', 'At work', n(w.work)) + row('s', 'Without work', n(w.seek)) + row('r', 'Children and the old', n(rest));
+  const far = w.open && w.far >= 4 ? 'too far from the homes: over ' + TR.walkToWork + ' tiles, no tram' : '';
+  h += row('j', 'Free jobs', n(w.open), far);
+  h += '<div class="fkm"><div class="line"><span>Last month</span><span>' + n(came) + ' came · ' + n(left) + ' left</span></div>' +
+    '<div class="line"><span>The next boat</span><span>' + (foodStood(s) && s.happy < TUNE.happyArrive ? 'nobody' : 'up to ' + n(boat)) + '</span></div><p>' + esc(folkWhy(s)) + '</p></div>';
+  const f = folkFix(s);
+  if (f) h += '<button class="fkgo' + (f.poor ? ' poor' : '') + '" data-key="' + esc(f.key) + '">' + esc(f.label) + (f.sub ? '<small>' + esc(f.sub) + '</small>' : '') + '</button>';
+  return h;
+}
+// The happiness card: every line that made the number in the top bar, so that 50 and the lines give it exactly; from the
+// sixth on they share one line. (It showed the three largest: they added up to 31 beside "23 %".)
+function folkHappyHtml(s) {
+  const q = folkHappy(s), all = q.parts.slice().sort((a, b) => Math.abs(b.v) - Math.abs(a.v)), top = all.slice(0, all.length > 6 ? 5 : 6);
+  const since = q.kept ? 0 : q.rest, rest = (q.kept ? q.rest : 0) + all.slice(top.length).reduce((a, p) => a + p.v, 0), g = folkGentle(s);
+  const row = (l, v) => '<div class="line"><span>' + esc(l) + '</span><span class="' + (v < 0 ? 'neg' : v ? 'pos' : '') + '">' + (v < 0 ? '−' : v ? '+' : '') + Math.abs(v) + '</span></div>';
+  let h = '<b>Happiness ' + q.value + '%</b>' + row('Every island starts from', 50).replace('>+50', '>50') + top.map((p) => row(p.label, p.v)).join('') + (rest ? row('Everything else', rest) : '') + (since ? row('Changed since the last month\'s end', since) : '');
+  const say = [];
+  if (popCount(s)) {
+    if (!foodStood(s)) say.push('The first settlers come at any happiness, until a market and a food producer have stood a month. Then it takes ' + TUNE.happyArrive + ' %.');
+    else say.push(q.value >= TUNE.happyArrive ? 'Settlers come while it is ' + TUNE.happyArrive + ' % or more.' : 'Nobody new comes below ' + TUNE.happyArrive + ' %' + (q.value < TUNE.happyLeave ? ', and below ' + TUNE.happyLeave + ' % people leave.' : '.'));
+    if (c4Grace(s)) say.push('A new island: missing food and work do not count yet.');
+    else if (g && q.parts.some((p) => FOLK_GENTLE.test(p.label))) say.push('A young island: missing food and work count more each month, in full from ' + dateLabel(g.full) + '.');
+    if (Math.abs(q.now - q.value) >= 3) say.push('As things stand now, the month ends at ' + q.now + ' %.');
+  }
+  return h + (say.length ? '<div class="fkm">' + say.map((t) => '<p>' + esc(t) + '</p>').join('') + '</div>' : '');
+}
+// An open card keeps up with the island (its button keeps its place under her finger while nothing changed).
+function folkLive() {
+  const el = $('pop'), s = APP.state, k = el && el.classList.contains('show') && el.dataset.folk;
+  if (!k || !s || !el.firstElementChild || !el.firstElementChild.classList.contains('fkp')) return;
+  const key = [s.month, s.ver, s.happy, popCount(s), s.jobless, s.jobs, s.waiting].join('|');
+  if (el.dataset.fkk === key) return;
+  el.dataset.fkk = key;
+  el.firstElementChild.innerHTML = k === 'h' ? folkHappyHtml(s) : folkPopHtml(s);
+}
+function folkPop() {
+  const el = $('pop'), s = APP.state;
+  if (!s || !folkOn()) return;
+  if (el.classList.contains('show') && el.dataset.folk === '1') { el.classList.remove('show'); return; }
+  el.innerHTML = '<div class="fkp">' + folkPopHtml(s) + '</div>';
+  el.dataset.folk = '1';
+  el.classList.add('show');
+  el.onclick = (e) => {
+    const b = e.target.closest && e.target.closest('.fkgo');
+    el.classList.remove('show');
+    if (b) { uiGone(b); calmFix(b.dataset.key); }
+  };
+  clearTimeout(APP.popTimer);
+  APP.popTimer = setTimeout(() => el.classList.remove('show'), 20000);
+}
+{
+  const css = document.createElement('style');
+  css.textContent = [
+    'body.calm #sPop { cursor: pointer; }',
+    '#sPop .fkb { font-style: normal; font-size: 12px; font-weight: 700; margin-left: 6px; white-space: nowrap; }',
+    '#sPop .fkb.neg { color: #b2412c; } #sPop .fkb.job { color: #1f6f68; }',
+    '#pop .fkbar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: #dccfae; margin: 8px 0 6px; border: 1.5px solid var(--ink); }',
+    '#pop .fkbar i.w, #pop .fkd.w { background: #2f7a45; } #pop .fkbar i.s, #pop .fkd.s { background: #c4553f; } #pop .fkd.r { background: #dccfae; } #pop .fkd.j { background: none; }',
+    '#pop .fkd { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 8px; }',
+    '#pop .fkp .line { gap: 10px; } #pop .fkp .line small { display: block; margin-left: 19px; font-size: 12px; color: var(--ink2); }',
+    '#pop .fkp .line span:last-child { font-weight: 700; white-space: nowrap; }',
+    '#pop .fkm { border-top: 2px dotted rgba(58, 42, 31, 0.2); margin-top: 5px; padding-top: 4px; } #pop .fkm p { margin: 3px 0 2px; font-size: 13.5px; color: var(--ink2); }',
+    '#pop .fkgo { display: block; width: 100%; min-height: 44px; margin-top: 8px; padding: 6px 12px; border-radius: 12px; border: 2px solid var(--ink); background: #e2674a; color: #fff8ea; font: inherit; font-weight: 800; cursor: pointer; }',
+    '#pop .fkgo.poor { opacity: .6; } #pop .fkgo small { display: block; font-weight: 600; font-size: 12px; }',
+    '#calmCard.pic .cb button.pcg.fkcalm, #calmCard .cb button.fkcalm { background: var(--paper2); } #calmCard .fksp { margin-top: 4px; font-size: 13.5px; font-weight: 700; color: var(--ink2); }',
+    // a narrow screen: the words go under the number
+    '@media (max-width: 1100px) { #sPop { flex-wrap: wrap; } #sPop .fkb { flex-basis: 100%; margin: 0; text-align: center; font-size: 10.5px; } }',
+  ].join('\n');
+  document.head.appendChild(css);
+  const _cr = calmRender;
+  calmRender = function () { const r = _cr.apply(this, arguments); try { folkBar(); folkLive(); } catch (e) { /* the number alone */ } return r; };
+  const _ci = calmInit;
+  calmInit = function () { const r = _ci.apply(this, arguments); const p = $('sPop'); if (p) { p.setAttribute('role', 'button'); p.addEventListener('click', folkPop); } return r; };
+  const _hp = happyPop;
+  happyPop = function () {
+    const el = $('pop'), s = APP.state;
+    if (!s || !folkOn()) { delete el.dataset.folk; return _hp.apply(this, arguments); }
+    if (el.classList.contains('show') && el.dataset.folk === 'h') { el.classList.remove('show'); return; }
+    el.innerHTML = '<div class="fkp">' + folkHappyHtml(s) + '</div>';
+    el.dataset.folk = 'h';
+    el.classList.add('show');
+    el.onclick = () => el.classList.remove('show');
+    clearTimeout(APP.popTimer);
+    APP.popTimer = setTimeout(() => el.classList.remove('show'), 20000);
+  };
+  // the panel with every goal met and hundreds without work, and nothing safe to build: it says so (the people card opens)
+  const _fo = c4Foot;
+  c4Foot = function (s) {
+    const o = _fo.apply(this, arguments);
+    if (o || !folkOn() || !s || s.money < 0) return o;
+    const q = folkBadge(s);
+    return q && q.cls === 'neg' ? { k: 'folk', label: q.text + ' · who works?', look: true } : o;
+  };
+  const _fg = c4FootGo;
+  c4FootGo = function (s) { return C4.foot || !folkOn() ? _fg.apply(this, arguments) : folkPop(); };
+  // the tag in the hand
+  // homes without a market or a church and no lot that reaches them: never no button, and never a building that has
+  // nowhere to go. The home that stands in the way, on its card (she decides)
+  const _hw = calmHappyWhys;
+  calmHappyWhys = function (s) {
+    const out = _hw.apply(this, arguments);
+    if (!folkOn()) return out;
+    try {
+      for (const o of out) {
+        const need = /^Homes without food/.test(o.why) ? 'market' : / without a church$/.test(o.why) ? 'church' : '';
+        if (!need || (need === 'market' && o.fix)) continue;
+        const t = need === 'market' ? 'market' : 'chapel', L = folkWithout(s, need);
+        if (!L.length || folkSpot(s, t, L)) continue;
+        const w = folkInWay(s, t, L);
+        o.why = plural(L.length, 'home', 'homes') + ' without ' + (need === 'market' ? 'a market' : 'a church') + ': no free lot near';
+        o.fix = w ? { key: 'sel:' + w.id, label: 'Show the home in the way', sub: '', poor: false, cost: 0 } : null;
+      }
+    } catch (e) { /* the reasons as they were */ }
+    return out;
+  };
+  const _gt = calmGhostTag;
+  calmGhostTag = function (s, type) {
+    const t = _gt.apply(this, arguments), g = APP.ui.ghost;
+    if (!folkOn() || !folkGives(type) || !g || g.type !== type) return t;
+    try {
+      const f = typeof turnArmF === 'function' ? turnFoot(type, turnArmF(type)) : BUILDINGS[type], c = simCache(s), k = type + g.x + ',' + g.y + ',' + f.w + '|' + s.month;
+      if (!c.fkGh || c.fkGh.k !== k) c.fkGh = { k, v: folkGhost(s, type, g.x, g.y, f.w, f.h) };
+      const q = c.fkGh.v, nm = { church: 'a church', school: 'a school', clinic: 'a clinic', park: 'a park', market: 'a market' }[q.need];
+      return t.split(' · ')[0] + ' · ' + (q.n ? plural(q.n, 'home gets', 'homes get') + ' ' + nm : q.in ? 'all homes here have ' + nm : 'no homes here');
+    } catch (e) { return t; }
+  };
+  // a market nobody would miss: its card says so, in both looks, and does not push the bigger one
+  const spare = (s, b) => { try { return !!b && defOf(b).kind === 'market' && s.month > (b.built || 0) && folkSpareMarket(s, b); } catch (e) { return false; } };
+  const _ch = cardHtml;
+  cardHtml = function (s, b) {
+    const h = _ch.apply(this, arguments);
+    return calmOn() || !spare(s, b) ? h : h + '<p class="note risk">Spare: its homes reach another market that has room for them. Nobody goes without if you remove it.</p>';
+  };
+  const _pl = pcLoadHtml;
+  pcLoadHtml = function (s, b) {
+    let h = _pl.apply(this, arguments);
+    // (over its room: what that means for a market is hunger, and what helps)
+    if (h && folkOn() && defOf(b).kind === 'market') h = h.replace('Too full for tall homes', 'Full: a second market or a bigger one helps');
+    return h && spare(s, b) ? h + '<div class="fksp">Spare: other markets have room for its people</div>' : h;
+  };
+  const _pg = pcGrowBtns;
+  pcGrowBtns = function (s, b, cb) {
+    const r = _pg.apply(this, arguments);
+    if (spare(s, b)) for (const x of cb.querySelectorAll('button.up')) { x.classList.remove('up'); x.classList.add('fkcalm'); }
+    return r;
+  };
+}
+
 // ---- src/ui/slowspeed.js
 // The pace is hers (30 Dec 2026, `nova/slow`). Tomáš: with so many modules the game may flow more slowly; "let it always be a
 // choice". "½×" stands beside 1× (a month then lasts 40 s), and the speed she taps is the one the game opens with next time on
@@ -73373,6 +75041,346 @@ const SPEED_KEY = 'isla-nova-speed';
     return _ss.call(this, sp);
   };
 }
+
+// ---- pad/pad.js
+// One reader of game controllers for the whole game: the island (src/ui/gamepad_ui.js), rally, airsea, sky and tram.
+// The side pages import it; build.sh puts it into the city's script (it drops the word `export`), so top-level names are unique (pad..., PAD_...).
+//
+// What a controller looks like to a page (read in the sources on 30 Dec 2026, not tried with a real one):
+// - Chrome, Nintendo (device/gamepad/nintendo_controller.cc, gamepad_standard_mappings_mac.mm): the pair of Joy-Cons is ONE pad "Joy-Con L+R ...
+//   Product: 200e"; button 0 is the bottom one (B), 1 the right one (A), 2 left (Y), 3 top (X). A single Joy-Con (2006 left, 2007 right) is turned
+//   for holding sideways: SL and SR are 4 and 5, L or R is 8, minus or plus is 9; it has no cross and no second stick.
+// - Safari (WebKit GameControllerGamepad.mm): the numbers follow Apple's names, and on the Pro Controller and the pair Apple's "A" is the button with
+//   the letter A, the right one (SDL_mfijoystick.m, has_nintendo_buttons): 0 and 1, 2 and 3 change places. A single one: 1 and 2 change places.
+// Everything here is by place, so the rest of the game need not know.
+const PAD_S = 0, PAD_E = 1, PAD_W = 2, PAD_N = 3, PAD_L = 4, PAD_R = 5, PAD_ZL = 6, PAD_ZR = 7, PAD_MINUS = 8, PAD_PLUS = 9, PAD_LS = 10, PAD_RS = 11, PAD_UP = 12, PAD_DOWN = 13, PAD_LEFT = 14, PAD_RIGHT = 15;
+
+// -> { kind: 'pro' | 'pair' | 'left' | 'right' | 'other', nin, single, order: the browser's number of [bottom, right, left, top] }
+function padKind(p) {
+  const id = String(p.id || ''), apple = / Gamepad$/.test(id) && !/Vendor:/.test(id), usb = (/Vendor: 057e Product: (\w{4})/i.exec(id) || [])[1];
+  let kind = 'other';
+  if (usb) kind = { '2006': 'left', '2007': 'right', '2009': 'pro', '200e': 'pair' }[usb.toLowerCase()] || 'pro';
+  else if (/joy-?con/i.test(id)) kind = /L ?[/+] ?R/i.test(id) ? 'pair' : /\(L\)|left/i.test(id) ? 'left' : /\(R\)|right/i.test(id) ? 'right' : 'pair';
+  else if (/^pro controller|nintendo|switch pro/i.test(id)) kind = 'pro';
+  const nin = kind !== 'other', single = kind === 'left' || kind === 'right';
+  return { kind, nin, single, order: !apple || !nin ? [0, 1, 2, 3] : single ? [0, 2, 1, 3] : [1, 0, 3, 2] };
+}
+// a stick at rest gives 0; the way out of the dead ring is soft, the edge is full
+function padCurve(x, dead = 0.14) { const a = Math.abs(x || 0); if (a <= dead) return 0; const u = Math.min(1, (a - dead) / (0.94 - dead)); return Math.sign(x) * u * (0.5 + 0.5 * u); }
+const padBusy = (p) => (p.buttons || []).some((b) => b && b.value > 0.5) || (p.axes || []).slice(0, 4).some((a) => Math.abs(a) > 0.6);
+
+// The reader. read(dt) once a frame -> null with no controller, else the state:
+// { id, kind, nin, single, b: 17 values by place, lx, ly, rx, ry (raw), on(i), edge(i), off(i): let go now, nav: { up, down, left, right, ok, back }, fresh: just appeared }
+function padReader() {
+  let cur = null, slot = -1, seen = '', who = null, was = [], dir = '', wait = 0;
+  const list = () => { try { return [...((navigator.getGamepads && navigator.getGamepads()) || [])].filter((p) => p && p.connected && (p.mapping === 'standard' || (padKind(p).nin && / Gamepad$/.test(p.id)))); } catch { return []; } };
+  // the one in the hands: the controller used last (two Joy-Cons, or an old pad left connected)
+  const choose = () => { const l = list(), now = l.find((p) => (p.index || 0) === slot); if (now && (l.length < 2 || padBusy(now))) return now; return l.find(padBusy) || now || l[0] || null; };
+  return {
+    get state() { return cur; },
+    read(dt) {
+      const p = choose(); if (!p) { cur = null; slot = -1; seen = ''; was = []; return null; }
+      const key = (p.index || 0) + '|' + (p.id || ''), fresh = key !== seen; if (fresh) { seen = key; slot = p.index || 0; who = padKind(p); dir = ''; }
+      const v = (i) => { const b = p.buttons[i]; return b ? b.value || (b.pressed ? 1 : 0) : 0; }, b = []; for (let i = 0; i < 17; i++) b.push(i < 4 ? v(who.order[i]) : v(i));
+      // the press that wakes a controller (the browser hides it until then) presses nothing in the game
+      if (fresh) was = b.slice();
+      const old = was, a = p.axes || [], on = (i) => b[i] > 0.5, edge = (i) => b[i] > 0.5 && !(old[i] > 0.5), off = (i) => !(b[i] > 0.5) && old[i] > 0.5, lx = a[0] || 0, ly = a[1] || 0;
+      // menus: the cross or the left stick, one step, then a pause, then quicker
+      const lim = dir ? 0.4 : 0.6, hx = on(15) ? 1 : on(14) ? -1 : 0, hy = on(13) ? 1 : on(12) ? -1 : 0;
+      const d = hx ? (hx > 0 ? 'right' : 'left') : hy ? (hy > 0 ? 'down' : 'up') : Math.max(Math.abs(lx), Math.abs(ly)) < lim ? '' : Math.abs(lx) > Math.abs(ly) ? (lx > 0 ? 'right' : 'left') : ly > 0 ? 'down' : 'up';
+      let go = false; if (d !== dir) { go = !!d && !fresh; wait = 0.42; } else if (d) { wait -= dt; if (wait <= 0) { go = true; wait = 0.13; } } dir = d;
+      const nav = { up: go && d === 'up', down: go && d === 'down', left: go && d === 'left', right: go && d === 'right', ok: edge(who.nin ? PAD_E : PAD_S), back: edge(who.nin ? PAD_S : PAD_E) };
+      was = b; cur = { id: p.id, raw: p, kind: who.kind, nin: who.nin, single: who.single, b, lx, ly, rx: who.single ? 0 : a[2] || 0, ry: who.single ? 0 : a[3] || 0, on, edge, off, nav, fresh }; return cur;
+    },
+    rumble(strong, weak, ms) { const c = (x) => Math.max(0, Math.min(1, x)); try { const q = cur && cur.raw.vibrationActuator && cur.raw.vibrationActuator.playEffect && cur.raw.vibrationActuator.playEffect('dual-rumble', { duration: ms, strongMagnitude: c(strong), weakMagnitude: c(weak) }); if (q && q.catch) q.catch(() => {}); } catch { /* a pad that cannot shake */ } },
+  };
+}
+
+// The next control from a box in a direction (things in the same row or column first): els -> the element or null
+function padNearest(els, a, dx, dy) {
+  const ax = a.left + a.width / 2, ay = a.top + a.height / 2; let to = null, bd = 1e9;
+  for (const n of els) {
+    const b = n.getBoundingClientRect(), x = b.left + b.width / 2 - ax, y = b.top + b.height / 2 - ay, along = x * dx + y * dy; if (along < 4) continue;
+    const gap = dx ? Math.max(0, b.top - a.bottom, a.top - b.bottom) : Math.max(0, b.left - a.right, a.left - b.right), d = along + gap * 4 + Math.abs(dx ? y : x) * 0.4; if (d < bd) { bd = d; to = n; }
+  }
+  return to;
+}
+
+// The name on a button, as printed on the controller in the hands. A single Joy-Con is held sideways: its four buttons are named by what is printed there.
+function padName(st, i) {
+  const k = st.kind;
+  if (k === 'left' && i < 4) return ['◀', '▼', '▲', '▶'][i];
+  if (k === 'right' && i < 4) return ['A', 'X', 'B', 'Y'][i];
+  if (st.single) return { 4: 'SL', 5: 'SR', 6: 'ZL', 7: 'ZR', 8: k === 'left' ? 'L' : 'R', 9: k === 'left' ? '−' : '+', 10: 'stick click' }[i] || '';
+  return (st.nin ? ['B', 'A', 'Y', 'X', 'L', 'R', 'ZL', 'ZR', '−', '+', 'left stick click', 'right stick click'] : ['A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT', 'View', 'Menu', 'left stick click', 'right stick click'])[i] || '';
+}
+
+// A strip with what the buttons do. It exists only once a controller is in use; no controller: nothing is made, no style, no words.
+// rows: [[button number or a word, what it does], ...]. show(st, rows, seconds) (seconds 0: until hide()).
+function padStrip(place = 'bottom') {
+  let el = null, key = '', left = 0, held = false;
+  const make = () => {
+    const s = document.createElement('style');
+    s.textContent = '#padStrip{position:fixed;left:50%;transform:translateX(-50%);z-index:60;pointer-events:none;box-sizing:border-box;width:max-content;max-width:max(300px,min(1080px,calc(100% - 620px)));display:flex;flex-wrap:wrap;justify-content:center;gap:5px 15px;padding:8px 16px;border-radius:16px;background:#fbf3df;border:2px solid #3a2a1f;box-shadow:0 3px 0 rgba(58,42,31,.35);color:#3a2a1f;font:700 14px/1.3 system-ui,-apple-system,sans-serif;opacity:0;transition:opacity .35s}'
+      + '#padStrip.on{opacity:1}#padStrip span{white-space:nowrap}#padStrip b{display:inline-block;min-width:22px;box-sizing:border-box;padding:0 6px;margin-right:6px;border-radius:11px;background:#3a2a1f;color:#fbf3df;text-align:center;font-weight:800;font-size:13px;line-height:22px}';
+    document.head.append(s); el = document.createElement('div'); el.id = 'padStrip'; el.setAttribute('aria-hidden', 'true'); el.style[place] = place === 'top' ? '76px' : '14px'; document.body.append(el);
+  };
+  return {
+    get on() { return left > 0 || held; },
+    show(st, rows, seconds = 9) {
+      if (!el) make(); held = !seconds; left = seconds; const k = st.kind + JSON.stringify(rows);
+      if (k !== key) { key = k; el.textContent = ''; for (const [b, what] of rows) { const s = document.createElement('span'), n = document.createElement('b'); n.textContent = typeof b === 'number' ? padName(st, b) : b; s.append(n, what); el.append(s); } }
+      el.classList.add('on');
+    },
+    hide() { if (!el || !(left > 0 || held)) return; left = 0; held = false; el.classList.remove('on'); },
+    tick(dt) { if (left > 0 && (left -= dt) <= 0) this.hide(); },
+  };
+}
+
+// ---- src/ui/gamepad_ui.js
+// The island with a game controller (31 Dec 2026, `nova/gamepad`). Tom: "chcem to len vyskusat na nintendo", "dopln aj na to nintendo": Joy-Cons or a
+// Pro Controller beside the Mac. The left stick moves a pointer that does what a mouse does (so every card, tool and screen works as it is), the cross
+// jumps from button to button, the right stick moves the map. The reader is pad/pad.js, shared with the rally, Air & Sea, the tram and Sky Guard.
+// Nothing here runs, and nothing is added to the page, until the browser reports a controller (gamepadconnected). Off: TUNE.padOff.
+if (TUNE.padOff === undefined) TUNE.padOff = false;
+const GPAD = { raf: 0, last: 0, x: 0, y: 0, rd: null, strip: null, cur: null, box: null, down: null, shown: false, told: false, boxT: 0 };
+const GPAD_ID = 990;
+const GPAD_CTL = 'button, a[href], input, select, summary, [role=button], [role=slider], [role=switch], [data-tool], [data-tab], [aria-label^=Close], .gu-tok, .gu-zones [data-z]';
+
+// short: the first look, for somebody who has never seen the game; "−" brings the whole list
+function gpadRows(st, short) {
+  if (short && !st.single) return [['left stick', 'point'], [st.nin ? 1 : 0, 'choose, hold to draw'], [st.nin ? 0 : 1, 'back'], [2, 'build'], ['right stick', 'move the map'], [padName(st, 6) + ' ' + padName(st, 7), 'further, closer'], [8, 'all buttons']];
+  return st.single ? [['stick', 'point; push the edge to move the map'], [1, 'choose, hold to draw'], [0, 'back'], [5, 'closer'], [4, 'further'], [2, 'build'], [3, 'more'], [8, 'turn'], [9, 'stop or run time']]
+    : [['left stick', 'point'], ['right stick', 'move the map'], [st.nin ? 1 : 0, 'choose, hold to draw'], [st.nin ? 0 : 1, 'back'], [7, 'closer'], [6, 'further'], ['cross', 'next button'], [2, 'build'], [3, 'more'], [padName(st, 4) + ' ' + padName(st, 5), 'turn'], [9, 'stop or run time'], [8, 'this help']];
+}
+
+function gpadMake() {
+  if (GPAD.cur) return;
+  const st = document.createElement('style');
+  st.textContent = '#gpadCur{position:fixed;left:0;top:0;width:34px;height:34px;margin:-3px 0 0 -4px;z-index:70;pointer-events:none;display:none;filter:drop-shadow(0 2px 2px rgba(30,20,10,.45))}' +
+    '#gpadBox{position:fixed;left:0;top:0;z-index:69;pointer-events:none;display:none;box-sizing:border-box;border:3px solid #ffd25a;border-radius:14px;box-shadow:0 0 0 2px #3a2a1f}' +
+    // left of the "⋯" button and the goals, under the island's name
+    'body #padStrip{left:10px;transform:none;max-width:max(300px,calc(100% - 330px));justify-content:flex-start}' +
+    // the pointer stands on the last house: Undo waits in the corner, not under the next press
+    'html body.calm.gpad #calmUndo.show{left:12px!important;right:auto!important;top:auto!important;bottom:14px!important;transform:none!important}' +
+    'body.gpad #gpadCur{display:block}body.gpad.gpadbox #gpadBox{display:block}';
+  document.head.appendChild(st);
+  const c = document.createElement('div'), b = document.createElement('div');
+  c.id = 'gpadCur'; b.id = 'gpadBox';
+  c.innerHTML = '<svg viewBox="0 0 34 34"><path d="M4 3l22 11-9.500 3.200L12 27z" fill="#fff7ea" stroke="#3a2a1f" stroke-width="2.600" stroke-linejoin="round"/></svg>';
+  document.body.append(b, c);
+  GPAD.cur = c; GPAD.box = b; GPAD.x = window.innerWidth / 2; GPAD.y = window.innerHeight / 2;
+  // a real mouse takes over at once, and the pointer comes back with the next touch of the controller
+  const real = (e) => { if (e.isTrusted && GPAD.shown && (e.type !== 'pointermove' || Math.abs(e.movementX) + Math.abs(e.movementY) > 2)) { gpadLift(true); gpadShow(false); } };
+  for (const t of ['pointermove', 'pointerdown']) window.addEventListener(t, real, true);
+  window.addEventListener('blur', () => gpadLift(true));
+}
+function gpadShow(on) { if (GPAD.shown === on) return; GPAD.shown = on; document.body.classList.toggle('gpad', on); }
+
+const gpadAt = () => document.elementFromPoint(GPAD.x, GPAD.y) || document.body;
+const gpadCtl = (el) => { const c = el && el.closest ? el.closest(GPAD_CTL) : null; return c && !c.disabled ? c : null; };
+function gpadSend(el, type, more) {
+  const P = window.PointerEvent && type.startsWith('pointer') ? PointerEvent : MouseEvent;
+  el.dispatchEvent(new P(type, Object.assign({ bubbles: true, cancelable: true, composed: true, view: window, clientX: GPAD.x, clientY: GPAD.y, pointerId: GPAD_ID, pointerType: 'mouse', isPrimary: true, button: 0, buttons: GPAD.down ? 1 : 0, detail: type === 'click' ? 1 : 0 }, more || {})));
+}
+function gpadKey(key, el) { (el || document.body).dispatchEvent(new KeyboardEvent('keydown', { key, code: key === ' ' ? 'Space' : key, bubbles: true, cancelable: true })); }
+
+function gpadPress() {
+  const el = gpadAt(), c = gpadCtl(el);
+  GPAD.down = { el, c, x: GPAD.x, y: GPAD.y, tool: APP.ui.tool };
+  gpadSend(el, 'pointerdown');
+  if (c && c.type === 'range') gpadRange(c, 0, GPAD.x);
+}
+// Letting go: a click where a mouse would make one. cancel: what was being drawn is dropped.
+function gpadLift(cancel) {
+  const d = GPAD.down;
+  if (!d) return;
+  GPAD.down = null;
+  const to = d.el.isConnected ? d.el : gpadAt();
+  if (cancel) { gpadSend(to, 'pointercancel'); return; }
+  const now = gpadAt(), c = gpadCtl(now), still = Math.hypot(GPAD.x - d.x, GPAD.y - d.y) < 10;
+  gpadSend(to, 'pointerup');
+  if (!(now === d.el || (c && c === d.c) || (still && !!c && !!d.c))) return;
+  if (c && /^(text|search|number|)$/.test(c.type || '-') && c.tagName === 'INPUT') c.focus();
+  if (!(c && c.type === 'range')) gpadSend(now, 'click');
+  // a tool taken from the bar: the pointer goes to the middle of the map, where the building will stand
+  if (c && APP.ui.tool !== 'look' && APP.ui.tool !== d.tool && c.closest('#bar, #calmGoals, #card, #calmCard') && !APP.titleOn) { GPAD.x = window.innerWidth / 2; GPAD.y = window.innerHeight * 0.45; gpadHover(); }
+}
+// a mouse over the map shows where the building would stand, and which button is under it
+function gpadHover() { const el = GPAD.down && GPAD.down.el.isConnected ? GPAD.down.el : gpadAt(); gpadSend(el, 'pointermove', { button: -1 }); }
+function gpadRange(c, by, x) {
+  const lo = +(c.min || 0), hi = +(c.max || 100), r = c.getBoundingClientRect();
+  c.value = by ? +c.value + by * Math.max(+c.step || 0, (hi - lo) / 20) : lo + (hi - lo) * Math.max(0, Math.min(1, (x - r.left) / r.width));
+  c.dispatchEvent(new Event('input', { bubbles: true })); c.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+// every control one can see and that nothing covers
+function gpadSeen() {
+  const W = window.innerWidth, H = window.innerHeight;
+  return [...document.querySelectorAll(GPAD_CTL)].filter((e) => {
+    if (e.disabled) return false;
+    const r = e.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (r.width < 6 || r.height < 6 || x < 0 || y < 0 || x > W || y > H) return false;
+    const t = document.elementFromPoint(x, y);
+    return !!t && (t === e || e.contains(t));
+  });
+}
+// (a little to the right and below the middle, so that the arrow leaves the button's words free; the middle where that spot is covered)
+function gpadTo(e) {
+  const r = e.getBoundingClientRect();
+  GPAD.x = r.left + r.width * 0.76; GPAD.y = r.top + r.height * 0.66;
+  if (!e.contains(gpadAt())) { GPAD.x = r.left + r.width / 2; GPAD.y = r.top + r.height / 2; }
+  gpadHover(); GPAD.boxT = 0;
+}
+function gpadScroller(el, dx, dy) {
+  for (let e = el; e && e !== document.body && e.nodeType === 1; e = e.parentElement) {
+    const v = dy && e.scrollHeight > e.clientHeight + 2, h = dx && e.scrollWidth > e.clientWidth + 2;
+    if (!v && !h) continue;
+    const cs = getComputedStyle(e);
+    if ((v && /auto|scroll/.test(cs.overflowY)) || (h && /auto|scroll/.test(cs.overflowX))) return e;
+  }
+  return null;
+}
+// the cross: the next control that way; at the end of a long list the list moves on
+function gpadJump(dx, dy) {
+  const at = gpadAt(), c = gpadCtl(at);
+  if (c && dx && c.type === 'range') { gpadRange(c, dx); return; }
+  if (c && dx && c.getAttribute('role') === 'slider') { gpadKey(dx > 0 ? 'ArrowRight' : 'ArrowLeft', c); return; }
+  const from = c ? c.getBoundingClientRect() : { left: GPAD.x, right: GPAD.x, top: GPAD.y, bottom: GPAD.y, width: 0, height: 0 };
+  const sc = gpadScroller(at, dx, dy), els = gpadSeen().filter((e) => e !== c);
+  let to = padNearest(sc ? els.filter((e) => sc.contains(e)) : els, from, dx, dy);
+  if (!to && sc) {
+    const a = [sc.scrollLeft, sc.scrollTop]; sc.scrollBy(dx * 140, dy * 140);
+    if (sc.scrollLeft !== a[0] || sc.scrollTop !== a[1]) { to = padNearest(gpadSeen().filter((e) => sc.contains(e) && e !== c), c ? c.getBoundingClientRect() : from, dx, dy); if (to) gpadTo(to); return; }
+    to = padNearest(els, from, dx, dy);
+  }
+  if (to) gpadTo(to);
+}
+
+const gpadOpen = (id) => { const e = $(id); return !!e && e.classList.contains('show'); };
+function gpadBack() {
+  if (GPAD.down) { gpadLift(true); return; }
+  if (APP.titleOn) return;
+  if (gpadOpen('calmTray')) { calmTraySet(false); return; }
+  if (gpadOpen('sndpop')) { audioPanelToggle(); return; }
+  if (gpadOpen('pop')) { $('pop').classList.remove('show'); return; }
+  if (APP.ui.layer === 'traffic' && APP.ui.tool === 'look' && !APP.ui.sel && !gpadOpen('sheet') && !gpadOpen('card') && !gpadOpen('calmCard') && !document.body.classList.contains('fac-on')) { trafficToggle(false); return; }
+  // Escape does it where a screen listens to it; else the topmost cross that says "Close" (not the goals': they stay as she left them)
+  const was = gpadSig();
+  gpadKey('Escape');
+  if (gpadSig() !== was) return;
+  const x = gpadSeen().filter((e) => !e.closest('#calmGoals, #guide') && /^(close|back to the island)/i.test(e.getAttribute('aria-label') || ''));
+  const z = (e) => { let m = 0; for (let p = e; p && p !== document.body; p = p.parentElement) m = Math.max(m, +getComputedStyle(p).zIndex || 0); return m; };
+  if (x.length) x.sort((a, b) => z(b) - z(a))[0].click();
+}
+// what is open now, in one word: whether Escape did anything
+function gpadSig() {
+  return [...document.querySelectorAll('.show, [role=dialog]')].filter((e) => e.id !== 'calmGoals' && e.id !== 'calmLine' && e.id !== 'calmPay' && e.getClientRects().length).map((e) => e.id || e.className).join('|') + '/' + APP.ui.tool + '/' + APP.ui.sel + '/' + document.body.className.replace(/ ?(gpad(box)?|mouseui|turnable|h1fold)/g, '') + '/' + !!APP.pc + '/' + (typeof FAC === 'object' ? !!FAC.on + (FAC.on ? FAC.tool + FAC.legend : '') : '') + (typeof COS === 'object' ? !!COS.on + (COS.on ? COS.mode : '') : '');
+}
+function gpadMore() {
+  if (APP.titleOn || !$('calmMore')) return;
+  const open = !gpadOpen('calmTray');
+  calmTraySet(open);
+  if (open) { const b = $('calmTray').querySelector('button'); if (b) gpadTo(b); }
+}
+// the build bar: its open group's first building, or its first group
+function gpadBuild() {
+  if (APP.titleOn) return;
+  const on = gpadSeen().filter((e) => e.closest('#bar'));
+  const to = on.find((e) => e.matches('.tool')) || on.find((e) => e.matches('.tab.on')) || on[0];
+  if (to) gpadTo(to);
+}
+function gpadTurn(d) {
+  if (APP.titleOn) return;
+  if (typeof turnArmType === 'function' && turnArmType()) turnTap(); else viewRotate(d);
+}
+// moves the map by screen points
+function gpadPan(px, py) {
+  const cx = window.innerWidth / 2, cy = window.innerHeight / 2, a = screenToTile(APP.R, APP.view, cx, cy, 0), b = screenToTile(APP.R, APP.view, cx + px, cy + py, 0);
+  if (!(isFinite(a.x) && isFinite(b.x))) return;
+  APP.fly = null; APP.view.cx += b.x - a.x; APP.view.cy += b.y - a.y; viewClamp();
+}
+function gpadZoom(el, k, dt) { el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: GPAD.x, clientY: GPAD.y, deltaY: -k * dt * 900 })); }
+
+function gpadStep(dt, real) {
+  const st = GPAD.rd.read(dt);
+  if (!st || TUNE.padOff) { gpadLift(true); gpadShow(false); if (GPAD.strip) GPAD.strip.hide(); return false; }
+  gpadMake();
+  // a page in the background gets no presses
+  if (document.hidden || !document.hasFocus()) { gpadLift(true); return true; }
+  const W = window.innerWidth, H = window.innerHeight, lx = padCurve(st.lx), ly = padCurve(st.ly), rx = padCurve(st.rx, 0.18), ry = padCurve(st.ry, 0.18);
+  const first = !GPAD.shown && (lx || ly || rx || ry || st.b.some((v) => v > 0.5));
+  if (first) gpadShow(true);
+  // the title: its main button is ready under the pointer, and the strip names the one button to press
+  if (first && APP.titleOn) { gpadTitle(); GPAD.strip.show(st, [[st.nin ? 1 : 0, 'choose'], ['left stick', 'point']], 0); GPAD.onTitle = true; }
+  if (GPAD.onTitle && !APP.titleOn) { GPAD.onTitle = false; GPAD.strip.hide(); }
+  if (!GPAD.told && !APP.titleOn) { GPAD.told = true; GPAD.strip.show(st, gpadRows(st, true), 20); }
+  GPAD.strip.tick(real);
+  // (a sheet has its own words to read)
+  if (GPAD.strip.on && gpadOpen('sheet')) GPAD.strip.hide();
+  if (!GPAD.shown) return true;
+
+  const el = gpadAt(), overMap = el === $('map'), ctl = gpadCtl(el);
+  let moved = false;
+  if (lx || ly) {
+    // slower over a button, so that it is easy to stop on it
+    const v = Math.min(1150, W * 0.85) * (ctl && !GPAD.down ? 0.55 : 1) * dt, nx = GPAD.x + lx * v, ny = GPAD.y + ly * v;
+    GPAD.x = Math.max(1, Math.min(W - 2, nx)); GPAD.y = Math.max(1, Math.min(H - 2, ny)); moved = true;
+    // pushing on at the edge of the screen moves the map
+    if ((nx !== GPAD.x || ny !== GPAD.y) && gpadFree()) gpadPan((nx - GPAD.x) * 1.1, (ny - GPAD.y) * 1.1);
+  }
+  if (rx || ry) {
+    const sc = overMap ? null : gpadScroller(el, Math.abs(rx) > 0.3, Math.abs(ry) > 0.3);
+    if (sc) sc.scrollBy(rx * 900 * dt, ry * 900 * dt); else if (document.body.classList.contains('fac-on')) { const v = FAC.view, k = (x, m) => Math.max(-m, Math.min(m, x)); v.pan = k(v.pan - rx * 700 * dt, v.panMax || 0); v.panY = k(v.panY - ry * 700 * dt, v.panYMax || 0); } else if (gpadFree()) { gpadPan(rx * 950 * dt, ry * 950 * dt); moved = true; }
+  }
+  if (moved) gpadHover();
+  const near = st.single ? st.b[PAD_R] : st.b[PAD_ZR], far = st.single ? st.b[PAD_L] : st.b[PAD_ZL], z = (near > 0.1 ? near : 0) - (far > 0.1 ? far : 0);
+  if (z && el.tagName === 'CANVAS') gpadZoom(el, z, dt);
+
+  const ok = st.nin ? PAD_E : PAD_S;
+  // (the cross only: a single Joy-Con has none, and its stick is the pointer)
+  if (!st.single && !GPAD.down) { const d = gpadCross(st, dt); if (d) gpadJump(d[0], d[1]); }
+  // (the press that wakes the controller only shows the pointer)
+  if (first) { /* nothing yet */ } else if (st.edge(ok) && !GPAD.down && APP.titleOn && !gpadCtl(gpadAt())) gpadTitle(); else if (st.edge(ok) && !GPAD.down) gpadPress(); else if (GPAD.down && !st.on(ok)) gpadLift(false);
+  if (st.nav.back) gpadBack();
+  if (st.edge(PAD_W)) gpadBuild();
+  if (st.edge(PAD_N)) gpadMore();
+  if (st.single) { if (st.edge(PAD_MINUS)) gpadTurn(1); } else { if (st.edge(PAD_L)) gpadTurn(-1); if (st.edge(PAD_R)) gpadTurn(1); if (st.edge(PAD_MINUS)) { if (GPAD.strip.on) GPAD.strip.hide(); else GPAD.strip.show(st, gpadRows(st), 20); } }
+  // (as the space bar, only that the time goes on as fast as it ran)
+  if (st.edge(PAD_PLUS) && !APP.titleOn) { const v = APP.speed; gpadKey(' '); if (v && !APP.speed) GPAD.sp = v; else if (!v && APP.speed && GPAD.sp) speedSet(GPAD.sp); }
+
+  GPAD.cur.style.transform = 'translate(' + GPAD.x.toFixed(1) + 'px,' + GPAD.y.toFixed(1) + 'px)';
+  // the frame round the button under the pointer, looked up ten times a second
+  if ((GPAD.boxT -= dt) <= 0) {
+    GPAD.boxT = 0.1; const c = gpadCtl(gpadAt()), r = c && c.getBoundingClientRect(); document.body.classList.toggle('gpadbox', !!r);
+    if (r) Object.assign(GPAD.box.style, { left: r.left - 4 + 'px', top: r.top - 4 + 'px', width: r.width + 8 + 'px', height: r.height + 8 + 'px' });
+  }
+  return true;
+}
+function gpadTitle() { const on = gpadSeen().filter((e) => e.closest('#title')), b = on.find((e) => e.matches('.main')) || on[0]; if (b) gpadTo(b); }
+// the island's own map is what one sees: not the title, a works from inside, or a sheet over it
+function gpadFree() { return !APP.titleOn && !document.body.classList.contains('fac-on') && !gpadOpen('sheet'); }
+// the cross with repeats: a step, a pause, then quicker
+function gpadCross(st, dt) {
+  const x = st.on(PAD_RIGHT) ? 1 : st.on(PAD_LEFT) ? -1 : 0, y = x ? 0 : st.on(PAD_DOWN) ? 1 : st.on(PAD_UP) ? -1 : 0, k = x + ',' + y;
+  if (!x && !y) { GPAD.crossK = ''; return null; }
+  if (k !== GPAD.crossK) { GPAD.crossK = k; GPAD.crossT = 0.42; return [x, y]; }
+  if ((GPAD.crossT -= dt) > 0) return null;
+  GPAD.crossT = 0.13; return [x, y];
+}
+
+function gpadLoop(now) {
+  const real = (now - (GPAD.last || now)) / 1000, dt = Math.min(0.05, real); GPAD.last = now;
+  let on = false;
+  try { on = gpadStep(dt, real); } catch (e) { if (!GPAD.err) { GPAD.err = 1; console.error(e); } on = true; }
+  GPAD.raf = on ? requestAnimationFrame(gpadLoop) : 0;
+}
+function gpadStart() {
+  if (TUNE.padOff || GPAD.raf) return;
+  if (!GPAD.rd) { GPAD.rd = padReader(); GPAD.strip = padStrip('top'); }
+  GPAD.last = 0; GPAD.raf = requestAnimationFrame(gpadLoop);
+}
+if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('gamepadconnected', gpadStart);
 
 // ---- src/ui/main.js
 // The app: load or start an island, run the clock (pause / 1x / 2x / 3x), turn sim events into what she sees, autosave.
