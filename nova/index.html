@@ -34751,7 +34751,7 @@ if (typeof WI !== 'undefined' && typeof CO_CITIES !== 'undefined') {
 // are invented; the numbers are game estimates.
 // id: a key for good (it is saved). from/to: [year, month 1-12]. seas: where they may come from (n e s w). every: months
 // between incidents (late: months to the first one). kind: what the island's picture shows ('intercept' | 'duel' | 'escort' |
-// 'patrol' | 'skyfall'); fly: what the 3D page flies, if not the same; foe: { name, craft? (its id in sky/), k: strength beside
+// 'patrol' | 'skyfall'); fly: what the 3D page flies, if not the same; giant: their largest, once, in the second half (invented); foe: { name, craft? (its id in sky/), k: strength beside
 // the year's }. civil: planes with people who are no soldiers: they are turned away, never shot at. needs: a building.
 // want: goods the world asks for then (the whole better price; all others half of it). opts (shoot: bringing it down is what she asked for): her one choice, the first is what
 // happens if she makes none; id is the stance (neutral | join | alone); foe and prem multiply.
@@ -34802,7 +34802,7 @@ const GD_HIST = [
       { if: ['stance:join'], title: 'Customs boats', text: 'Our boats patrol together with the big neighbor’s. Less rum is sold, but the crews learn radio and night work.', sets: ['patrol20'] },
     ] },
   // https://en.wikipedia.org/wiki/Georges_Robert_(admiral) https://ibiblio.org/hyperwar/USA/USA-WH-Frame/USA-WH-Frame-4.html (confirmed)
-  { id: 'vichy1940', from: [1940, 6], to: [1942, 1], seas: 'es', every: 6, kind: 'duel', want: ['sugar', 'fuel'], foe: { name: 'planes from the silent fleet', k: 0.75, craft: 'falk7' },
+  { id: 'vichy1940', from: [1940, 6], to: [1942, 1], seas: 'es', every: 6, kind: 'duel', want: ['sugar', 'fuel'], giant: 'a flying fortress', foe: { name: 'planes from the silent fleet', k: 0.75, craft: 'falk7' },
     title: 'An admiral, gold and silent ships', say: 'France has fallen. A fleet and a hoard of gold sit silent on Martinique, and its planes look at us.',
     real: 'After France fell, Martinique held an aircraft carrier, 104 aircraft and 286 tons of French gold under an admiral loyal to Vichy. A landing was planned, but a gentleman’s agreement froze it all until July 1943.',
     opts: [
@@ -34877,7 +34877,7 @@ const GD_HIST = [
       { if: ['stance:alone'], title: 'The bill', text: 'A tank lies in the tobacco. The law of 1972 on damage from space objects gives us somebody to send the invoice to.', sets: ['claim79'] },
     ] },
   // https://en.wikipedia.org/wiki/Regional_Security_System https://www.rss.org.bb/about https://www.afhistory.af.mil/FAQs/Fact-Sheets/Article/458952/operation-urgent-fury (confirmed)
-  { id: 'league1982', from: [1982, 10], to: [1983, 12], seas: 'es', every: 5, kind: 'duel', want: [], foe: { name: 'jets with no invitation', k: 0.75, craft: 'volkar21' },
+  { id: 'league1982', from: [1982, 10], to: [1983, 12], seas: 'es', every: 5, kind: 'duel', want: [], giant: 'a flying carrier', foe: { name: 'jets with no invitation', k: 0.75, craft: 'volkar21' },
     title: 'Small islands together', say: 'The small islands talk of defending each other. Somebody sends jets to see if they mean it.',
     real: 'On 29 October 1982 Barbados and four eastern Caribbean states agreed to defend each other and share their coast guards. A year later, on 25 October 1983, American and Caribbean troops landed on Grenada.',
     opts: [
@@ -34941,7 +34941,7 @@ const GD_HIST = [
       { if: [], title: 'It went on its way', text: 'By morning it was somebody else’s question. A drawing of it hangs in the harbor office.', sets: [] },
     ] },
   // https://www.bleepingcomputer.com/news/security/costa-rica-declares-national-emergency-after-conti-ransomware-attacks/ (invented; the parallel has one source)
-  { id: 'drones2028', from: [2028, 5], to: [2028, 8], seas: 'se', every: 3, kind: 'intercept', inv: 1, want: ['fuel'], foe: { name: 'silent drones', k: 0.8, craft: 'moth' },
+  { id: 'drones2028', from: [2028, 5], to: [2028, 8], seas: 'se', every: 3, kind: 'intercept', inv: 1, want: ['fuel'], giant: 'a flying carrier with no crew', foe: { name: 'silent drones', k: 0.8, craft: 'moth' },
     title: 'The silent swarm', say: 'Small drones without markings circle the coast at dusk. No country says they are its own.',
     real: 'Small drones without markings circle the oil platforms and the airport for one summer. The real parallel is Costa Rica in 2022, where a cyberattack without a single soldier led to a national emergency.',
     opts: [
@@ -35227,6 +35227,7 @@ function gdSettle(state, flown) {
   const by = end;
   if (flown && GD_BEST[flown.outcome] > GD_BEST[end]) end = flown.outcome;
   const R = { m: state.month, c: G.c && !q.peace ? G.c.id : '', side: q.side, sky: q.sky ? 1 : 0, foe: q.foe, A: Math.round(A), F: Math.round(q.F), end, by, flown: flown ? 1 : 0, down: flown && flown.down || 0 };
+  if (q.fly === 'orbit') R.orb = 1; if (flown && flown.story) R.story = flown.story;
   G.inc = null;
   const here = G.u.filter((u) => (q.sky ? GD_UNITS[u.k].sky : u.side === q.side || u.side === 'home') && !u.hurt);
   for (const u of here) { u.skill = Math.min(1, u.skill + (q.peace ? 0.03 : 0.06)); if (end === 'won') u.won++; }
@@ -35244,6 +35245,7 @@ function gdSettle(state, flown) {
   state.ver++;
   const where = q.sky ? 'over the island' : 'on the ' + GD.seaName[q.side].toLowerCase() + ' sea';
   if (!q.peace) simLog(state, end === 'won' ? 'The Guard won ' + where + '.' : end === 'held' ? 'The Guard held ' + where + '.' : 'The Guard was beaten ' + where + (R.hit ? '. The ' + defOf(bById(state, R.hit)).name.toLowerCase() + ' was hit and is being mended.' : '.'));
+  if (R.story) simLog(state, R.story);
   simEvent(state, { kind: 'gdEnd', side: q.side, end, peace: q.peace ? 1 : 0, hit: R.hit || 0 });
   return R;
 }
@@ -35290,15 +35292,21 @@ function gdMonth(state) {
     if (m >= c.next) {
       if (!c.opt) gdChoose(state, h.opts[0].id);
       const side = c.plan || gdWeakest(state, h.seas, h.sky);
-      gdOpen(state, { kind: h.kind, fly: h.fly || h.kind, side, sky: h.sky || 0, civil: h.civil || 0, shoot: gdOpt(state).shoot || 0, foe: h.foe.name, craft: h.foe.craft || '', F: gdFoeStr(state) });
+      // (once in a war they send their largest: the first fight in its second half, or the only one. The numbers do not change, only what is flown)
+      const big = h.giant && !c.big && (2 * m >= gdMonthOf(h.from) + gdMonthOf(h.to) || m + h.every > gdMonthOf(h.to)); if (big) c.big = 1;
+      gdOpen(state, { kind: h.kind, fly: big ? 'giant' : h.fly || h.kind, side, sky: h.sky || 0, civil: h.civil || 0, shoot: gdOpt(state).shoot || 0, foe: big ? h.giant : h.foe.name, craft: big ? '' : h.foe.craft || '', F: gdFoeStr(state) });
     }
   } else if (!c && !G.inc && runs && G.u.length && m >= G.calm) {
     // quiet years: now and then something unknown at the edge of the sea; whatever comes of it, only the crews learn
     const side = GD.seas[(m * 7 + state.seed) % 4];
     G.calm = m + GD.peace;
-    gdOpen(state, { kind: 'patrol', side, foe: 'an unknown contact', F: gdLerp(GD.foe, gdYear(state)) * 0.4, peace: 1 });
+    // with a supply line to the Station every second one is up there: raiders nobody sits in (invented; the page flies it in orbit)
+    if (G.n % 2 && gdStation(state)) gdOpen(state, { kind: 'skyfall', fly: 'orbit', side, sky: 1, foe: 'raiders near the Station', F: gdLerp(GD.foe, gdYear(state)) * 0.4, peace: 1 });
+    else gdOpen(state, { kind: 'patrol', side, foe: 'an unknown contact', F: gdLerp(GD.foe, gdYear(state)) * 0.4, peace: 1 });
   }
 }
+// The island supplies the Station, and has somebody who can go up.
+function gdStation(state) { return !!(state.su && state.su.lines && state.su.lines.station) && !suStands(state) && gdYear(state) >= 1976 && state.gd.u.some((u) => GD_UNITS[u.k].type === 'air' && GD_UNITS[u.k].sky && !u.hurt); }
 function gdFinish(state) {
   const G = state.gd, c = G.c, h = gdHist(c.id), good = c.held >= c.lost;
   if (!c.opt) c.opt = h.opts[0].id;
@@ -35325,18 +35333,21 @@ function gdMission(state) {
   if (!q || !u) return null;
   const A = Math.max(1, gdStrength(state, q.side, q.sky).n), hbs = state.b.filter((b) => defOf(b).kind === 'harbor'), t = hbs.find((b) => gdSide(state, b) === q.side) || hbs[0] || gdHouse(state);
   const wing = Math.min(3, G.u.filter((x) => x !== u && GD_UNITS[x.k].type === 'air' && !x.hurt && (x.side === q.side || x.side === 'home')).length);
-  const r = q.F / A, fly = q.fly || q.kind;
-  return { v: 1, id: q.id, seed: state.seed, y: Math.floor(gdYear(state)), kind: fly, craft: u.k, wing,
-    foe: Object.assign({ name: q.foe, n: fly === 'patrol' ? 1 : fly === 'skyfall' ? Math.max(5, Math.min(9, Math.round(6 * r))) : Math.max(1, Math.min(fly === 'hunt' ? 2 : 6, Math.round((1 + wing) * r + (r > 1 ? 1 : 0)))), skill: Math.round(100 * Math.max(0.15, Math.min(0.95, 0.5 * r))) / 100 }, q.craft ? { craft: q.craft } : {}),
-    target: { b: t.id }, side: q.side, title: q.peace ? 'An unknown contact' : gdHist(G.c.id).title,
-    brief: q.sky ? 'Break up what falls toward the island.' : fly === 'patrol' ? (q.shoot ? 'Bring it down.' : q.civil ? 'No soldiers on board. Fly alongside and turn them away; never shoot.' : 'Fly alongside and turn them away. Shooting one down would cost us buyers.') : 'Meet ' + q.foe + ' over the ' + GD.seaName[q.side].toLowerCase() + ' sea.' };
+  // (the giant and the raiders in orbit are hard by themselves: never alone against them, and never with the best crews)
+  const r = q.F / A, fly = q.fly || q.kind, hard = fly === 'giant' || fly === 'orbit';
+  return { v: 1, id: q.id, seed: state.seed, y: Math.floor(gdYear(state)), kind: fly, craft: u.k, wing: hard ? Math.max(1, wing) : wing,
+    foe: Object.assign({ name: q.foe, n: fly === 'patrol' ? 1 : fly === 'giant' ? Math.max(1, Math.min(3, Math.round(2 * r))) : fly === 'orbit' ? Math.max(4, Math.min(6, Math.round(9 * r))) : fly === 'skyfall' ? Math.max(5, Math.min(9, Math.round(6 * r))) : Math.max(1, Math.min(fly === 'hunt' ? 2 : 6, Math.round((1 + wing) * r + (r > 1 ? 1 : 0)))), skill: Math.round(100 * Math.max(0.15, Math.min(hard ? 0.5 : 0.95, 0.5 * r))) / 100 }, q.craft ? { craft: q.craft } : {}),
+    target: { b: t.id }, side: q.side, title: fly === 'orbit' ? 'Raiders near the Station' : q.peace ? 'An unknown contact' : gdHist(G.c.id).title,
+    brief: fly === 'orbit' ? 'Raiders with nobody in them are closing on the Station our rockets supply. Keep them off.' : fly === 'giant' ? 'It is ' + q.foe + ', slow and well armed. Take it apart before it stands over the town.' : q.sky ? 'Break up what falls toward the island.' : fly === 'patrol' ? (q.shoot ? 'Bring it down.' : q.civil ? 'No soldiers on board. Fly alongside and turn them away; never shoot.' : 'Fly alongside and turn them away. Shooting one down would cost us buyers.') : 'Meet ' + q.foe + ' over the ' + GD.seaName[q.side].toLowerCase() + ' sea.' };
 }
 // What came back from the page. Taken once, by its id; 'left' is as if nobody had flown.
 function gdResult(state, r) {
   const q = gdOn() && state.gd && state.gd.inc;
   if (!q || !r || r.v !== 1 || r.id !== q.id || r.seed !== state.seed || !Object.prototype.hasOwnProperty.call(GD_BEST, r.outcome)) return null;
   const shot = !!r.shot, meant = shot && q.shoot;
-  return gdSettle(state, { outcome: meant && r.outcome === 'held' ? 'won' : r.outcome, down: +r.down || 0, lost: +r.lost || 0, shot: shot && !meant });
+  return gdSettle(state, { outcome: meant && r.outcome === 'held' ? 'won' : r.outcome, down: +r.down || 0, lost: +r.lost || 0, shot: shot && !meant,
+    // (a sentence of the page: a rival beaten, a giant taken apart. Words only)
+    story: typeof r.story === 'string' ? r.story.replace(/[^\p{L}\p{N} .,'’-]/gu, '').slice(0, 120) : '' });
 }
 
 // ---------- money ----------
@@ -35842,6 +35853,26 @@ function folkSpareMarket(s, b) {
     free[o] -= h.res;
   }
   return true;
+}
+
+// The lot from which a garden reaches the most homes that have no decoration near: { at, n, of } or null. (Decorations are
+// ten points of happiness, the cheapest cure there is, and nothing said so where happiness is asked for.)
+function folkGarden(s) {
+  if (!folkOn()) return null;
+  const c = simCache(s), key = s.month + ':' + s.mt, d = BUILDINGS.garden;
+  if (c.fkGar && c.fkGar.key === key) return c.fkGar.v;
+  const all = homesOccupied(s), bare = all.filter((h) => !homeHas(s, h, 'deco'));
+  let v = null;
+  if (bare.length >= 3 && bare.length >= 0.1 * all.length) {
+    for (const [x, y] of fitAnchors(s, 'garden')) {
+      const f = { x, y, w: 1, h: 1 };
+      let n = 0;
+      for (const h of bare) if (footDist(f, h) <= d.reach) n++;
+      if (n && (!v || n > v.n)) v = { at: [x, y], n, of: bare.length };
+    }
+  }
+  c.fkGar = { key, v };
+  return v;
 }
 
 // ---------- 4. work and the boats ----------
@@ -73694,7 +73725,7 @@ function guHandHtml(v) {
 // (a redraw keeps the history open that she opened)
 function guReal(e) { const t = e.target.closest && e.target.closest('summary[data-real]'); if (t) GU.real = GU.real === t.dataset.real ? '' : t.dataset.real; }
 function guCap(t) { return t.charAt(0).toUpperCase() + t.slice(1); }
-function guWhere(q) { return q.sky ? 'Over the island' : GD.seaName[q.side] + ' sea'; }
+function guWhere(q) { return q.fly === 'orbit' ? 'High above the island' : q.sky ? 'Over the island' : GD.seaName[q.side] + ' sea'; }
 function guBars(a, b, say, radar) {
   // (without the radar the eye only guesses: few, about as many, many)
   const M = Math.max(a, radar ? b : a, 1), guess = say === 'lost' ? 1 : say === 'held' ? 0.8 : 0.5, top = radar ? M : say === 'lost' ? a * 1.900 + 1 : a * 1.150 + 1;
@@ -73717,7 +73748,8 @@ function guLastHtml(s, v) {
   if (!L || v.inc || guLastKey(s) === GU.seen || s.month - L.m > 4) return '';
   const hit = L.hit && bById(s, L.hit), dm = hit && gdDamaged(s, hit), shut = L.end === 'lost' && !L.sky ? v.seas.find((q) => q.k === L.side).shut : 0, hurt = L.end === 'lost' ? v.units.find((u) => u.hurt) : null;
   const row = (d, t) => '<div class="gu-cost">' + guIc(d) + '<span>' + esc(t) + '</span></div>';
-  let h = '<div class="gu-box ' + L.end + '" id="guLast"><div class="gu-top"><span style="width:54px;height:54px;flex:none">' + guIc(L.end === 'lost' ? GU_P.crack : GU_P.full).replace('<path', '<path fill="' + { won: '#3a8a4c', held: '#c98d1c', lost: '#c0452e' }[L.end] + '" stroke="' + GU_INK + '" stroke-width="1.200"') + '</span><div><h3>' + { won: 'Won', held: 'Held', lost: 'Lost' }[L.end] + (L.sky ? ' over the island' : ' in the ' + GD.seaName[L.side].toLowerCase()) + '</h3><p>' + (L.flown && L.end !== L.by ? 'Your flying turned it' + (L.down ? ': ' + L.down + ' down' : '') : v.radar || L.end === 'won' ? 'Ours ' + L.A + (v.radar ? ' against ' + L.F : '') : L.A ? 'Ours ' + L.A + ', theirs more' : 'Nobody stood there') + '</p></div><button class="gu-b" id="guOk">OK</button></div>';
+  let h = '<div class="gu-box ' + L.end + '" id="guLast"><div class="gu-top"><span style="width:54px;height:54px;flex:none">' + guIc(L.end === 'lost' ? GU_P.crack : GU_P.full).replace('<path', '<path fill="' + { won: '#3a8a4c', held: '#c98d1c', lost: '#c0452e' }[L.end] + '" stroke="' + GU_INK + '" stroke-width="1.200"') + '</span><div><h3>' + { won: 'Won', held: 'Held', lost: 'Lost' }[L.end] + (L.orb ? ' above the island' : L.sky ? ' over the island' : ' in the ' + GD.seaName[L.side].toLowerCase()) + '</h3><p>' + (L.flown && L.end !== L.by ? 'Your flying turned it' + (L.down ? ': ' + L.down + ' down' : '') : v.radar || L.end === 'won' ? 'Ours ' + L.A + (v.radar ? ' against ' + L.F : '') : L.A ? 'Ours ' + L.A + ', theirs more' : 'Nobody stood there') + '</p></div><button class="gu-b" id="guOk">OK</button></div>';
+  if (L.story) h += row(GU_P.full, L.story);
   if (L.end !== 'lost') h += row(GU_P.full, 'The crews have learned.'); else if (!L.c) h += row(GU_P.full, 'They went as they came. It cost nothing.');
   if (shut) h += row(GU_P.lock, 'Sea closed for ' + plural(shut, 'month', 'months') + ': its ships go the long way, ' + Math.round(100 * GD.detour) + ' % off their load');
   if (dm) h += row(GU_P.wrench, defOf(hit).name + ': ' + plural(dm.to - s.month, 'month', 'months') + ', ' + money$(dm.cost) + ' a month');
@@ -73887,7 +73919,7 @@ function guTake() {
 function guSignWhy(s) {
   const G = gdOn() && s && s.gd;
   if (!G || (!gdRuns(s) && !G.inc)) return null;
-  if (G.inc) return { hot: true, k: G.inc.id, text: G.inc.sky ? 'Something falls from the sky' : 'Contact in the ' + GD.seaName[G.inc.side].toLowerCase() };
+  if (G.inc) return { hot: true, k: G.inc.id, text: G.inc.fly === 'orbit' ? 'Raiders near the Station' : G.inc.sky ? 'Something falls from the sky' : 'Contact in the ' + GD.seaName[G.inc.side].toLowerCase() };
   // (how it ended: the sign went out and nothing on the screen said the car works was hit. Until she opens the room, or
   // three months; a fight she flew herself has just been told)
   const L = G.last, K = L ? guLastKey(s) : '';
@@ -74829,6 +74861,7 @@ body.titled #yrSign, body.pcframing #yrSign, body.fac-on #yrSign { display: none
 // - A market, a school, a clinic, a church, a park in the hand: the price tag says how many homes get their first one
 //   here, or that every home here has one.
 // - A market nobody would miss says so on its card.
+let FOLK_WAYS = [];
 function folkBadge(s) {
   const w = folkWork(s);
   if (!folkOn() || w.pop < FOLK.from) return null;
@@ -74959,7 +74992,45 @@ function folkPop() {
   };
   const _fg = c4FootGo;
   c4FootGo = function (s) { return C4.foot || !folkOn() ? _fg.apply(this, arguments) : folkPop(); };
+  // "17 homes lack food" with no button, and below it "Fruit grove, more than the markets take, Shut": enough is made and
+  // it does not reach them. The row says which of the two it is, and shows the place
+  const _cw = calmRows;
+  calmRows = function (s) {
+    const r = _cw.apply(this, arguments);
+    if (!folkOn() || !r || !r.rows) return r;
+    try {
+      // (the palace's fund came back at a payday and the treasury jumped by $57,000 without a word)
+      const pal = s.fund && s.fund.ready && r.rows.find((o) => (o.k === 'palace' || o.k === 'landmark') && !o.ok);
+      if (pal && !/set aside/.test(pal.line || '')) pal.line = 'The money set aside for it is back in the treasury';
+      // (also a Market button when no free lot reaches those homes)
+      const row = r.rows.find((o) => o.k === 'food' && !o.ok && (!o.fix || (/^tool:market/.test(o.fix.key) && !folkSpot(s, 'market', folkWithout(s, 'market')) && !folkFull(s))));
+      if (!row || goodSupply(s, 'food') < goodDemand(s, 'food')) return r;
+      const H = homesOccupied(s).filter((h) => !c4Fed(h)), no = H.filter((h) => !folkHas(s, h, 'market').length), near = H.filter((h) => !no.includes(h));
+      if (no.length && no.length >= near.length) {
+        const w = folkInWay(s, 'market', no);
+        row.line = plural(no.length, 'home has', 'homes have') + ' no market within ' + TUNE.marketReach + ' tiles, and no free lot';
+        row.fix = { key: 'sel:' + (w ? w.id : no[0].id), label: w ? 'Show the home in the way' : 'Show ' + (no.length === 1 ? 'it' : 'one of them'), sub: '', poor: false, cost: 0 };
+      } else if (near.length) {
+        const n = {};
+        for (const h of near) { const id = folkHas(s, h, 'market')[0]; n[id] = (n[id] || 0) + 1; }
+        const id = +Object.keys(n).sort((a, b) => n[b] - n[a] || a - b)[0];
+        row.line = plural(near.length, 'home waits', 'homes wait') + ': enough food is made, the carts bring it late';
+        row.fix = { key: 'sel:' + id, label: 'Show their market', sub: '', poor: false, cost: 0 };
+      }
+    } catch (e) { /* the row as it was */ }
+    return r;
+  };
   // the tag in the hand
+  // the card of the home in the way says what to do with it, in plain words
+  const _cr2 = calmRender;
+  calmRender = function () {
+    const r = _cr2.apply(this, arguments);
+    try {
+      const el = $('calmCard'), cb = el && el.classList.contains('show') && el.querySelector('.cb'), id = APP.ui.sel, w = cb && !el.querySelector('.fkway') && FOLK_WAYS.find((o) => o.id === id);
+      if (w) cb.insertAdjacentHTML('beforebegin', '<div class="fksp fkway">Move or remove it: a ' + (w.t === 'market' ? 'market' : 'chapel') + ' fits here and nowhere else near.</div>');
+    } catch (e) { /* the card alone */ }
+    return r;
+  };
   // homes without a market or a church and no lot that reaches them: never no button, and never a building that has
   // nowhere to go. The home that stands in the way, on its card (she decides)
   const _hw = calmHappyWhys;
@@ -74975,7 +75046,14 @@ function folkPop() {
         const w = folkInWay(s, t, L);
         o.why = plural(L.length, 'home', 'homes') + ' without ' + (need === 'market' ? 'a market' : 'a church') + ': no free lot near';
         o.fix = w ? { key: 'sel:' + w.id, label: 'Show the home in the way', sub: '', poor: false, cost: 0 } : null;
+        o.way = w ? { id: w.id, t } : null;
       }
+      // (a home in the way is the last advice, never the only one for years: the novice of 31 Dec stood at 56 of 60 % with
+      // $624,344 for 30 years. First what she can build now, a garden where homes have none among it)
+      const n = homesOccupied(s).length, g = n && !out.some((o) => o.fix && !o.way && !o.fix.poor) ? folkGarden(s) : null;
+      if (g) out.push({ why: plural(g.of, 'home', 'homes') + ' without a garden near', fix: calmToolFix('garden', g.at), v: -TUNE.decoHappy * g.of / n });
+      out.sort((x, y) => (x.way && x.fix ? 1 : 0) - (y.way && y.fix ? 1 : 0));
+      FOLK_WAYS = out.filter((o) => o.way).map((o) => o.way);
     } catch (e) { /* the reasons as they were */ }
     return out;
   };
