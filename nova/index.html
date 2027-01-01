@@ -34559,38 +34559,44 @@ function ecoMix(state) {
 //     most, each with half of the building's own room, workers and upkeep (a church gets a gallery inside its walls).
 // b.sf = the storeys added (saved with the building); defOf gives a building with them its workers, cost and name.
 // The storey is built as an upgrade is (b.vup, to its own type, sf: 1): it works on meanwhile.
-const SG = { max: 2, room: 0.5, price: 0.5, months: 3, types: ['clinic', 'hospital', 'lyceum', 'store', 'church', 'cathedral'], defs: new Map() };
+// 1 Jan 2027, tom at Town with 408 people: "why can this not be solved by enlarging the church that stands?" The first building of each
+// kind (SG.first) can now be enlarged once from the day it stands, at the same half price, with SG.reach more tiles of reach; it was
+// shut until City, so the panel could only offer a second one. What it gained stays when it becomes the next building. Off: TUNE.servFirstOff.
+const SG = { max: 2, room: 0.5, price: 0.5, months: 3, reach: 4, types: ['clinic', 'hospital', 'lyceum', 'store', 'church', 'cathedral'], first: { chapel: 'aisle', school: 'wing', market: 'row of stalls', clinic: 'storey' }, defs: new Map() };
 TUNE.servGrowOff = false;
+if (TUNE.servFirstOff === undefined) TUNE.servFirstOff = false;
 
 function sgInside(type) { return BUILDINGS[type].gives === 'church'; }
-function sgWord(b) { return sgInside(b.type) ? 'gallery' : 'storey'; }
+function sgWord(b) { return SG.first[b.type] ? SG.first[b.type] : sgInside(b.type) ? 'gallery' : 'storey'; }
 {
   const _do = defOf;
   defOf = function (b) {
     const d = _do.apply(this, arguments);
     if (!b || !(b.sf > 0) || !d) return d;
-    const k = b.type + b.sf + '|' + d.cost + '|' + d.jobs, k1 = 1 + SG.room * b.sf;
+    const k = b.type + b.sf + '|' + d.cost + '|' + d.jobs + '|' + bReach(d), k1 = 1 + SG.room * b.sf;
     let v = SG.defs.get(k);
-    if (!v) { v = Object.assign({}, d, { jobs: Math.round(d.jobs * k1), cost: Math.round(d.cost * k1), sf: b.sf }); SG.defs.set(k, v); }
+    if (!v) { v = Object.assign({}, d, { jobs: Math.round(d.jobs * k1), cost: Math.round(d.cost * k1), sf: b.sf, reach: bReach(d) + (d.gives === 'hospital' ? 0 : SG.reach) }); SG.defs.set(k, v); }
     return v;
   };
   const _vc = vtCap;
   vtCap = function (b) { const n = _vc.apply(this, arguments); return n && b.sf > 0 ? Math.round(n * (1 + SG.room * b.sf)) : n; };
 }
 function sgTaller(state, b) {
-  if (TUNE.servGrowOff || !vtOn() || !SG.types.includes(b.type) || b.wip) return null;
-  const n = b.sf || 0, D = BUILDINGS[b.type], price = vtRound(D.cost * SG.price), own = b.vup && b.vup.sf;
+  if (TUNE.servGrowOff || !vtOn() || b.wip) return null;
+  const n = b.sf || 0, one = !TUNE.servFirstOff && !n && !!SG.first[b.type];
+  if (!one && !SG.types.includes(b.type)) return null;
+  const D = BUILDINGS[b.type], price = vtRound(D.cost * SG.price), own = b.vup && b.vup.sf;
   if (n >= SG.max && !own) return null;
   // (the next building fits on this very lot: that one is the taller)
   const up = VT.up[b.type];
-  if (up && BUILDINGS[up].w <= b.w && BUILDINGS[up].h <= b.h) return null;
+  if (!one && up && BUILDINGS[up].w <= b.w && BUILDINGS[up].h <= b.h) return null;
   const L = LEVELS[VT.tall];
   let why = '';
   if (b.vup) why = 'Being built';
-  else if (state.stage < L.stage) why = 'Opens at ' + STAGES[L.stage].name;
-  else if (yearOf(state) < L.year) why = 'Opens in ' + L.year;
+  else if (!one && state.stage < L.stage) why = 'Opens at ' + STAGES[L.stage].name;
+  else if (!one && yearOf(state) < L.year) why = 'Opens in ' + L.year;
   else if (state.money < price) why = 'Not enough money (' + money$(price) + ')';
-  return { how: 'taller', name: n ? 'A second ' + sgWord(b) : 'Another ' + sgWord(b), room: Math.round(VT.cap[b.type] * (1 + SG.room * (n + 1))), price, months: SG.months, why };
+  return { how: 'taller', name: one ? 'Enlarge' : n ? 'A second ' + sgWord(b) : 'Another ' + sgWord(b), room: Math.round(VT.cap[b.type] * (1 + SG.room * (n + 1))), price, months: SG.months, why };
 }
 // What can make this service bigger: [{ how, name, room, price, months, why }] (why: '' when she can do it now).
 function sgOpts(state, b) {
@@ -34613,6 +34619,38 @@ function sgDo(state, b, how) {
   simEvent(state, { kind: 'vtUp', id: b.id, to: b.type, cost: q.price });
   return { ok: true, cost: q.price };
 }
+// Homes that wait for something at their next level (one number for the panel, the shelf, the card and the map).
+function sgWait(s, need) {
+  const c = simCache(s), k = s.month + '|' + s.ver;
+  if (c.sgW !== k) {
+    c.sgW = k; c.sgL = {};
+    for (const h of s.b) if (h.type === 'casita' && !h.build && !h.cs && h.res > 0 && LEVELS[(h.level || 1) + 1] && LEVELS[h.level + 1].stage <= s.stage) for (const n of homeMissing(s, h, h.level + 1)) (c.sgL[n] = c.sgL[n] || []).push(h);
+  }
+  return c.sgL[need] || [];
+}
+// The homes of a list that b would reach, were it enlarged.
+function sgWould(s, b, list) {
+  const R = bReach(defOf(Object.assign({}, b, { sf: (b.sf || 0) + 1 })));
+  return list.filter((h) => footDist(b, h) <= R && roadJoined(s, b, h));
+}
+// Enlarge before a second one: the standing service that, enlarged for less than a new one costs, reaches at least half of the homes that reach
+// none, or as many as the best free lot would: { b, n, of, price, why, busy } or null.
+function sgFirst(s, need, homes) {
+  if (TUNE.servFirstOff || TUNE.servGrowOff || !vtOn()) return null;
+  const t = NEED_FIX[need], no = (homes || sgWait(s, need)).filter((h) => !folkHas(s, h, need).length);
+  if (!no.length || !BUILDINGS[t] || folkGives(t) !== need) return null;
+  let best = null;
+  for (const b of s.b) {
+    if (folkGives(b.type) !== need || b.open === false || b.wip || b.cs) continue;
+    const q = sgTaller(s, b), busy = !!(b.vup && b.vup.sf);
+    if (!q || (q.why && !busy && !/^Not enough money/.test(q.why)) || q.price >= BUILDINGS[t].cost) continue;
+    const n = sgWould(s, b, no).length;
+    if (n && (!best || n > best.n || (n === best.n && q.price < best.price))) best = { b, n, of: no.length, price: q.price, why: q.why, busy };
+  }
+  if (!best || best.n * 2 >= best.of) return best;
+  const spot = folkSpot(s, t, no);
+  return !spot || best.n >= spot.n ? best : null;
+}
 // The nearest service of each kind where home h finds no room: [{ k, b, load, cap, opts }], those that can be helped now first.
 function sgNeed(state, h) {
   const L = vtLoads(state);
@@ -34624,7 +34662,7 @@ function sgNeed(state, h) {
 {
   const _vf = vtFinish;
   vtFinish = function (state, b) {
-    if (!b.vup || !b.vup.sf) { const was = b.sf; delete b.sf; const r = _vf.apply(this, arguments); if (was) state.ver++; return r; }
+    if (!b.vup || !b.vup.sf) { const was = b.sf; if (!/^(chapel|school|market|church|covered)$/.test(b.type)) delete b.sf; const r = _vf.apply(this, arguments); if (was) state.ver++; return r; }
     delete b.vup;
     b.sf = (b.sf || 0) + 1;
     state.ver++;
@@ -53925,6 +53963,12 @@ const ISO = (() => {
       const p = P(fgX(hb) + 0.5, fgY(hb) + 0.5, bubbleZ(hb) * 0.62);
       if (p[0] > -20 && p[0] < R.w + 20 && p[1] > -20 && p[1] < R.h + 20) reachBadge(R, p[0] + 12, p[1], h.st);
     }
+    // (the homes that wait for what is in her hand, on the open card or named by the panel: ui/servfirst_ui.js)
+    if (sp && sp.need) for (const id of sp.need.ids) {
+      const hb = bById(s, id); if (!hb || (sp.reach && sp.reach.homes.some((h) => h.id === id && h.st === 'in'))) continue;
+      const p = P(fgX(hb) + hb.w / 2, fgY(hb) + hb.h / 2, bubbleZ(hb));
+      if (p[0] > -40 && p[0] < R.w + 40 && p[1] > -40 && p[1] < R.h + 60) uiDraw(R, bubbleSprite(R, sp.need.icon, true, '', 0.92), p[0], p[1] - 4);
+    }
     if (sp && sp.roads && (sp.roads.own.length || sp.roads.noRoad) && sp.roads.net.length) {
       const q = sp.roads, own = q.own.length ? q.own : [tileIdx(q.b.x, q.b.y)];
       let best = null;
@@ -54228,7 +54272,7 @@ const ISO = (() => {
     if (art === 'harbor' && def.ships > 1) { const sea = seaView(s, b, r); return sprite(R, 'quay|' + b.type + '|' + (sea ? sea.join(',') : '-'), foot, H, () => paintQuay(vd, sea)); }
     // (stalls on an old town's square stand on its own slabs: sim/townplan.js)
     const onSq = art === 'market' && !def.from && s.ot && s.ot.plan && inMap(b.x, b.y) && tpSquareAt(s, tileIdx(b.x, b.y)) ? 1 : 0;
-    if (art === 'market') return sprite(R, 'market|' + (onSq ? 'sq|' : '') + (def.from ? b.type + (def.sf ? 'S' + def.sf : '') + '|' : '') + def.w, foot, H, () => paintMarket(onSq ? Object.assign({}, vd, { onSq }) : vd));
+    if (art === 'market') return sprite(R, 'market|' + (onSq ? 'sq|' : '') + (def.from ? b.type : '') + (def.sf ? 'S' + def.sf : '') + (def.from || def.sf ? '|' : '') + def.w, foot, H, () => paintMarket(onSq ? Object.assign({}, vd, { onSq }) : vd));
     if (art === 'harbor') {
       // A9: a harbor with a longer pier or a second berth
       const lv = typeof hbLevel === 'function' ? hbLevel(s, b) : 0;
@@ -56920,6 +56964,7 @@ const ISO = (() => {
         if (b.type !== 'casita' || !m.warn || R.bubbles.length >= CALM_BUBBLES) m = null;
         else { const ck = Math.floor(b.x / TUNE.bubbleCell) + ',' + Math.floor(b.y / TUNE.bubbleCell); if (calmCells[ck]) m = null; else calmCells[ck] = 1; }
       }
+      if (m && ui.space && ui.space.need && ui.space.need.ids.includes(b.id)) m = null;   // (one mark a home: spaceMarks draws it)
       if (CALMD) {
         // C4 (ui/calmflow.js calmBubbleIcon): the picture of the fix the card offers, and what the home lacks now
         if (m && typeof calmBubbleIcon === 'function') m = calmBubbleIcon(s, b, m);
@@ -59797,6 +59842,12 @@ const ISO = (() => {
       for (let k = 1; k <= b.sf; k++) for (const q of row) o.push([q[0], q[1], q[2] + a * k].concat(q.slice(3)));
       return o;
     };
+  }
+  // The first enlargement of a chapel, a school and a market (sim/servgrow.js SG.first): a low wing at the front corner of the lot
+  {
+    const wing = (def, col) => { const x = def.w - 0.72, y = def.h - 0.66; wallsOutline(walls(x, y, 0.6, 0.5, 0, 0.36, '#f6f0e2')); hipRoof(x, y, 0.6, 0.5, 0.36, 0.2, 0.05, col); };
+    const _pc = paintCivic; paintCivic = function (def) { const r = _pc.apply(this, arguments); if (def.sf && !def.from && (def.gives === 'church' || def.gives === 'school') && def.w < 3) wing(def, def.gives === 'church' ? '#2f4f86' : '#c75a3c'); return r; };
+    const _pm = paintMarket; paintMarket = function (def) { const r = _pm.apply(this, arguments); if (def.sf && !def.from) wing(def, '#2e9a91'); return r; };
   }
   // Quarters (render/quarters_art.js, sim/quarters.js): the tower on its joined plots, the philharmonic, the Works. A tower
   // has four fronts and no back; a turned lot is painted transposed, as the atom buildings are.
@@ -75759,7 +75810,7 @@ function sgCardHtml(s, b) {
   const t = sgTaller(s, b);
   if (!t) return '';
   if (b.vup) return b.vup.sf ? '<p class="note good">' + esc('Another ' + sgWord(b) + ' is being built: ' + plural(Math.max(1, Math.ceil(b.vup.t / TUNE.ticksPerMonth)), 'month', 'months') + ' left. It works on meanwhile.') + '</p>' : '';
-  h = '<p class="note' + (t.why ? '' : ' good') + '">' + esc(t.name + ' on the same ground: room for ' + t.room.toLocaleString('en-US') + ' people, ' + Math.round(BUILDINGS[b.type].jobs * SG.room) + ' more jobs, ' + plural(t.months, 'month', 'months') + ' of building.' + (t.why ? ' ' + t.why + '.' : '')) + '</p>';
+  h = '<p class="note' + (t.why ? '' : ' good') + '">' + esc(t.name + ' on the same ground: room for ' + t.room.toLocaleString('en-US') + ' people, ' + Math.round(BUILDINGS[b.type].jobs * SG.room) + ' more jobs, ' + plural(t.months, 'month', 'months') + ' of building' + (SG.first[b.type] && !b.sf ? '; reach ' + (bReach(defOf(b)) + SG.reach) + ' tiles (now ' + bReach(defOf(b)) + ')' : '') + '.' + (t.why ? ' ' + t.why + '.' : '')) + '</p>';
   if (!t.why || /^Not enough money/.test(t.why)) h += '<div class="btns"><button id="cardSg" data-sg="taller" class="up' + (t.why ? ' poor' : '') + '">' + esc(t.name + ' · ' + money$(t.price)) + '</button></div>';
   return h;
 }
@@ -99007,14 +99058,7 @@ const WHYB = { wait: {}, now: {}, lead: ['builders', 'lighthouse', 'power', 'uni
 function whyBuild(id, o) { if (o.wait) WHYB.wait[id] = o.wait; if (o.now) WHYB.now[id] = o.now; }
 function whyOn() { return !TUNE.whyOff && shelfOn(); }
 // Homes that lack this at their next level (and could reach that level in this stage).
-function whyHomes(s, need) {
-  const c = simCache(s), k = s.month + '|' + s.ver;
-  if (c.whyK !== k) {
-    c.whyK = k; c.whyV = {};
-    for (const h of s.b) if (h.type === 'casita' && !h.build && !h.cs && h.res > 0 && LEVELS[(h.level || 1) + 1] && LEVELS[h.level + 1].stage <= s.stage) for (const n of homeMissing(s, h, h.level + 1)) c.whyV[n] = (c.whyV[n] || 0) + 1;
-  }
-  return c.whyV[need] || 0;
-}
+function whyHomes(s, need) { return sgWait(s, need).length; }
 function whyShip(s) { return (s.lastReceipt && s.lastReceipt.exports) || 0; }
 // What a rent raised by `part` brings: on an island of the closed circle never more than the wages still allow.
 function whyRent(s, part, homes) {
@@ -103504,6 +103548,71 @@ function srHas(s, b) { return !TUNE.servReachOff && shIs(b) && b.workers > 0 && 
     const m = _bc.apply(this, arguments);
     if (m && m.btns && srHas(s, b)) m.btns = m.btns.filter((x) => x && x.sel !== '#cardOpen');
     return m;
+  };
+}
+
+// ---- src/ui/servfirst_ui.js
+// Which homes wait, and enlarge before a second one (1 Jan 2027). Tom, September 1927: "which homes need a church, and why can this not be solved
+// by enlarging the church that stands?" The panel said 12, the shelf 14, the map nothing, and the only button was a second chapel.
+// 1. The homes that wait carry the picture of what they need while that building is in the hand, its like is the open card, or the panel names it.
+// 2. One number everywhere: sgWait (sim/servgrow.js).
+// 3. Where a standing one, enlarged, reaches them, the panel, a home's card, the shelf and Rosa point to it (sgFirst); the button opens its card.
+// Nothing is saved. Off: TUNE.servFirstOff.
+const SRV1 = { need: '', month: -1, most: 40 };   // most: the panel alone never covers the town with marks
+function srPanelOn() { const e = $('calmGoals'); return !!e && e.classList.contains('show') && !document.body.classList.contains('carded'); }
+function srNm(b) { return (defOf(b).short || defOf(b).name).toLowerCase(); }
+function srNeedOf(t) { const d = BUILDINGS[t], g = d && folkGives(t); return !d ? '' : g || (d.kind === 'producer' && d.makes !== 'food' && NEED_GOODS.includes(goodNeed(d.makes)) ? goodNeed(d.makes) : ''); }
+function srFix(s, q) { const poor = q.price > s.money; return { key: 'sel:' + q.b.id, label: 'Enlarge the ' + srNm(q.b) + ' · ' + money$(q.price), sub: poor ? calmWhen(q.price) : '', poor, cost: q.price }; }
+{
+  const _nc = needCause;
+  needCause = function (s, need, homes) {
+    const r = _nc.apply(this, arguments);
+    if (!r || !r.tool || !BUILDINGS[r.tool] || folkGives(r.tool) !== need) return r;
+    const q = sgFirst(s, need, homes && homes.length ? homes : undefined);
+    if (!q) return r;
+    const at = [q.b.x, q.b.y];
+    if (q.busy) return { text: 'the ' + srNm(q.b) + ' is being enlarged and will reach ' + (q.n < q.of ? q.n + ' of ' : '') + 'them', tool: '', at, sel: q.b.id, select: q.b.id };
+    return { text: 'enlarge the ' + srNm(q.b) + ' that stands (' + money$(q.price) + '): it then reaches ' + (q.n < q.of ? q.n + ' of the ' + q.of + ' homes' : 'them'), tool: '', at, sel: q.b.id, select: q.b.id };
+  };
+  const _pr = calmPeopleRow;
+  calmPeopleRow = function (s) {
+    const row = _pr.apply(this, arguments), m = row && / homes? needs? (.+) to grow$/.exec(row.line || '');
+    SRV1.need = ''; SRV1.month = s.month;
+    if (!m || TUNE.servFirstOff) return row;
+    const v = welLift(s), need = v && v.need, L = need ? sgWait(s, need) : [];
+    if (!L.length) return row;
+    row.line = plural(L.length, 'home needs', 'homes need') + ' ' + m[1] + ' to grow';
+    SRV1.need = need;
+    const q = sgFirst(s, need);
+    if (q && q.busy) { row.line = 'The ' + srNm(q.b) + ' is being enlarged for ' + plural(q.n, 'home', 'homes'); row.fix = null; } else if (q) row.fix = srFix(s, q);
+    return row;
+  };
+  // the shelf's sentence while a second one is in the hand
+  for (const t of ['chapel', 'school', 'clinic', 'market']) {
+    const _n = WHYB.now[t];
+    WHYB.now[t] = function (s) {
+      const w = _n ? _n.apply(this, arguments) : '', need = folkGives(t), q = sgFirst(s, need);
+      return q ? w + ' ' + (q.busy ? 'The ' + srNm(q.b) + ' is being enlarged for ' + q.n + ' of them.' : 'Enlarging the ' + srNm(q.b) + ' for ' + money$(q.price) + ' reaches ' + (q.n < q.of ? q.n + ' of them.' : 'them all.')) : w;
+    };
+  }
+  // its own card: whom the enlargement brings
+  const _bc = calmBuildingCard;
+  calmBuildingCard = function (s, b) {
+    const m = _bc.apply(this, arguments), need = b ? folkGives(b.type) : '';
+    if (!m || !need || TUNE.servFirstOff || b.vup || (m.line && !m.ok)) return m;
+    const q = sgFirst(s, need);
+    if (q && q.b === b) { m.line = 'Enlarged, it reaches ' + plural(q.n, 'more home', 'more homes') + ' that ' + (q.n === 1 ? 'waits' : 'wait'); m.ok = true; m.plain = true; }
+    return m;
+  };
+  const _su = spaceUpdate;
+  spaceUpdate = function () {
+    const r = _su.apply(this, arguments), ui = APP.ui, s = APP.state;
+    if (TUNE.servFirstOff || !s || !ui.space) return r;
+    const sel = ui.sel && bById(s, ui.sel), hand = BUILDINGS[ui.tool] ? ui.tool : '';
+    const need = hand ? srNeedOf(hand) : sel ? (sel.type === 'casita' ? '' : srNeedOf(sel.type)) : SRV1.month === s.month && srPanelOn() ? SRV1.need : '';
+    const L = need ? sgWait(s, need) : [];
+    if (L.length && (hand || sel || L.length <= SRV1.most)) { ui.space.need = { need, icon: NEED_ICONS[need] || 'home', ids: L.map((h) => h.id) }; ui.space.key += '|n' + need + L.length + ':' + s.ver; }
+    return r;
   };
 }
 
