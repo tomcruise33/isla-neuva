@@ -29969,6 +29969,120 @@ function flGainBuy(state, b, k) {
 function flGainCarry(state, b, n) { return flGain(state, b, Object.assign({}, flOf(b), { car: n })); }
 function flGainShift(state, b, n) { return flGain(state, b, Object.assign({}, flOf(b), { sh: n })); }
 
+// ---------- the one best step (the calm side) ----------
+// A step is worth showing when it pays itself back within FL_PAY months (MONEY.md: 12 to 36 months).
+const FL_PAY = 36;
+function flPays(cost, gain) { return gain > 0 && cost / gain <= FL_PAY; }
+// The next generation's model of the same step ('' at the top, and for racks and stores).
+function flBetter(type, k) {
+  const M = FLOOR[type].models, d = M[k];
+  if (!d || !d.step) return '';
+  for (const k2 in M) if (M[k2].step === d.step && M[k2].gen === d.gen + 1) return k2;
+  return '';
+}
+// Machine i replaced by model k2 (the old one sold to the dealer): { why, poor, cost, gain, x, y, fl2 }.
+function flSwapPlan(state, b, i, k2) {
+  const fl = flOf(b), m = fl.m[i], d2 = flModel(b.type, k2), lv = wkLevel(b);
+  if (!m || !d2) return { why: 'No such machine' };
+  const cost = d2.cost - flSellValue(b.type, m.k);
+  let why = '', sp = null;
+  if (yearOf(state) < d2.year) why = 'Opens in ' + d2.year;
+  else if (d2.power && !projectOn(state, 'power')) why = 'Needs the power station';
+  else if (b.wup) why = 'The works is being rebuilt';
+  if (!why) {
+    sp = !flFits(b.type, lv, fl, k2, m.x, m.y, i) ? { x: m.x, y: m.y } : flSpots(b.type, lv, fl, k2, i)[0] || null;
+    if (!sp) why = 'No room in the hall: grow the works first';
+  }
+  let fl2 = null, gain = 0;
+  if (!why) {
+    fl2 = Object.assign({}, fl, { m: fl.m.map((o, j) => (j === i ? { k: k2, x: sp.x, y: sp.y } : o)) });
+    const E = flEval(b.type, lv, fl2);
+    if (E.hands + E.yard > E.room) why = 'The hall has room for ' + E.room + ' people: grow the works first';
+    else gain = flGain(state, b, fl2);
+  }
+  const poor = !why && state.money < cost;
+  if (poor) why = 'Not enough money (' + money$(cost) + ')';
+  return { why, poor, cost, gain, x: sp ? sp.x : 0, y: sp ? sp.y : 0, k: k2 };
+}
+function flSwap(state, b, i, k2) {
+  if (!flOn() || !flHas(b.type)) return { ok: false, why: 'Nothing to build inside' };
+  const q = flSwapPlan(state, b, i, k2);
+  if (q.why) return { ok: false, why: q.why, poor: !!q.poor, cost: q.cost };
+  const fl = flTouch(b);
+  state.money -= q.cost;
+  fl.m[i] = { k: k2, x: q.x, y: q.y };
+  state.stats.flSpent = (state.stats.flSpent || 0) + q.cost;
+  flChanged(state, b);
+  simEvent(state, { kind: 'flBuy', id: b.id, k: k2, cost: q.cost });
+  return { ok: true, cost: q.cost, i };
+}
+// Every machine of the line replaced by its next generation at once (one step alone only moves the neck).
+function flLinePlan(state, b) {
+  const fl = flOf(b), type = b.type, lv = wkLevel(b);
+  let fl2 = Object.assign({}, fl, { m: fl.m.map((o) => Object.assign({}, o)) }), cost = 0, n = 0, why = '';
+  for (let i = 0; i < fl2.m.length && !why; i++) {
+    const k2 = flBetter(type, fl2.m[i].k);
+    if (!k2) continue;
+    const d2 = flModel(type, k2), m = fl2.m[i];
+    if (yearOf(state) < d2.year) { why = 'Opens in ' + d2.year; break; }
+    if (d2.power && !projectOn(state, 'power')) { why = 'Needs the power station'; break; }
+    const sp = !flFits(type, lv, fl2, k2, m.x, m.y, i) ? { x: m.x, y: m.y } : flSpots(type, lv, fl2, k2, i)[0];
+    if (!sp) { why = 'No room in the hall: grow the works first'; break; }
+    cost += d2.cost - flSellValue(type, m.k);
+    fl2.m[i] = { k: k2, x: sp.x, y: sp.y }; n++;
+  }
+  if (!why && b.wup) why = 'The works is being rebuilt';
+  if (!why && n < 2) why = 'Nothing to replace';
+  let gain = 0;
+  if (!why) { const E = flEval(type, lv, fl2); if (E.hands + E.yard > E.room) why = 'The hall has room for ' + E.room + ' people: grow the works first'; else gain = flGain(state, b, fl2); }
+  const poor = !why && state.money < cost;
+  if (poor) why = 'Not enough money (' + money$(cost) + ')';
+  return { why, poor, cost, gain, n, m: fl2.m };
+}
+function flLineSwap(state, b) {
+  if (!flOn() || !flHas(b.type)) return { ok: false, why: 'Nothing to build inside' };
+  const q = flLinePlan(state, b);
+  if (q.why) return { ok: false, why: q.why, poor: !!q.poor, cost: q.cost };
+  const fl = flTouch(b);
+  state.money -= q.cost;
+  fl.m = q.m;
+  state.stats.flSpent = (state.stats.flSpent || 0) + q.cost;
+  flChanged(state, b);
+  simEvent(state, { kind: 'flBuy', id: b.id, k: 'line', cost: q.cost });
+  return { ok: true, cost: q.cost };
+}
+// The treasury keeps a reserve after a step she is offered as a button: a third of its price, at least $1,000.
+function flReserve(cost) { return Math.max(1000, Math.round(cost / 3)); }
+// The single step that brings the most a month and pays back in time: a better machine, one more machine, a
+// better way of carrying. null: nothing inside is worth her money now. (Lack of money does not hide it.)
+function flBestStep(state, b) {
+  const fl = flOf(b), type = b.type, out = [];
+  const take = (c) => { if ((!c.why || c.poor) && flPays(c.cost, c.gain)) out.push(c); };
+  for (let i = 0; i < fl.m.length; i++) {
+    const k2 = flBetter(type, fl.m[i].k);
+    if (!k2) continue;
+    const q = flSwapPlan(state, b, i, k2);
+    take({ fa: 'swap', i, k: k2, name: flModel(type, k2).name, cost: q.cost, gain: q.gain, why: q.why, poor: q.poor });
+  }
+  { const q = flLinePlan(state, b); take({ fa: 'line', name: 'New machines for the whole line', cost: q.cost, gain: q.gain, why: q.why, poor: q.poor }); }
+  const seen = {};
+  for (const m of fl.m) {
+    const d = flModel(type, m.k);
+    if (!d.step || seen[m.k]) continue;
+    seen[m.k] = 1;
+    const why = flWhyNot(state, b, m.k), poor = /^Not enough money/.test(why);
+    if (why && !poor) continue;
+    take({ fa: 'add', k: m.k, name: 'One more: ' + d.name.toLowerCase(), cost: d.cost, gain: flGainBuy(state, b, m.k), why, poor });
+  }
+  const n = (fl.car || 0) + 1, c = FL.carry[n];
+  if (c) {
+    const why = flCarryWhy(state, b, n), poor = /^Not enough money/.test(why);
+    if (!why || poor) take({ fa: 'carry', name: c.name, cost: c.cost - FL.carry[fl.car || 0].cost, gain: flGainCarry(state, b, n), why, poor });
+  }
+  out.sort((a, c2) => c2.gain - a.gain || a.cost - c2.cost);
+  return out[0] || null;
+}
+
 // What her changes inside are worth at full work against the level's own fitting, for the card and the tests:
 // { rate, jobs } now and as the level's, and the works' worth (works.js worksWorth) for both.
 function flCompare(state, b) {
@@ -30759,6 +30873,42 @@ function exportPays(s) {
   later.sort((a, b) => a.st - b.st || a.y - b.y || b.brings - a.brings);
   nolot.sort((a, b) => b.brings - a.brings);
   return { rows, later, nolot, wage: Math.round(wageNow(s) * LEVERS.wages[s.lev.wages].mult) };
+}
+
+// ---- src/sim/balance.js
+// One good on the whole island, last month (1 Jan 2027, `nova/balance`). Tom, with the cursor on a card's goods chip: "if I click it,
+// it could say how much is eaten and so on". The card, and any other sheet that counts goods, reads goodBalance(s, g): one set of numbers.
+// Counted, not forecast: what each works wrote down at payday (b.last). Fish and fruit are one good for the homes: food.
+// { key, name, goods, made, homes (sold to them through the markets), works (handed to other works), ship, stores (lies in yards, at the
+//   harbor, on market shelves now), want (what the homes that live there eat a month), need (what the open works use with the people they have), makers }
+function goodBalance(s, g) {
+  const key = goodNeed(g), goods = Object.keys(GOODS).filter((k) => goodNeed(k) === key), o = { key, goods, made: 0, homes: 0, works: 0, ship: 0, stores: 0, want: 0, need: 0, makers: 0 };
+  o.name = key === 'food' ? 'Fish and fruit' : GOODS[g].name;
+  for (const b of s.b) {
+    const d = defOf(b), L = b.last;
+    for (const k of goods) {
+      if (d.kind === 'harbor' && b.stock) o.stores += b.stock[k] || 0;
+      if (d.uses && d.uses[k] && b.open !== false && !b.wip && !b.cs) o.need += d.uses[k] * d.rate * (b.workers || 0) / (d.jobs || 1);
+    }
+    if (!goods.includes(d.makes) || d.kind !== 'producer' || b.wip || b.cs) continue;
+    o.makers++;
+    o.stores += (b.yard || 0) + flowOnShelves(s, b);
+    if (L && L.m === s.month - 1) { o.made += L.made || 0; o.homes += L.wsN || 0; o.works += L.shop || 0; o.ship += L.ship || 0; }
+  }
+  for (const h of homesOccupied(s)) o.want += eatRate(h, key) * h.res / LEVELS[h.level].people;
+  for (const k of ['made', 'homes', 'works', 'ship', 'stores', 'want', 'need']) o[k] = Math.round(o[k]);
+  return o;
+}
+// Enough or not, in a few words: { ok, text }. What the homes got counts before what was made: full stores feed them for a while.
+function goodVerdict(s, g) {
+  const o = goodBalance(s, g), exp = o.goods.some((k) => EXPORTABLE.includes(k) && s.exp[k]);
+  if (!o.made && !o.homes && !o.works) return { ok: false, text: 'None was made last month' };
+  if (o.want && o.homes < o.want * 0.9) return { ok: false, text: o.made < o.want * 0.95 ? 'Homes lack ' + (o.want - o.homes) : 'Enough is made, but ' + (o.want - o.homes) + ' did not reach the homes' };
+  if (o.need && o.made < o.need * 0.9 && o.stores < o.need - o.made) return { ok: false, text: 'The works could use ' + (o.need - o.made) + ' more' };
+  if (o.made < o.want * 0.9) return { ok: true, text: 'Enough, but less is made than eaten' };
+  if (exp) return { ok: true, text: o.want ? 'Enough, the rest is for the ship' : 'All of it is for the ship' };
+  const all = o.want + o.need, over = o.made - all;
+  return over > Math.max(3, all * 0.15) ? { ok: true, text: 'Enough, ' + over + ' too many' } : { ok: true, text: 'Enough' };
 }
 
 // ---- src/sim/holdup.js
@@ -76144,7 +76294,7 @@ function facOpen(kind, id, at) {
   const s = APP.state, b = bById(s, id), K = FAC.kinds[kind];
   if (!b || !K) return false;
   facDom();
-  Object.assign(FAC, { on: true, kind, id, tool: 'look', sel: 0, want: null, confirm: 0, legend: !!FAC.legend, more: false, stepOpen: '', moreTab: '' });
+  Object.assign(FAC, { on: true, kind, id, tool: 'look', sel: 0, want: null, confirm: 0, legend: !!FAC.legend, more: false, build: false, stepOpen: '', moreTab: '' });
   facCalmCss();
   FAC.view.pan = 0; FAC.view.panY = 0;
   try { cardClose(); } catch (e) { /* no card */ }
@@ -76284,6 +76434,7 @@ function facSideRender(force) {
   if (!K || !b) return;
   const html = facCalmOn(K) && !FAC.more ? facCalmHtml(K, s, b) : (facCalmOn(K) ? '<button class="fcm-more" data-fa="__less">' + esc('Less') + '</button>' : '') + K.panel(s, b, FAC);
   $('fac').classList.toggle('fac-calm', facCalmOn(K) && !FAC.more);
+  $('fac').classList.toggle('fac-nobar', facCalmOn(K) && !FAC.more && !FAC.build && FAC.tool === 'look');
   if (!force && html === FAC.sideKey) return;
   FAC.sideKey = html;
   const el = $('facSide');
@@ -76320,6 +76471,9 @@ function facCalmCss() {
   st.id = 'facCalmCss';
   st.textContent = [
     'body.calm.fac-on #calmMore, body.calm.fac-on #calmTray { display: none !important; }',
+    '#fac.fac-nobar #facBar { display: none; }',
+    '.fcm-sub { margin: -2px 0 10px; font: 500 14px/1.35 var(--sans, inherit); color: var(--ink-soft, #6b5a4a); }',
+    '.fcm-links button.on { background: var(--coral-soft); }',
     '.fcm-say { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font: italic 700 18px/1.2 var(--serif); margin: 10px 0 8px; }',
     '.fcm-say.good { color: var(--green); } .fcm-say.bad { color: #a33a22; }',
     '.fcm-say button { font: 800 14.5px var(--sans); min-height: 44px; padding: 0 14px; border-radius: 12px; background: var(--coral); color: #fff7ea; border: 2px solid var(--ink); box-shadow: 0 2px 0 var(--ink); flex: 1 1 100%; }',
@@ -76342,15 +76496,18 @@ function facCalmCss() {
 function facCalmHtml(K, s, b) {
   const m = K.calm(s, b, FAC) || {};
   let h = m.card || '';
-  if (m.say) h += '<div class="fcm-say ' + (m.say.good ? 'good' : 'bad') + '"><span>' + esc(m.say.text) + '</span>' + (m.say.fix ? '<button data-fa="' + esc(m.say.fix.fa) + '"' + Object.keys(m.say.fix.data || {}).map((k) => ' data-' + k + '="' + esc(String(m.say.fix.data[k])) + '"').join('') + '>' + esc(m.say.fix.label) + '</button>' : '') + '</div>';
+  if (m.say) h += '<div class="fcm-say ' + (m.say.good ? 'good' : 'bad') + '"><span>' + esc(m.say.text) + '</span>' + (m.say.fix ? '<button id="fcmFix-' + esc(String(m.say.fix.fa) + Object.keys(m.say.fix.data || {}).map((k) => '-' + m.say.fix.data[k]).join('')).replace(/[^A-Za-z0-9_-]/g, '') + '" data-fa="' + esc(m.say.fix.fa) + '"' + Object.keys(m.say.fix.data || {}).map((k) => ' data-' + k + '="' + esc(String(m.say.fix.data[k])) + '"').join('') + '>' + esc(m.say.fix.label) + '</button>' : '') + '</div>';
+  if (m.say && m.say.sub) h += '<p class="fcm-sub">' + esc(m.say.sub) + '</p>';
   if (m.nums && m.nums.length) h += '<div class="fcm-nums">' + m.nums.slice(0, 3).map((x) => '<div><b>' + esc(String(x.n)) + '</b><span>' + esc(x.label) + '</span></div>').join('') + '</div>';
-  for (const st of (m.steps || []).slice(0, 6)) {
+  // the steps only when one of them holds the place back (otherwise they wait under More)
+  const stepsOn = (m.steps || []).some((st) => st.bad);
+  for (const st of stepsOn ? (m.steps || []).slice(0, 6) : []) {
     const pct = st.max > 0 ? Math.max(0, Math.min(100, Math.round(100 * st.v / st.max))) : 0;
     h += '<button class="fcm-step' + (st.bad ? ' bad' : '') + '" data-fa="__step" data-k="' + esc(st.k) + '"><span>' + esc(st.name) + '</span><i class="fac-meter' + (st.bad ? ' bad' : '') + '"><b style="width:' + pct + '%"></b></i><em>' + esc(String(st.text === undefined ? st.v : st.text)) + '</em></button>';
     if (FAC.stepOpen === st.k && st.note) h += '<div class="fcm-note">' + esc(st.note) + '</div>';
   }
   h += m.extra || '';
-  h += '<div class="fcm-links">' + (m.links || []).map((l) => '<button data-fa="__more" data-tab="' + esc(l.tab || '') + '">' + esc(l.label) + (l.badge ? '<i>' + esc(String(l.badge)) + '</i>' : '') + '</button>').join('') + '<button data-fa="__more" data-tab="">' + esc('More') + '</button></div>';
+  h += '<div class="fcm-links">' + '<button data-fa="__build" class="' + (FAC.build ? 'on' : '') + '">' + esc(m.buildLabel || 'Build') + '</button>' + (m.links || []).map((l) => '<button data-fa="__more" data-tab="' + esc(l.tab || '') + '">' + esc(l.label) + (l.badge ? '<i>' + esc(String(l.badge)) + '</i>' : '') + '</button>').join('') + '<button data-fa="__more" data-tab="">' + esc('More') + '</button></div>';
   return h;
 }
 // The words she can read on the side and in the head now (the tests' budget: at most 40 at rest).
@@ -76363,6 +76520,7 @@ function facWords() {
 function facAct(what, data) {
   const K = facImpl();
   if (what === '__more' || what === '__less') { FAC.more = what === '__more'; FAC.moreTab = (data && data.tab) || ''; if (FAC.more && K && K.moreOpen) K.moreOpen(FAC, FAC.moreTab); facRender(true); try { $('facSide').scrollTop = 0; } catch (e) { /* none */ } return; }
+  if (what === '__build') { FAC.build = !FAC.build; if (!FAC.build && FAC.tool !== 'look') FAC.tool = 'look'; facRender(true); try { facResize(); } catch (e) { /* next frame */ } return; }
   if (what === '__step') { FAC.stepOpen = FAC.stepOpen === data.k ? '' : data.k; facRender(true); return; }
   if (!K || !K.act) return;
   K.act(FAC, what, data || {});
@@ -90077,7 +90235,7 @@ function flxPanel(s, b, F) {
   if (nx) {
     const why = flCarryWhy(s, b, (fl.car || 0) + 1), poor = /^Not enough/.test(why), cost = nx.cost - E.car.cost;
     // (one that brings nothing here is not the lit button)
-    const nil = (!why || poor) && !(flGainCarry(s, b, (fl.car || 0) + 1) > 0);
+    const nil = (!why || poor) && !flPays(cost, flGainCarry(s, b, (fl.car || 0) + 1));
     h += '<div class="fac-btns"><button class="' + (why || nil ? 'alt' : '') + (poor ? ' poor' : '') + '" data-fa="carry"' + (why && !poor ? ' disabled' : '') + '>' + esc(nx.name + ' · ' + (why && !poor ? why.replace(/^Opens in /, '').replace(/^Needs the /, '') : money$(cost))) + '</button></div>';
     if (!why || poor) { const gn = flGainCarry(s, b, (fl.car || 0) + 1); h += '<p class="fac-p">' + esc(gn > 0 ? 'About +' + money$(gn) + ' a month.' : 'No carrier fewer on this short way.') + '</p>'; }
   }
@@ -90110,30 +90268,51 @@ function flxCalm(s, b, F) {
   const sel = F.sel ? fl.m[F.sel - 1] : null;
   let card = '';
   if (sel) {
-    const d = flModel(type, sel.k);
+    // a tapped machine: what it is, the one better version with its price and what it brings, then move and sell
+    const d = flModel(type, sel.k), k2 = flBetter(type, sel.k);
     card = '<section class="fac-sec fac-card"><h4>' + esc(d.name) + '<button class="fac-cx" data-fa="unsel" aria-label="Close">' + iconSvg('close') + '</button></h4>' +
-      '<p class="fac-p">' + esc(d.step ? d.cap + ' ' + unit + ' · ' + plural(d.hands, 'person', 'people') : d.holds ? 'Holds ' + d.holds + ' barrels' : 'Keeps more stock') + '</p>' +
-      '<div class="fac-btns"><button class="alt" data-fa="move">' + esc('Move · ' + money$(flMoveCost(type, sel.k))) + '</button><button class="alt" data-fa="sell">' + esc(F.confirm === 1 ? 'Tap again' : 'Sell · +' + money$(flSellValue(type, sel.k))) + '</button></div></section>';
+      '<p class="fac-p">' + esc(d.step ? d.cap + ' ' + unit + ' a month · ' + plural(d.hands, 'person', 'people') : d.holds ? 'Holds ' + d.holds + ' barrels' : 'Keeps more stock') + '</p>';
+    if (k2) {
+      const q = flSwapPlan(s, b, F.sel - 1, k2), d2 = flModel(type, k2), shut = !!q.why && !q.poor;
+      card += '<div class="fac-btns"><button class="' + (shut || !flPays(q.cost, q.gain) ? 'alt' : '') + (q.poor ? ' poor' : '') + '" data-fa="swap" data-k="' + esc(k2) + '"' + (shut ? ' disabled' : '') + '>' + esc(d2.name + ' · ' + money$(q.cost)) + '</button></div>' +
+        '<p class="fac-p">' + esc(shut ? q.why + '.' : q.gain > 0 ? 'About +' + money$(q.gain) + ' a month.' : q.gain < 0 ? 'Alone it costs about ' + money$(-q.gain) + ' a month more: the other steps must keep up.' : 'Brings more only when the other steps keep up.') + '</p>';
+    } else if (d.step) card += '<p class="fac-p">' + esc('The best there is.') + '</p>';
+    card += '<div class="fac-btns"><button class="alt" data-fa="move">' + esc('Move · ' + money$(flMoveCost(type, sel.k))) + '</button><button class="alt" data-fa="sell">' + esc(F.confirm === 1 ? 'Tap again' : 'Sell · +' + money$(flSellValue(type, sel.k))) + '</button></div></section>';
   }
+  // one sentence: how it does and what holds it back; one button: the single best step, or nothing
   let say;
+  const short = (b.workers || 0) < def.jobs;
   if (b.open === false) say = { text: 'Closed', good: false };
   else if (b.strike) say = { text: 'On strike', good: false };
-  else if (b.blocked === 'input' && g) say = { text: 'Waits for ' + GOODS[g].name.toLowerCase(), good: false };
-  else if (b.blocked === 'yard') say = { text: 'Its yard is full', good: false };
-  else if ((b.workers || 0) < def.jobs) say = { text: (b.workers || 0) + ' of ' + def.jobs + ' people came', good: false };
+  else if (b.blocked === 'input' && g) say = { text: 'Waits for ' + GOODS[g].name.toLowerCase(), good: false, sub: 'Machines will not help: it needs ' + GOODS[g].name.toLowerCase() + '.' };
+  else if (b.blocked === 'yard') say = { text: 'Its yard is full', good: false, sub: 'Machines will not help: its goods must leave.' };
+  else if (short) say = { text: (b.workers || 0) + ' of ' + def.jobs + ' people came', good: false, sub: 'People are missing, not machines.' };
   else say = { text: 'Runs well', good: true };
+  const U = F.flUndo && F.flUndo.id === b.id && F.flUndo.month === s.month ? F.flUndo : null;
+  if (U && !sel) { say = { text: U.text, good: true, fix: { label: 'Undo · +' + money$(U.paid), fa: 'undo', data: {} } }; }
+  else if (say.good && !sel) {
+    const best = flBestStep(s, b);
+    if (best && (best.poor || s.money < best.cost + flReserve(best.cost))) say.sub = 'Next, when the money is there: ' + best.name.charAt(0).toLowerCase() + best.name.slice(1) + ', ' + money$(best.cost) + ' (about +' + money$(best.gain) + ' a month).';
+    else if (best) { say.fix = { label: best.name + ' · ' + money$(best.cost) + ' · +' + money$(best.gain) + ' a month', fa: 'best', data: {} }; }
+    else say.sub = wkNext(b) ? 'Nothing needed inside. A bigger works is the next step.' : 'Nothing needed.';
+  }
   const C = FT.age ? flCellar(b) : { n: 0 };
   const nums = [{ n: E.out, label: unit }, { n: (b.workers || 0) + '/' + def.jobs, label: 'people' }];
-  if (E.holds) nums.push({ n: C.n, label: 'in the cellar' }); else nums.push({ n: E.carriers, label: E.carriers === 1 ? 'carrier' : 'carriers' });
+  if (E.holds) nums.push({ n: C.n, label: 'in the cellar' });
+  // the steps only when they differ (an even line has nothing to read there)
   const maxCap = Math.max(1, ...FT.steps.map((x) => E.caps[x.k])), uneven = FT.steps.some((x) => E.caps[x.k] > E.rate);
-  const steps = FT.steps.map((st) => ({ k: st.k, name: st.name, v: E.caps[st.k], max: maxCap, bad: false,
-    note: calmCap(st.does) + '. ' + (uneven && st.k === E.neck ? 'The slowest step: the line makes what it makes.' : plural(E.n[st.k], 'machine', 'machines') + '.') }));
+  const steps = !uneven ? [] : FT.steps.map((st) => ({ k: st.k, name: st.name, v: E.caps[st.k], max: maxCap, bad: false,
+    note: calmCap(st.does) + '. ' + (st.k === E.neck ? 'The slowest step: the line makes what it makes.' : plural(E.n[st.k], 'machine', 'machines') + '.') }));
+  // the night only where she runs it or where it would pay
   let extra = '';
-  if (!flShiftWhy(s, b)) extra = '<div class="flx-seg"><button data-fa="shift" data-n="1" class="' + (E.sh === 1 ? 'on' : '') + '">Day</button><button data-fa="shift" data-n="2" class="' + (E.sh === 2 ? 'on' : '') + '">Day and night</button></div>';
+  if (!flShiftWhy(s, b) && (E.sh === 2 || flGainShift(s, b, 2) > 0)) extra = '<div class="flx-seg"><button data-fa="shift" data-n="1" class="' + (E.sh === 1 ? 'on' : '') + '">Day</button><button data-fa="shift" data-n="2" class="' + (E.sh === 2 ? 'on' : '') + '">Day and night</button></div>';
   const links = [];
-  if (FT.age) links.push({ label: 'Cellar', tab: 'cellar', badge: C.n || '' });
+  if (FT.age && E.holds) links.push({ label: 'Cellar', tab: 'cellar', badge: C.n || '' });
   return { card, say, nums, steps, extra, links };
 }
+// Undo for a step taken on the calm side: the floor as it was and the money back, until the month turns.
+function flxKeep(s, b) { return { fl: b.fl ? JSON.parse(JSON.stringify(b.fl)) : null, money: s.money }; }
+function flxUndoSet(F, s, b, keep, text) { F.flUndo = { id: b.id, month: s.month, fl: keep.fl, paid: keep.money - s.money, text }; }
 function flxAct(F, what, data) {
   const s = APP.state, b = facB(), fl = flOf(b);
   const say = (r, good) => { if (r.ok) { facHint(good); try { audioCue('place'); } catch (e) { /* no sound */ } } else facHint(r.why + '.'); };
@@ -90146,6 +90325,22 @@ function flxAct(F, what, data) {
     if (r.ok) F.sel = 0;
     F.confirm = 0;
   } else if (what === 'carry') { const r = flCarry(s, b, (fl.car || 0) + 1); say(r, FL.carry[(fl.car || 0) + 1].name + ' · ' + money$(r.cost || 0) + '.'); }
+  else if (what === 'undo') {
+    const U = F.flUndo;
+    if (U && U.id === b.id && U.month === s.month) { { const v = b.fl ? b.fl.v || 0 : 0; if (U.fl) { b.fl = U.fl; b.fl.v = v; } else delete b.fl; } s.money += U.paid; if (b.fl) flChanged(s, b); else { s.ver++; jobsAssign(s); } facHint('Taken back · +' + money$(U.paid) + '.'); }
+    F.flUndo = null;
+  }
+  else if (what === 'swap' && F.sel) { const keep = flxKeep(s, b), r = flSwap(s, b, F.sel - 1, data.k); if (r.ok) { flxUndoSet(F, s, b, keep, flModel(b.type, data.k).name + ' stands'); F.sel = 0; } say(r, flModel(b.type, data.k).name + ' · ' + money$(r.cost || 0) + '.'); }
+  else if (what === 'best') {
+    const q = flBestStep(s, b);
+    if (!q) return;
+    const keep = flxKeep(s, b), m0 = s.money;
+    if (q.fa === 'line') { const r = flLineSwap(s, b); say(r, 'New machines · ' + money$(r.cost || 0) + '.'); }
+    else if (q.fa === 'swap') { const r = flSwap(s, b, q.i, q.k); say(r, q.name + ' · ' + money$(r.cost || 0) + '.'); }
+    else if (q.fa === 'carry') { const r = flCarry(s, b, (fl.car || 0) + 1); say(r, q.name + ' · ' + money$(r.cost || 0) + '.'); }
+    else { const sp = flSpots(b.type, wkLevel(b), fl, q.k)[0], r = sp ? flBuy(s, b, q.k, sp.x, sp.y) : { ok: false, why: 'No room in the hall' }; say(r, flModel(b.type, q.k).name + ' · ' + money$(r.cost || 0) + '.'); }
+    if (s.money < m0) flxUndoSet(F, s, b, keep, q.fa === 'line' ? 'The new machines stand' : q.name + ': done');
+  }
   else if (what === 'shift') { const r = flShift(s, b, +data.n); say(r, +data.n === 2 ? 'Day and night.' : 'One shift.'); }
   else if (what === 'lay') { const r = flLay(s, b, +data.n); say(r, +data.n ? 'One barrel in ' + data.n + ' is laid down.' : 'Every barrel is shipped.'); }
   else if (what === 'aged') {
@@ -98396,7 +98591,7 @@ const QK = { row: 46, undo: 30000, last: 0 };
 function qkWhy(s, b) {
   const d = defOf(b), L = b.last;
   if (TUNE.quietOff || d.kind !== 'producer' || !d.jobs || b.open === false || b.wip || b.cs || b.build || !L || L.m !== s.month - 1 || !(L.n < -4)) return '';
-  const full = Math.round(d.rate || 0), made = Math.round(L.made || 0), sold = Math.round((L.wsN || 0) + (L.ship || 0) + (L.shop || 0)), unit = GOOD_UNIT[d.makes] || (GOODS[d.makes] ? GOODS[d.makes].name.toLowerCase() : 'loads');
+  const full = Math.round(d.rate || 0), made = Math.round(L.made || 0), sold = Math.round((L.wsN || 0) + (L.ship || 0) + (L.shop || 0)), unit = GOOD_UNIT[d.makes] || { bread: 'batches', meat: 'sides' }[d.makes] || (GOODS[d.makes] ? GOODS[d.makes].name.toLowerCase() : 'loads');
   let r = null, c = null, why;
   try { r = c4WorksRoot(s, b); } catch (e) { r = null; }
   try { c = closeNet(s, b); } catch (e) { c = null; }
@@ -98806,6 +99001,101 @@ function whyNow(s, id) {
       G.rows.push({ k: 'why', icon: d.icon, name: d.name, n: '', of: '', ok: false, nobar: true, keep: true, line: id === 'builders' ? 'Twice as fast, a tenth of each price back' : 'Brings ' + whyMoney(g), fix: calmToolFix(id) });
     }
     return G;
+  };
+}
+
+// ---- src/ui/balance_ui.js
+// A tap on a chip of the short card opens a few bars under it (sim/balance.js): the goods chip the island's balance of that good, the
+// workers chip who is free, the money chip what came in and went out. Closed until she taps, one at a time, the same tap shuts it.
+// Nothing is saved. Off: TUNE.balanceOff.
+if (TUNE.balanceOff === undefined) TUNE.balanceOff = false;
+const BALU = { id: 0, k: '' };
+function baluBars(rows, unit) {
+  const top = Math.max(1, ...rows.map((r) => Math.abs(r[1])));
+  return rows.map(([name, n, cls]) => '<div class="blr"><span>' + esc(name) + '</span><i><u class="' + (cls || '') + '" style="width:' + Math.max(n ? 3 : 0, Math.round(100 * Math.abs(n) / top)) + '%"></u></i><b>' + esc(unit ? unit(n) : String(n)) + '</b></div>').join('');
+}
+function baluHtml(s, b, k) {
+  const d = defOf(b), L = b.last || {};
+  let head = '', sub = '', rows = [], ok = true, unit = null;
+  if (k === 'good') {
+    const o = goodBalance(s, d.makes), v = goodVerdict(s, d.makes);
+    head = v.text; ok = v.ok; sub = o.name + ', whole island, last month';
+    rows = [['Made', o.made]];
+    if (o.want || o.homes) {
+      // (what they need only where they did not get it: one number less to read)
+      const lack = o.homes < o.want * 0.9;
+      if (lack) rows.push(['Homes need', o.want, 'out']);
+      rows.push([lack ? 'Homes got' : LOCAL_GOODS.includes(o.key) ? 'Homes ate' : 'Homes bought', o.homes, lack ? 'bad' : 'out']);
+    }
+    if (o.need) rows.push(['Works need', o.need, 'out']);
+    if (o.ship || (!o.want && !o.need)) rows.push(['Shipped', o.ship, 'out']);
+    if (o.stores) rows.push(['In stores now', o.stores, 'st']);
+  } else if (k === 'work') {
+    const free = Math.max(0, (s.jobs || 0) - ((s.workforce || 0) - (s.jobless || 0)));
+    ok = b.workers >= d.jobs; sub = 'Whole island, today';
+    head = s.jobless > 0 ? s.jobless + ' without work' : free > 0 ? free + ' jobs free: everybody works' : 'Everybody works';
+    rows = [['Can work', s.workforce || 0], ['Jobs', s.jobs || 0, 'out']];
+  } else if (k === 'money') {
+    unit = (n) => fmtSigned(n); sub = 'This building, last month';
+    const sold = Math.round((L.exports || 0) + (L.sales || 0) + (L.ws || 0) + (L.retail || 0)), pay = -Math.round((L.wages || 0) + (L.carters || 0)), up = -Math.round(L.upkeep || 0), buy = -Math.round((L.buys || 0) + (L.wb || 0) + (L.imports || 0)), n = Math.round(L.n || 0), rest = n - sold - pay - up - buy;
+    ok = n >= 0; head = fmtSigned(n) + ' a month';
+    rows = [['Sold', sold], ['Goods bought', buy, 'bad'], ['Wages, carts', pay, 'bad'], ['Upkeep', up, 'bad']].filter((r) => r[1]);
+    if (Math.abs(rest) >= 2) rows.push(['Other', rest, rest < 0 ? 'bad' : '']);
+  }
+  return '<div class="balu" id="balu"><p class="' + (ok ? 'ok' : 'no') + '">' + esc(head) + '</p><small>' + esc(sub) + '</small>' + baluBars(rows, unit) + '</div>';
+}
+{
+  const _h = calmCardHtml;
+  calmCardHtml = function () {
+    const h = _h.apply(this, arguments), s = APP.state, b = APP.ui.sel && s && bById(s, APP.ui.sel);
+    if (TUNE.balanceOff || !b || typeof h !== 'string' || defOf(b).kind !== 'producer' || !b.last || b.wip || b.cs) return h;
+    try {
+      const t = document.createElement('template');
+      t.innerHTML = h;
+      const cn = t.content.querySelector('.cn');
+      if (!cn) return h;
+      if (BALU.id !== b.id) { BALU.id = b.id; BALU.k = ''; }
+      let found = false;
+      for (const c of cn.querySelectorAll('.pcc')) {
+        const w = c.textContent, k = /workers?$/.test(w) ? 'work' : /a month$/.test(w) ? 'money' : /^\d+$/.test(w.trim()) ? 'good' : '';
+        if (!k) continue;
+        const q = document.createElement('button');
+        q.className = c.className + ' blc' + (BALU.k === k ? ' on' : ''); q.dataset.bal = k; q.innerHTML = c.innerHTML;
+        q.setAttribute('aria-expanded', String(BALU.k === k));
+        q.setAttribute('aria-label', w.trim() + (k === 'good' ? ' ' + GOODS[defOf(b).makes].name.toLowerCase() + ' made: the island’s balance' : k === 'work' ? ': work on the island' : ': what came in and went out'));
+        c.replaceWith(q);
+        if (BALU.k === k) found = true;
+      }
+      if (found) cn.insertAdjacentHTML('afterend', baluHtml(s, b, BALU.k));
+      return t.innerHTML;
+    } catch (e) { return h; }
+  };
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    if ($('baluCss')) return r;
+    const st = document.createElement('style');
+    st.id = 'baluCss';
+    st.textContent = `
+#calmCard .cn .blc { min-height: 40px; border-radius: 20px; padding: 0 11px 0 8px; font: inherit; font-weight: 800; color: var(--ink); cursor: pointer; position: relative; }
+#calmCard .cn .blc.neg { color: #97301f; } #calmCard .cn .blc.pos { color: #24623a; }
+#calmCard .cn .blc.on { box-shadow: inset 0 0 0 2.5px var(--ink); }
+#calmCard .balu { margin: 8px 0; padding: 9px 11px; border-radius: 12px; background: var(--paper2); }
+#calmCard .balu p { margin: 0; font-size: 15px; font-weight: 800; line-height: 1.25; } #calmCard .balu p.ok { color: #24623a; } #calmCard .balu p.no { color: #97301f; }
+#calmCard .balu > small { display: block; margin: 1px 0 5px; font-size: 12px; color: var(--ink2); }
+#calmCard .blr { display: flex; align-items: center; gap: 7px; min-height: 22px; font-size: 13px; } #calmCard .blr span { flex: 0 0 92px; } #calmCard .blr b { flex: 0 0 auto; min-width: 44px; text-align: right; }
+#calmCard .blr i { flex: 1; height: 10px; border-radius: 5px; background: rgba(58, 42, 31, .1); overflow: hidden; } #calmCard .blr u { display: block; height: 100%; border-radius: 5px; background: #4f8f4a; }
+#calmCard .blr u.out { background: #2e9a91; } #calmCard .blr u.bad { background: var(--coral); } #calmCard .blr u.st { background: #c99a5e; }
+`;
+    document.head.appendChild(st);
+    $('calmCard').addEventListener('click', (e) => {
+      const c = e.target.closest && e.target.closest('[data-bal]');
+      if (!c) return;
+      e.stopPropagation();
+      BALU.k = BALU.k === c.dataset.bal ? '' : c.dataset.bal;
+      CALMC.html = ''; calmCardSync(true);
+    });
+    return r;
   };
 }
 
