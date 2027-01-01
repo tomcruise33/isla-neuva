@@ -17207,7 +17207,7 @@ const VT = {
   part: 0.5,          // the price: the new building's less this share of the old one's (its walls are kept)
   tall: 6,            // the first tall home level
 };
-const VT_HOSP_REACH = 16;
+let VT_HOSP_REACH = 16;
 const VT_KINDS = ['church', 'school', 'clinic', 'market'];
 const VT_NEEDS = /^(transit|power|water|room|lv\d+|y\d{4})$/;
 if (typeof PURSE !== 'undefined') Object.assign(PURSE.months, { church: 2, lyceum: 3, covered: 1, store: 4 });
@@ -37676,7 +37676,7 @@ function folkWithout(s, need) {
 }
 // How many of the homes list a building of type t on lot (x, y) would reach.
 function folkReached(s, t, x, y, list, w, h) {
-  const d = BUILDINGS[t], f = { x, y, w: w || d.w, h: h || d.h }, R = bReach(d);
+  const d = BUILDINGS[t], f = { type: t, x, y, w: w || d.w, h: h || d.h }, R = bReach(d);
   const near = list.filter((o) => footDist(f, o) <= R);
   return needsRoad(d) && near.length ? near.filter((o) => roadJoined(s, f, o)) : near;
 }
@@ -38570,7 +38570,7 @@ function otState(s) { return s.ot || (s.ot = {}); }
 // ---------- the lane ----------
 function otLaneAt(s, i) { return !!(s.ot && s.ot.lane && s.ot.lane[i]); }
 function otLaneCount(s) { return s.ot && s.ot.lane ? Object.keys(s.ot.lane).length : 0; }
-function otWalks(b) { return b && (b.type === 'casita' || b.type === 'otcafe' || b.type === 'otinn' || ['church', 'school', 'clinic'].includes((BUILDINGS[b.type] || {}).gives)); }
+function otWalks(b) { return b && (b.type === 'casita' || b.type === 'otcafe' || b.type === 'otinn' || (!TUNE.sqMarketOff && (BUILDINGS[b.type] || {}).kind === 'market') || ['church', 'school', 'clinic'].includes((BUILDINGS[b.type] || {}).gives)); }
 // The lane tiles beside a footprint.
 function otBeside(s, b) {
   const out = [];
@@ -38845,7 +38845,7 @@ function otTrips(s) {
   const _fw = footWay;
   footWay = function (s, b) {
     if (!s.ot || !s.ot.lane || !b || !otWalks(b) || footBeside(s, b)) return _fw.apply(this, arguments);
-    const c = simCache(s), key = b.id + ':' + b.x + ',' + b.y;
+    const c = simCache(s), key = (b.id || b.w + 'x' + b.h) + ':' + b.x + ',' + b.y;
     if (!c.otw) c.otw = {};
     if (!(key in c.otw)) c.otw[key] = otWay(s, b);
     return c.otw[key] || _fw.apply(this, arguments);
@@ -39167,6 +39167,7 @@ const TP = {
   keep: 5,                    // tiles straight out of a gate kept free of homes that need no road
   near: 3, fresh: 0.5,        // terraces: the sea so many tiles nearer; a river plan: fresh water against the sea
   wall: 0.6,                  // how near a street's mark may come to a lot (sim/finegrid.js)
+  open: 2,                    // and how many a market leaves free
   square: 4,                  // square tiles a fountain, a statue or a bandstand may take
   grown: { reach: 3, max: 60 },
 };
@@ -39715,6 +39716,8 @@ function tpSquareAt(s, i) {
 // she has freed them (tpFree). A garden of a plan takes a garden, palms or a park, till she frees it too.
 const TP_KEEP = { church: 'Kept for the church', market: 'Kept for the market', residence: 'Kept for the Governor’s house', school: 'Kept for the school', clinic: 'Kept for the clinic' };
 function tpKeepKind(type) { const d = BUILDINGS[type]; return !d ? '' : d.gives === 'church' ? 'church' : d.kind === 'market' ? 'market' : type === 'residence' ? 'residence' : d.gives === 'school' || d.gives === 'clinic' ? d.gives : ''; }
+// (one market feeds the homes around it only: the old town's place waits for its own, wherever others stand)
+function tpInHeart(h, b) { const q = (h.lot || []).concat(h.sq); for (let y = b.y; y < b.y + b.h; y++) for (let x = b.x; x < b.x + b.w; x++) if (q.includes(tileIdx(x, y))) return true; return false; }
 function tpKept(s) {
   const h = tpOn() && s.ot && s.ot.plan ? tpHeart(s) : null, out = [];
   if (!h || h.free || !h.lots) return out;
@@ -39723,7 +39726,7 @@ function tpKept(s) {
   const occ = occMap(s);
   for (const k in TP_KEEP) {
     const q = h.lots[k];
-    if (!q || (k === 'residence' ? s.ot.seat !== undefined : s.b.some((b) => tpKeepKind(b.type) === k))) continue;
+    if (!q || (k === 'residence' ? s.ot.seat !== undefined : s.b.some((b) => tpKeepKind(b.type) === k && (k !== 'market' || TUNE.sqMarketOff || tpInHeart(h, b))))) continue;
     const T = [0, 1].flatMap((b) => [0, 1].map((a) => tileIdx(q[0] + a, q[1] + b)));
     if (!T.some((i) => occ[i] || s.road[i] || otLaneAt(s, i) || terrNoBuild(s.terrain[i]) || [SEA, BEACH, FOREST].includes(s.terrain[i]))) out.push({ k, x: q[0], y: q[1], T });
   }
@@ -39914,20 +39917,45 @@ function tpView(s, i) {
   return c.tpVw.get(i) || '';
 }
 
-// ---------- fountains on the square ----------
+// ---------- fountains and stalls on the square ----------
+// (tom, 1 Jan 2027: "but a market should go into the old town after all": a market sets up its stalls on the paving, the carts stop where the
+// lanes meet the street. Switch: TUNE.sqMarketOff)
+function tpSqKind(d) { return !!d && (d.kind === 'deco' || (d.kind === 'market' && !TUNE.sqMarketOff)); }
 // '' when the lane marks of square tiles T may give way to a decoration: the way round it stays, for everybody.
-function tpDecoWhy(s, T) {
+function tpDecoWhy(s, T, type) {
+  const stalls = (BUILDINGS[type] || {}).kind === 'market';
   for (const p of s.ot.plan) {
     const M = T.filter((i) => p.sq.includes(i));
     if (!M.length) continue;
     const taken = p.sq.filter((i) => !otLaneAt(s, i) && !s.road[i]).length;
-    if (taken + M.length > Math.min(TP.square, p.sq.length - 1)) return 'The square needs its open middle';
+    if (stalls ? taken + M.length > p.sq.length - TP.open : taken + M.length > Math.min(TP.square, p.sq.length - 1)) return 'The square needs its open middle';
+    if (stalls && p.race && !tpRaceNow(s, p, T).length) return 'The race runs over it';
     const S = new Set(M), N = new Set(p.ln.concat(p.sq).filter((i) => otLaneAt(s, i))), reach = (no) => { const d = new Map(); let cur = p.ring.concat(p.st).filter((i) => s.road[i]); for (let k = 1; k <= OT.far && cur.length; k++) { const next = []; for (const i of cur) for (const j of tpNb(i)) if (N.has(j) && !no.has(j) && !d.has(j)) { d.set(j, k); next.push(j); } cur = next; } return d; };
     const was = reach(new Set()), now = reach(S);
     for (const i of was.keys()) if (!S.has(i) && !now.has(i)) return 'The way round it would close';
     for (const i of M) for (const j of tpNb(i)) if (!S.has(j) && !p.sq.includes(j) && !s.road[j] && !otLaneAt(s, j) && !terrNoBuild(s.terrain[j]) && !tpNb(j).some((n) => s.road[n] || now.has(n))) return 'A house there would lose its door';
   }
   return '';
+}
+// The race's round with square tiles T taken too: past what stands on the square, over the plan's other ways; [] when it cannot close.
+function tpRaceNow(s, p, T) {
+  const no = new Set(p.sq.filter((i) => !otLaneAt(s, i) && !s.road[i]).concat(T || [])), W = new Set(p.ring.concat(p.st, p.ln, p.sq).filter((i) => !no.has(i)));
+  const R = p.race0 || p.race, n = R.length, lanes = new Set(p.ln.concat(p.sq));
+  if (!R.some((i) => no.has(i))) return R;
+  // (too tight right round the stalls: it leaves its old line a few tiles earlier and comes back later)
+  for (let g = 0; g <= 9; g++) {
+    const B = new Set(no); R.forEach((i, k) => { if (no.has(i)) for (let d = -g; d <= g; d++) B.add(R[(k + d + n) % n]); });
+    const r = tpRaceRound(R, B, W);
+    if (r.length >= 25 && r.filter((i) => lanes.has(i)).length >= 6 && r.every((i, k) => tpNb(i).includes(r[(k + 1) % r.length]))) return r;
+  }
+  return [];
+}
+function tpRaceSync(s) {
+  for (const p of s.ot.plan) {
+    if (!p.race || TUNE.sqMarketOff) continue;
+    const r = tpRaceNow(s, p), was = p.race0 || p.race;
+    if (r.length && r.join() !== was.join()) { p.race0 = was; p.race = r; } else if (p.race0) { p.race = p.race0; delete p.race0; }
+  }
 }
 // Square tiles and what stands on them: a mark gives way to a building and comes back after it.
 function tpSquareSync(s) {
@@ -39937,7 +39965,7 @@ function tpSquareSync(s) {
     if (!on) { on = new Set(); for (const b of s.b) for (let y = b.y; y < b.y + b.h; y++) for (let x = b.x; x < b.x + b.w; x++) on.add(tileIdx(x, y)); }
     if (on.has(i)) { if (otLaneAt(s, i)) { delete s.ot.lane[i]; ch = true; } } else if (!s.road[i] && !otLaneAt(s, i)) { (s.ot.lane || (s.ot.lane = {}))[i] = 1; ch = true; }
   }
-  if (ch) s.ver++;
+  if (ch) { tpRaceSync(s); s.ver++; }
 }
 function tpFoot(type, x, y) { const d = BUILDINGS[type], o = []; for (let v = y; v < y + d.h; v++) for (let u = x; u < x + d.w; u++) o.push(inMap(u, v) ? tileIdx(u, v) : -1); return o; }
 
@@ -39947,12 +39975,13 @@ function tpFoot(type, x, y) { const d = BUILDINGS[type], o = []; for (let v = y;
   canPlace = function (s, type, x, y, opts) {
     if (!s.ot || !s.ot.plan) return _cp.apply(this, arguments);
     const d = BUILDINGS[type];
-    // a decoration on the square
-    if (d && d.kind === 'deco' && s.ot.lane) {
+    // a decoration or a market on the square
+    if (tpSqKind(d) && s.ot.lane) {
       const T = tpFoot(type, x, y);
       if (T.some((i) => tpSquareAt(s, i) && otLaneAt(s, i))) {
         if (!T.every((i) => tpSquareAt(s, i) && otLaneAt(s, i))) return 'Whole on the square, or beside it';
-        const why = tpDecoWhy(s, T);
+        if (d.floors > 1 || type === 'store') return 'Too tall for the old square';
+        const why = tpDecoWhy(s, T, type);
         if (why) return why;
         const lane = s.ot.lane, ver = s.ver, c = s._c;
         s.ot.lane = Object.assign({}, lane); for (const i of T) delete s.ot.lane[i];
@@ -39965,6 +39994,9 @@ function tpFoot(type, x, y) { const d = BUILDINGS[type], o = []; for (let v = y;
     if (r === '' && d && tpOn() && tpHeart(s)) { const T = tpFoot(type, x, y); if (tpGatesOpen(s).some((g) => T.includes(g.out))) return 'Kept free for the gate'; }
     return r;
   };
+  // (a market hall may follow the stalls, a department store is too tall for the square)
+  const _vu = vtUpInfo;
+  vtUpInfo = function (s, b) { const r = _vu.apply(this, arguments); return r && r.to === 'store' && !r.why && !TUNE.sqMarketOff && s.ot && s.ot.plan && tpSquareAt(s, tileIdx(b.x, b.y)) ? Object.assign({}, r, { why: 'Too tall for the old square' }) : r; };
   const _fk = footKept;
   footKept = function (s) {
     const r = _fk.apply(this, arguments);
@@ -39975,7 +40007,7 @@ function tpFoot(type, x, y) { const d = BUILDINGS[type], o = []; for (let v = y;
   };
   const _pb = placeBuilding;
   placeBuilding = function (s, type) {
-    const sq = s.ot && s.ot.plan && BUILDINGS[type] && BUILDINGS[type].kind === 'deco', r = _pb.apply(this, arguments);
+    const sq = s.ot && s.ot.plan && tpSqKind(BUILDINGS[type]), r = _pb.apply(this, arguments);
     if (sq && r && r.ok) tpSquareSync(s);
     return r;
   };
@@ -45095,6 +45127,54 @@ function efNet(s, t) {
     if (!o || TUNE.eatFirstOff || typeof clOn !== 'function' || !clOn(s) || !BUILDINGS[o.t] || !LOCAL_GOODS.includes(goodNeed(BUILDINGS[o.t].makes)) || efMade(s, goodNeed(BUILDINGS[o.t].makes)) < efEaten(s, goodNeed(BUILDINGS[o.t].makes))) return o;
     const n = efNet(s, o.t);
     return n > 0 && o.cost / n <= EATF.pay ? o : null;
+  };
+}
+
+// ---- src/sim/servreach.js
+// A clinic and a school serve the town around them (1 Jan 2027). Tom, November 1923: the clinic built on the lot the old town plan keeps for it
+// "does not touch the homes at all": 76 of 224 people. Its reach was 10 tiles, the old town alone is up to 15 across, so the homes on
+// the far side were out of it on any lot inside. (One worker was enough to serve; the 1 of 6 was not the cause.)
+// 1. Reach by road: school and clinic 18 tiles (were 10), secondary school 20 (14), hospital 22 (16), chapel 14 (10), church 16 (12),
+//    cathedral 18 (15). Their room (400 people and up) is the limit now, as with the markets (sim/folk.js). A standing one serves at once.
+// 2. Hands, on an island of the closed circle: school, clinic and hospital stood last in the line for workers, by age. Now each gets the share of its
+//    places that the people it serves need (224 of 400 people: 4 of 6), from who is idle, else one by one from the largest goods maker.
+// Nothing is saved. Off: TUNE.servReachOff (then servReachApply()), TUNE.servHandsOff.
+const SREACH = { on: { school: 18, clinic: 18, lyceum: 20, chapel: 14, church: 16, cathedral: 18 }, hosp: 22, old: {}, oldHosp: VT_HOSP_REACH };
+for (const k in SREACH.on) SREACH.old[k] = BUILDINGS[k].reach;
+for (const k of ['servReachOff', 'servHandsOff']) if (TUNE[k] === undefined) TUNE[k] = false;
+function servReachApply() {
+  for (const k in SREACH.on) { const r = TUNE.servReachOff ? SREACH.old[k] : SREACH.on[k]; if (r === undefined) delete BUILDINGS[k].reach; else BUILDINGS[k].reach = r; }
+  VT_HOSP_REACH = TUNE.servReachOff ? SREACH.oldHosp : SREACH.hosp;
+}
+servReachApply();
+
+function shIs(b) { return b.open && !b.wip && !b.cs && /^(school|clinic|hospital)$/.test(defOf(b).gives || ''); }
+// The hands a school or clinic needs for the people it serves now.
+function shNeed(s, b) {
+  const d = defOf(b), n = vtLoads(s)[b.id] || 0;
+  return Math.max(1, Math.min(d.jobs, Math.ceil(d.jobs * n / (vtCap(b) || 400))));
+}
+function shFill(s) {
+  let P = null, nets = null;
+  for (const b of s.b) {
+    if (!shIs(b)) continue;
+    P = P || resPrefix(s); nets = nets || rideNets(s);
+    let room = Math.min(shNeed(s, b), Math.max(rideFoot(s, b, P), TUNE.rideOff ? 0 : rideHands(s, b, nets))) - b.workers;
+    while (room-- > 0) {
+      if (s.jobless > 0) { s.jobless--; b.workers++; continue; }
+      let from = null;
+      for (const o of s.b) { const d = defOf(o); if (d.kind === 'producer' && d.jobs && !foodBuilding(o) && o.open && o.workers > 1 && (!from || o.workers > from.workers)) from = o; }
+      if (!from) return;
+      from.workers--; b.workers++;
+    }
+  }
+}
+{
+  const _ja = jobsAssign;
+  jobsAssign = function (s) {
+    const r = _ja.apply(this, arguments);
+    if (!TUNE.servHandsOff && typeof clOn === 'function' && clOn(s)) shFill(s);
+    return r;
   };
 }
 
@@ -50653,12 +50733,14 @@ const ISO = (() => {
   ];
   function paintMarket(def) {
     const plaza = rrPts(0.06, 0.06, def.w - 0.06, def.h - 0.06, 0.3).map((p) => P(p[0], p[1]));
+    if (!def.onSq) {
     poly(plaza, '#ecdcb6');
     ctx.save(); pth(ctx, plaza); ctx.clip(); ctx.beginPath();
     for (let k = 0; k <= def.w; k += 0.25) { const a = P(k, 0), b = P(k, def.h); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
     for (let k = 0; k <= def.h; k += 0.25) { const a = P(0, k), b = P(def.w, k); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); }
     ctx.strokeStyle = 'rgba(176,148,100,.45)'; ctx.lineWidth = 0.7 * S; ctx.stroke(); ctx.restore();
     poly(plaza, null, '#bfa274', 1.2 * S);
+    }
     // the flamboyant tree in the back corner
     const tp = P(0.62, 0.62);
     { const e = P(0.62, 0.62); ell(e[0], e[1], 0.34 * hw, 0.34 * hh, '#d9c497'); }
@@ -54141,7 +54223,9 @@ const ISO = (() => {
     // A12: a harbor on its fenced 4 x 4 plot (an old one on its 2 x 2 lot as before)
     if (art === 'harbor' && def.w >= 4 && !(def.ships > 1)) { const lv = typeof hbLevel === 'function' ? Math.max(0, hbLevel(s, b)) : 0, sea = seaView(s, b, r); return sprite(R, 'hplot|' + lv + '|' + (sea ? sea.join(',') : '-') + '|' + vd.w, [foot[0], foot[1], 1.5, 1.5], H, () => paintHarborPlot(vd, lv, sea)); }
     if (art === 'harbor' && def.ships > 1) { const sea = seaView(s, b, r); return sprite(R, 'quay|' + b.type + '|' + (sea ? sea.join(',') : '-'), foot, H, () => paintQuay(vd, sea)); }
-    if (art === 'market') return sprite(R, 'market|' + (def.from ? b.type + (def.sf ? 'S' + def.sf : '') + '|' : '') + def.w, foot, H, () => paintMarket(vd));
+    // (stalls on an old town's square stand on its own slabs: sim/townplan.js)
+    const onSq = art === 'market' && !def.from && s.ot && s.ot.plan && inMap(b.x, b.y) && tpSquareAt(s, tileIdx(b.x, b.y)) ? 1 : 0;
+    if (art === 'market') return sprite(R, 'market|' + (onSq ? 'sq|' : '') + (def.from ? b.type + (def.sf ? 'S' + def.sf : '') + '|' : '') + def.w, foot, H, () => paintMarket(onSq ? Object.assign({}, vd, { onSq }) : vd));
     if (art === 'harbor') {
       // A9: a harbor with a longer pier or a second berth
       const lv = typeof hbLevel === 'function' ? hbLevel(s, b) : 0;
@@ -68316,7 +68400,7 @@ function reachPicture(s, b) {
   if (!def || !(def.kind === 'market' || def.kind === 'service' || def.kind === 'deco') || def.gives === 'light') return null;
   // A13: a building's own lot (turned or not); a ghost's lot as the Turn button left it
   const ft = b.w ? { w: b.w, h: b.h } : typeof turnArmF === 'function' ? turnFoot(b.type, turnArmF(b.type)) : def;
-  const R = bReach(def), foot = { x: b.x, y: b.y, w: ft.w, h: ft.h };
+  const R = bReach(def), foot = { id: b.id, type: b.type, x: b.x, y: b.y, w: ft.w, h: ft.h };
   const homes = [];
   for (const h of s.b) {
     if (h.type !== 'casita') continue;
@@ -98278,11 +98362,13 @@ function tpuArrowsOld(G) { const at = []; return G.filter((q) => { const x = q[0
     return _sn.apply(this, arguments);
   };
 }
+// A market or a decoration refused over the heart's square says why there too.
+function tpuOwnWhy(s, h, g) { if (!g.why || /money/i.test(g.why) || !tpSqKind(BUILDINGS[g.type])) return false; return tpFoot(g.type, g.x, g.y).some((i) => i >= 0 && (h.sq.includes(i) || h.ln.includes(i) || (h.lot || []).includes(i))); }
 function tpuDraw(R, s, view, ui) {
   const h = TPU.hand, heart = tpOn() ? tpHeart(s) : null;
   if ((!h && !heart) || !R.ctx || R.turn || R.fade || APP.titleOn) return;
   const lit = !h && heart && heart.lots ? heart.lots[TPU_LOT[ui.tool]] : null, cafe = !h && heart ? tpuCafe(s) : null, gates = !h && heart ? (ui.tool === 'road' ? tpGatesOpen(s) : TPU.gate >= 0 && ui.jsel === TPU.gate ? [tpGateAt(s, TPU.gate)].filter(Boolean) : []) : [];
-  const gh = !h && heart && ui.ghost && ui.ghost.type === ui.tool && /^(Kept f|A garden of)/.test(ui.ghost.why || '') ? ui.ghost : null, kept = !h && heart && BUILDINGS[ui.tool] ? tpKept(s).filter((q) => q.k !== tpKeepKind(ui.tool)) : [];
+  const gh = !h && heart && ui.ghost && ui.ghost.type === ui.tool && (/^(Kept f|A garden of)/.test(ui.ghost.why || '') || tpuOwnWhy(s, heart, ui.ghost)) ? ui.ghost : null, kept = !h && heart && BUILDINGS[ui.tool] ? tpKept(s).filter((q) => q.k !== tpKeepKind(ui.tool)) : [];
   if (!h && !lit && !cafe && !gates.length && !kept.length && !gh) return;
   const g = R.ctx, z = view.z, P = (x, y) => { const p = tileToScreen(R, view, x, y); return [p.x, p.y]; };
   const trace = (pts, shut) => {
@@ -98600,7 +98686,7 @@ function qkWhy(s, b) {
   else if (LOCAL_GOODS.includes(goodNeed(d.makes)) && sold < full * 0.85) why = 'Homes buy ' + sold + ' of the ' + full + ' ' + unit + ' it can make';
   else if (made < full * 0.7) why = 'It made ' + made + ' of the ' + full + ' ' + unit + ' it can';
   else why = 'Its wages cost more than it sells';
-  return why + '.' + (c && c.net < -4 ? ' Shut, it costs more.' : '');
+  return why + '.' + (c && c.net < -4 ? ' Keep it open: shut, it loses more.' : '');
 }
 {
   const _bc = calmBuildingCard;
@@ -99099,6 +99185,457 @@ function baluHtml(s, b, k) {
   };
 }
 
+// ---- src/ui/plain_ui.js
+// Plain words (1 Jan 2027, `nova/plain`). Tom, on the market's Growth part: "texts too complicated".
+// One rule for every text on a card, folds open or not:
+// - at most one short sentence of everyday words (12 words); no brackets, no chains of dots, no rule told unless she must decide;
+// - numbers stand as rows, "now → after"; what opens later says "From City"; red only for a real problem.
+// plSay(text) gives the plain text ('' = it says nothing she needs). Known texts have their words in PL.say; any other loses
+// its brackets and all but its first short sentence. tests/words.py lists whatever is still too long.
+// Looks only: nothing is saved, no rule changes. Off: TUNE.plainOff.
+if (TUNE.plainOff === undefined) TUNE.plainOff = false;
+const PL = { max: 12, say: [
+  // ---------- what a building does ----------
+  [/^Its graduates: every home pays (\d+) % more rent: (.*)$/, 'Graduates earn more. Rent: $2.'],
+  [/^Each faculty teaches /, ''],
+  [/^(Faculties|Stands|Buildings|Parts|Gardens): (\d+) \/ (\d+): .*$/, '$1: $2 of $3'],
+  [/^Match days: (\+\d+) happiness · .*: (\+\$[\d,]+)$/, 'Match days: happiness $1, visitors $2'],
+  [/^Each stand seats (\d+): .*$/, 'More stands bring more happiness and visitors.'],
+  [/^Its own guests fill (\d+) % .*$/, 'With an airfield, more guests come.'],
+  [/^Homes near a decoration are happier .*$/, 'Homes near it are happier.'],
+  [/^Sponsors: \$\d+ a home for each part on the air: (.*)$/, 'Sponsors pay $1.'],
+  [/^Its sponsors pay \$\d+ a month for every home .*$/, 'The more homes near it, the more sponsors pay.'],
+  [/^Its homes: (\d+) homes? within \d+ tiles pays? (\d+) % more rent: (.*)$/, '$1 homes near it pay more rent: $3'],
+  [/^Each garden makes the homes within .*$/, 'Build it near many homes.'],
+  [/^Open: [\d,]+ species; .*$/, ''],
+  [/^Open: ([\d,]+) works of art; .*$/, '$1 works of art on show.'],
+  [/^People walk up to (\d+) tiles to it and reach .*$/, 'People ride it to work and shops.'],
+  [/^(Another .*?) on the same ground: room for ([\d,]+) people, (\d+) more jobs, (\d+) months? of building\..*$/, '$1: room for $2 people, $3 more workers.'],
+  [/^Each part brings (\d+) passengers a month .*$/, 'Each berth brings $1 visitors a month.'],
+  [/^The island pays (\$[\d,]+) a month for it: .*?It pays its way from (\d+) (visitors|homes).*$/, 'Costs you $1 a month. It needs $2 $3 to pay.'],
+  [/^Every visitor to the island pays \$(\d+) .*$/, 'Each visitor pays $$$1 for each wing.'],
+  [/^Each part books (\d+) delegates a month\..*$/, 'Each hall brings $1 guests, if hotels have beds.'],
+  [/^Its men build twice as fast .*$/, 'Builds twice as fast and gives back a tenth of the price.'],
+  [/^Next door to the ([^:]+): it hands its (.+?) over at the fence, .*$/, 'Next to the $1, so no cart is needed.'],
+  [/^The (.+?) turns this (.+?) into an export: .*$/, (m, a, c) => 'The ' + (a === 'cigars' ? 'cigar factory' : a) + ' makes ' + c + ' worth more.'],
+  [/^The (.+?) turns the (.+?) into an export: ([\d.]+)× as much a worker.*$/, 'Earns $3 times more than the field alone.'],
+  [/^Why less than the (.+?) next door$/, 'The $1 next door earns more'],
+  [/^Main cause: its carts: .*$/, 'Main cause: its carts drive too far.'],
+  [/^Main cause: workers: .*$/, 'Main cause: too few workers.'],
+  [/^Main cause: it sold for less: .*$/, 'Main cause: it sold for less.'],
+  [/^Main cause: the markets\.$/, 'Main cause: the markets are full.'],
+  [/^Fix: none needed: .*$/, 'It will catch up by itself.'],
+  [/^Fix: a taker nearer(?:, or (.+?))?\.$/, 'Fix: a buyer nearer, or a paved road.'],
+  [/^(\d+ \/ \d+): .*$/, '$1'],
+  [/^\d+ students; its graduates .*$/, 'Its graduates earn more, so homes pay more rent.'],
+  [/^From (\d+) the airfield grows into an airport, .*$/, 'From $1 it can become an airport, part by part.'],
+  [/^With the palace the south-east shallows .*?: (\d+) tiles .*$/, 'The palace made new land by the sea.'],
+  [/^Main cause: its yard stood full .*$/, 'Main cause: its yard is full, nobody took the goods.'],
+  [/^The (.+?) next door earns (\$[\d,]+) less a month: .*$/, 'It takes goods from the $1 next door.'],
+  [/^The next ship is full: (\d+) loads? waits?.*$/, '$1 loads wait. A longer pier takes bigger ships.'],
+  [/^Two ships a month, each carrying up to (\d+) loads; .*$/, 'Two big ships a month, twice the settlers.'],
+  [/^Takes: fish .*$/, 'Takes fish, and spare fruit or meat.'],
+  [/^Lit: the ship pays (\d+) % more .*$/, 'The ship pays $1 % more for everything.'],
+  [/^Runs: clean water in every street: (\+\d+) happiness.*$/, 'Clean water: happiness $1, more settlers.'],
+  [/^Runs: electric light and motors: every workplace makes (\d+) % more, (\+\d+) happiness\.$/, 'Every workplace makes $1 % more. Happiness $2.'],
+  [/^Runs: a hospital for the island: (\+\d+) happiness.*$/, 'Happiness $1, and half as many people leave.'],
+  [/^Runs: a university: (\+\d+) happiness, .*?(\d+) % more rent.*$/, 'Happiness $1. Homes pay $2 % more rent.'],
+  [/^Runs: its first study begins; .*$/, 'Choose what it studies.'],
+  [/^Runs: its extra power .*$/, 'Choose who gets its extra power.'],
+  [/^Runs: a hotel in the clouds, .*$/, 'A hotel in the clouds, with room for an airship.'],
+  [/^Runs: (.*)$/, '$1'],
+  [/^Governor's mansion\. Its last stage .*?: (\$[\d,]+), (\+\d+) happiness for the island \(opens at (.+?)\)\.$/, 'Palace from $3: $1, happiness $2.'],
+  [/^Town services: (\$[\d,]+) a month .*$/, 'Police, lamps and water: $1 a month'],
+  [/^The square: beauty (\d+) · .*?At (\d+) it makes.*$/, 'Beauty of the square: $1 of $2. Build around it.'],
+  [/^No route signed: .*$/, 'No airline flies here yet. Choose one below.'],
+  [/^Flying boats from Key West .*$/, 'More people and happier homes bring more visitors.'],
+  [/^No track runs beside it: .*$/, 'It needs a railway along its long side.'],
+  [/^Keeping the roads within .*$/, 'It keeps nearby roads in repair.'],
+  [/^Keeps the (\d+) road tiles within .*?Now (\d+) of them (?:are|is) worn\.$/, '$2 of $1 road tiles near it are worn.'],
+  [/^Tourists come by the harbor’s passenger lines .*$/, 'Guests come by ship or plane. Sign a passenger line.'],
+  [/^Working\. Each steel takes .*$/, 'Each steel needs one iron ore and some coal.'],
+  [/^Loose goods sell at today’s price\. The yard packs .*$/, 'Goods packed in boxes sell for more.'],
+  [/^The (.+?) next door earns (\$[\d,]+) less a month: it gets .*$/, 'The $1 next door gets less. Build one more field.'],
+  [/^Two works within \d+ tiles that make different goods .*$/, 'Two different works near it earn a fifth more.'],
+  [/^Fame (\d+) %: .*$/, 'Fame $1 %. A tram stop and hotels near it help.'],
+  [/^A month: ([\d,]+) visitors at \$\d+, .*?Together (\$[\d,]+)\..*$/, '$1 visitors a month bring $2.'],
+  [/^It draws what the island’s works ship: .*?: (\$[\d,]+) a month now\..*$/, 'Exports sell for a tenth more: $1 a month.'],
+  [/^An office pays (\$[\d,]+) a month\..*$/, 'Each firm pays $1 a month.'],
+  [/^(\d+) guests a month at (\$\d+)\..*$/, '$1 guests a month, $2 each.'],
+  [/^Whoever drives to a workplace .* pays (\$\d+) a month\.$/, 'Drivers park here and pay $1 a month.'],
+  [/^Every riding family pays (\$\d+) a month\..*$/, 'Each family that rides pays $1 a month.'],
+  [/^On the air (\d+) hours a day: (\d+) homes in its signal, (.*?) a month.*$/, '$2 homes watch. Sponsors pay $3.'],
+  // ---------- what a reader without the game's words stumbled on ----------
+  [/^Built (\d+) · all by (\d+).*$/, 'Built $1 · paid back by $2'],
+  [/^Built (\d+) · not at today’s pace$/, 'Built $1 · not paid back yet'],
+  [/^(?:About )?0 % paid back$/, 'Not paid back yet'],
+  [/^Loses .*?Short of workers: .*$/, 'Too few workers. Build homes near it.'],
+  [/^Builders are paid (.+?) wages: .*×1\.(\d\d) .*$/, 'Builders cost $2 % more now.'],
+  [/^([\d,]+) a month pay \$1 each: (.*)$/, '$1 visitors a month: $2'],
+  [/^([\d,]+) a month spend (\$\d+) each: (.*)$/, '$1 visitors a month: $3'],
+  [/^(\d+) beds a month$/, '$1 beds'],
+  [/^(\d+) loads? loose · (\d+) tiles? too far$/, (m, a, n) => plural(+n, 'tile', 'tiles') + ' too far apart'],
+  [/^less than a box · .*$/, 'less than one box'],
+  [/^Fame 0 %, famous in (\d+) years .*$/, 'Not famous yet: about $1 years to go.'],
+  [/^\$1 a home for each part on the air$/, '$$1 a home for each studio'],
+  [/^Spare: other markets have room .*$/, 'Not needed: other markets have room'],
+  [/^(\d+) x (\d+) kept for its runway$/, 'Space is kept for a runway'],
+  [/^The butcher’s cart takes a long road and its yard is full\.?$/, 'The cart’s road is long. Pave or shorten it.'],
+  // ---------- what a home lacks, and what to do ----------
+  [/^Enough (.+?) is made and the market has room: .*$/, 'The carts are too slow. Pave their road to the market.'],
+  [/^The island makes \d+ (.+?) a month and .*?: build (.+?)\.?$/, 'Too little $1. Build $2.'],
+  [/^The island makes enough food, but no lot .*$/, 'No room for a grove near their market.'],
+  [/^Food waits in the yards.*?: a second market.*$/, 'Their market is too busy. Build a second one near.'],
+  [/^Food waits in the yards.*$/, 'Their market is too busy.'],
+  [/^The ship brings flour .*Build a harbor\.?$/, 'The ship brings flour. Build a harbor.'],
+  [/^A bakery needs flour: .*$/, 'The ship brings flour. Build a harbor.'],
+  [/^(?:Every harbor is shut|The bakeries get no flour while) .*$/, 'The harbor is shut. Open it to get flour.'],
+  [/^Build (.+?) beside the .+?: its .* wait in the yard\.?$/, 'Build $1.'],
+  [/^Build (.+?) near them: the best free lot .*$/, 'Build $1 near them.'],
+  [/^The (.+?) has no (.+?): build (.+?)\.?$/, 'The $1 has no $2. Build $3.'],
+  [/^Their market gets too little (.+?): build (.+?) near them\.?$/, 'Too little $1 comes. Build $2 near them.'],
+  [/^.+? is near, but no road joins them.*$/, 'No road joins them. Lay one.'],
+  [/^.+?, but no market reaches these homes: .*$/, 'No market is near them. Build one.'],
+  [/^The .+? (?:is|are) shut down: open .*$/, 'It is shut. Open it on its card.'],
+  [/^The .+? (?:has|have) no workers.*$/, 'It has no workers. Build more homes.'],
+  [/^The .+? cannot sell (?:its|their) .*$/, 'No market is on its road. Build one there.'],
+  [/^The .+? sends? .+? to the markets nearest .*$/, 'Their market gets little. Build one nearer the maker.'],
+  [/^No free lot reaches them, but the nearest (.+?) would .*$/, 'The nearest $1 would reach them if enlarged.'],
+  [/^No free lot is within .*nearer to (.+?)(?: \(.*)?\.?$/, 'No room for it here. Move the home nearer.'],
+  [/^No lot is free for an? (.+?) within .*?; a (.+?) reaches .*$/, 'No room for a $1. A $2 fits.'],
+  [/^No lot is free for an? (.+?) within .*$/, 'No room for a $1 near. A tram would help.'],
+  [/^The homes that want to move up need more (.+?) than .*$/, 'The island needs more $1.'],
+  [/^Lay a tram line with a stop within .*$/, 'Bring a tram stop or a station near them.'],
+  [/^The (.+?) in reach serves .*$/, 'The $1 is full. Enlarge it or build another.'],
+  [/^The land here is worth (\S+), it needs (\d+): .*$/, 'Land value $1, needs $2. A park or tram helps.'],
+  // ---------- goods and carts ----------
+  [/^Carts: /, ''],
+  [/^Its carts go to the .*? by the .*$/, ''],
+  [/^Next ship: (\d+) \/ (\d+) loads waiting .*$/, 'Next ship: $1 / $2 loads'],
+  [/^No food on the shelves: .*$/, 'No food here. Build a fruit grove or fishing hut.'],
+  [/^The (.+?) makes more (.+?) than the island eats: .*$/, 'Too much $2. More homes will eat it.'],
+  [/^(\d+) of (\d+) on the road \(.*$/, '$1 of $2 on the road'],
+  [/^Its carts take [\d.]+× longer than they could: .*?Fix: (.+?)(?: \(.*)?\.$/, (m, f) => (/taker/.test(f) ? 'Its road is long. Build a buyer nearer.' : 'Its road is slow. ' + calmCap(f).replace('Pave its road', 'Pave it') + '.')],
+  [/^Its carts take ([\d.]+)× longer than they could: .*$/, 'Its road is slow. Pave it.'],
+  [/^Its carts take the shortest way to the (.+?): (\d+) tiles?,.*$/, 'To the $1: $2 tiles'],
+  [/^Enough for: (?:about )?([\d,]+) (?:people|person).*$/, 'Feeds about $1 people'],
+  [/^(In the yard|Waiting at the harbor|On the markets’ shelves): (.+?) \(paid when .*$/, ''],
+  [/^Flour: by ship, .*?: (\$[\d,]+) last month$/, 'Flour by ship: $1 last month'],
+  [/^Flour: the ship .*$/, 'The ship brings the flour.'],
+  [/^Next: the (.+?), (.+?) \((\d+) loads\).*$/, 'Next ship: $2'],
+  [/^Makes a month: .*$/, ''],
+  // ---------- growing ----------
+  [/^\d+ months? of building; it works on meanwhile\..*$/, ''],
+  [/^Hands: .*?: (\d+) jobs? of its (\d+) would stand empty\..*$/, '$1 of its $2 jobs would stay empty. Build homes near.'],
+  [/^Hands: .*$/, ''],
+  [/^Land here (\d+): the .*$/, ''],
+  [/^(.+?): the island’s .*? use (\d+) a month at full work now, (\d+) after: build (.+?)(?: \(.*?\))? for the rest\.$/, (m, a, u, v, c) => 'Not enough ' + a.toLowerCase() + '. Build ' + c + '.'],
+  [/^(.+?): the island’s .* after\.$/, ''],
+  [/^Now: one ship a month, (\d+) loads .*$/, 'Now: $1 loads a month.'],
+  [/^Now: (.+?) ships a month, (\d+) loads .*$/, 'Now: $1 ships a month, $2 loads each.'],
+  [/^The (.+?) opens at (.+?); the steamship quay at .*$/, '$1: from $2'],
+  [/^The steamship quay: two .* (\d+) loads each.*$/, 'Now: 2 ships a month, $1 loads each.'],
+  [/^The steamship quay opens at (.+?) \(.*$/, 'Steamship quay: from $1'],
+  // ---------- money ----------
+  [/^(?:Earns|Loses) .*?Selling all .*? it would earn (\+\$[\d,]+): .*$/, 'If it sold everything: $1 a month'],
+  [/^Loses .*?most of its \d+ homes also reach the market .*$/, 'Another market is too near. They share the same homes.'],
+  [/^Loses .*?Short of (.+?): .*$/, (m, a) => (a === 'workers' ? 'Too few workers. Build homes near it.' : 'Too little ' + a + '. Build more of it nearer.')],
+  [/^Loses .*?Shut: it pays half .*$/, ''],
+  [/^(?:Earns|Loses) \S+ a month: .*$/, ''],
+  [/^its payday line in .*$/, ''],
+  [/^Built (\d+)\. Cost (?:about )?(\$[\d,]+)\. It serves .*$/, 'Built $1 for $2.'],
+  [/^Built (\d+)\. Cost (?:about )?(\$[\d,]+), earned (\S+) after wages\..*$/, 'Built $1 for $2. Earned $3 since.'],
+  [/^Built (\d+)\. Cost (?:about )?(\$[\d,]+)\. Its people paid (\S+) .*$/, 'Built $1 for $2. Its people paid $3 since.'],
+  [/^.*Dear earns more a sale, but homes buy less .*$/, 'High prices earn more, but homes buy less.'],
+  [/^Last month it paid (\$[\d,]+) \(.*?\): (\$[\d,]+) at the markets .*?, (\$[\d,]+) rent.*$/, 'Last month: food $2, rent $3.'],
+  [/^Sent (\$[\d,]+) of the island’s goods to sea last month\..*$/, 'Goods sold by ship last month: $1'],
+  [/^You sell to friends only\..*$/, 'You sell to friends only. Others pay more, but it is risky.'],
+  // ---------- work ----------
+  [/^(Low|High|Normal|Fair|Mid|Middle) · \$.*$/, ''],
+  [/^Strike risk: none.*$/, 'No risk of a strike.'],
+  [/^Strike risk: ([^:(]+).*$/, 'Strike risk: $1'],
+  [/^(\$\d+) a worker a month · as .*$/, '$1 a worker a month'],
+  [/^More hands would stand idle: .*$/, 'More workers would not help: its yard is full.'],
+  [/^Shelf prices now: .*$/, ''],
+  // ---------- homes, people, who it serves ----------
+  [/^No lot is free for a (.+?) within .*?the dotted tram line .*?(\$[\d,]+)\.$/, 'No room for a $1 near. Build the dotted tram line.'],
+  [/^No car here: .*$/, 'No car here yet.'],
+  [/^The (.+?) family has a car, but no road joins .*$/, 'They have a car, but no road to work.'],
+  [/^They need (\$\d+) \(.*$/, 'They need $1 for clothes, school and the doctor.'],
+  [/^([\d,]+) people in reach · room for ([\d,]+)(?: · full.*)?$/, '$1 people, room for $2'],
+  [/^Apartment houses and taller need room .*$/, 'Too full for tall houses. Build another one.'],
+  [/^Homes within (\d+) tiles in a straight line have a park\..*$/, 'Homes within $1 tiles enjoy it.'],
+  [/^Traffic noise: (\d+) dB from (.+?) \(quiet enough.*$/, 'Street noise: quiet enough'],
+  [/^Traffic noise: (\d+) dB from (.+?) \(.*$/, 'Too noisy: many carts pass here.'],
+  [/^Next boat: up to (\d+) settlers.*$/, 'Next boat: up to $1 people. They need free homes.'],
+  [/^.*wait here in tents: no free home\..*$/, 'Families wait here in tents. Build homes for them.'],
+  [/^(\d+) accidents? last year .*$/, 'Accidents in this street last year: $1'],
+  [/^Too much noise from (.+?), \d+ carts .*$/, 'Too noisy: many carts pass here.'],
+  [/^Traffic noise: .*$/, 'Too noisy: many carts pass here.'],
+  [/^No homes in reach: .*$/, 'No homes near it.'],
+  [/^The (.+?) makes more (.+?) than the island uses: .*?save (\$[\d,]+) a month\.$/, 'Too much $2. Closing it saves $3 a month.'],
+  [/^The (.+?) family has a car, but .+? walks to .*$/, 'They have a car, but walk to work: it is near.'],
+  [/^(\d+) workers? comes? by the workers' cart: .*?(\$\d+) a month\.$/, '$1 workers ride here by cart: $2 a month.'],
+  [/^Nothing grows: .*$/, 'Nothing grows. It needs water and power.'],
+  [/^Nobody can get to it yet: .*$/, 'Nobody can get here. Build a tram or bus stop.'],
+] };
+function plOn() { return !TUNE.plainOff && !TUNE.quietOff && pcOn(); }
+function plWords(t) { return t.split(/\s+/).filter((w) => /[A-Za-z]/.test(w)).length; }
+function plSay(t) {
+  for (const [re, to] of PL.say) if (re.test(t)) { t = t.replace(re, to); break; }
+  if (!t) return '';
+  const u = t.replace(/\s*\([^()]*\)/g, '').replace(/\s+([.,;:])/g, '$1').trim();
+  if (u) t = u;
+  if (plWords(t) > PL.max) { const p = t.split(/(?<=[.!?]) (?=[A-Z“0-9])/); if (p.length > 1 && plWords(p[0]) <= PL.max) t = p[0]; }
+  return t;
+}
+
+// ---------- what it can grow into: a name, when, and rows "now → after" ----------
+function plWhen(q) {
+  const m = /^Opens at (.+?)(?: \(.*)?$/.exec(q.why || '');
+  if (m) return ['From ' + m[1], ''];
+  if (!q.why || /^Not enough money/.test(q.why)) return [money$(q.price), ''];
+  if (/free land/.test(q.why)) return ['Needs free land beside it', 'n'];
+  return [plSay(q.why), ''];
+}
+function plGrow(q, rows) {
+  const w = plWhen(q);
+  return '<div class="plg"><div class="plt"><b>' + esc(q.name) + '</b><span class="' + w[1] + '">' + esc(w[0]) + '</span></div>' + rows.map((r) => '<div class="plr">' + iconSvg(r[0]) + '<span>' + esc(r[1]) + '</span><em>' + (r[2] === '' ? '' : esc(r[2]) + '<i>→</i>') + '<b>' + esc(r[3]) + '</b></em></div>').join('') + '</div>';
+}
+function plGrowRows(s, b) {
+  if (WORKS_LV[b.type]) {
+    const q = typeof wkOn === 'function' && wkOn() && !b.wup ? wkUpInfo(s, b) : null;
+    if (!q) return '';
+    const unit = GOOD_UNIT[q.d0.makes] || GOODS[q.d0.makes].name.toLowerCase(), R = [['barrel', calmCap(unit) + ' a month', q.now.rate, q.next.rate]];
+    if (q.g) R.push(['barrel', 'Needs ' + GOODS[q.g].name.toLowerCase(), q.now.use, q.next.use]);
+    R.push(['worker', 'Workers', q.now.jobs, q.next.jobs], ['coin', 'Wages and upkeep', money$(q.now.wages + q.now.upkeep), money$(q.next.wages + q.next.upkeep)], ['clock', 'Months to build', '', q.months]);
+    return plGrow(q, R);
+  }
+  const q = vtOn() && !b.vup ? vtUpInfo(s, b) : null;
+  if (!q || !q.gives || !q.months) return '';
+  const R = [];
+  for (const g of q.gives) {
+    const m = /^(?:[^:]+: )?(.*?)([$\d][\d,]*)(.*?) \(now ([$\d][\d,]*)\)$/.exec(g);
+    if (!m) continue;
+    const w = (m[1] + m[3]).trim(), k = /people/.test(w) ? ['people', 'Serves people'] : /reach/.test(w) ? ['land', 'Reach in tiles'] : /job/.test(w) ? ['worker', 'Workers'] : /upkeep/.test(w) ? ['coin', 'Upkeep a month'] : ['tower', calmCap(w)];
+    R.push([k[0], k[1], m[4], m[2]]);
+  }
+  if (!R.length) return '';
+  R.push(['clock', 'Months to build', '', q.months]);
+  return plGrow(q, R);
+}
+function plLandRows(s, b) {
+  const q = landLine(s, b), L = bNumber(s, b).land, cap = (t) => calmCap(String(t).replace(/^(the|a|an) /, ''));
+  const name = (l) => (/ in reach$/.test(l) ? 'Services near' : /residence’s square/.test(l) ? 'Governor’s square' : /noise/.test(l) ? 'Street noise' : /smoke/.test(l) ? 'Smoke' : cap(l).replace(/ \d+ tiles? away$/, ' near').replace(/\s*\([^)]*\)/g, ''));
+  const R = q.parts.slice(0, 4).filter((p) => p.v).map((p) => [name(p.label), (p.v > 0 ? '+' : '−') + Math.abs(p.v)]);
+  const o = [['Land value', String(q.v), 1]].concat(R);
+  if (L && Math.abs(L.d) >= 1) o.push(defOf(b).kind === 'home' ? ['Rent from it', (L.d >= 0 ? '+' : '−') + money$(Math.abs(L.d)) + ' a month', 1] : ['Upkeep from it', (L.d < 0 ? '+' : '−') + money$(Math.abs(L.d)) + ' a month', 1]);
+  return o.map((r) => '<div class="line' + (r[2] ? '' : ' pls') + '"><span>' + esc(r[0]) + '</span><span>' + esc(r[1]) + '</span></div>').join('');
+}
+
+// ---------- the card, said plainly ----------
+function plLeaf(e) { return [...e.childNodes].every((c) => c.nodeType === 3 || (/^(B|I|EM|SMALL|U|STRONG)$/.test(c.tagName || '') && !c.children.length)); }
+function plWalk(root) {
+  for (const e of [...root.children]) {
+    if (/^(svg|STYLE|H3|CANVAS|IMG|BUTTON|INPUT)$/i.test(e.tagName) || e.classList.contains('foot') || e.classList.contains('plg')) continue;
+    if (!plLeaf(e)) {
+      for (const c of [...e.childNodes]) if (c.nodeType === 3 && c.textContent.trim()) { const a = c.textContent.trim(), u = plSay(a); const P = u.split(' · ').filter(Boolean); if (P.length > 2) { const d = document.createElement('span'); d.className = 'plcs'; d.innerHTML = P.map((p) => '<span class="plc">' + esc(p) + '</span>').join(''); c.replaceWith(d); } else if (u !== a) c.textContent = u + ' '; }
+      plWalk(e);
+      continue;
+    }
+    const t = e.textContent.replace(/\s+/g, ' ').trim();
+    if (!t) continue;
+    if (/^\([^()]*\)$/.test(t)) { e.remove(); continue; }
+    const unit = /^(Made|Makes a month) \((.+)\)$/.exec(t);
+    const u = unit ? calmCap(unit[2]) + (unit[1] === 'Made' ? ' made' : ' a month') : plSay(t), parts = u.split(' · ');
+    if (!u) { if (/^(P|DIV)$/.test(e.tagName)) e.remove(); continue; }
+    if (parts.length > 2 && parts.every((p) => plWords(p) < 6)) { e.innerHTML = '<span class="plcs">' + parts.map((p) => '<span class="plc">' + esc(p) + '</span>').join('') + '</span>'; continue; }
+    if (u !== t) e.textContent = u;
+  }
+}
+function plCard(s, b, root) {
+  const st = bStatus(s, b);
+  for (const d of root.querySelectorAll('details.pcs, .pcone')) {
+    const k = d.dataset.s, B = d.querySelector('.pcb') || d;
+    // (nothing stands behind "Explain" any more: what is left is short enough to stand by itself)
+    for (const x of B.querySelectorAll('details.qkx')) {
+      const has = [...B.querySelectorAll('.line > span:first-child')].map((q) => q.textContent.trim());
+      for (const e of [...x.children]) if (e.tagName !== 'SUMMARY' && !has.some((a) => a && (e.textContent.trim().startsWith(a + ':') || (e.classList.contains('line') && e.firstElementChild && e.firstElementChild.textContent.trim() === a))) && !(e.tagName === 'TABLE')) x.before(e);
+      x.remove();
+    }
+    const g = [...B.children].find((e) => /^Can grow into/.test(e.textContent)) || B.querySelector('.hlv.wkup');
+    if (g) {
+      let h = '';
+      try { h = plGrowRows(s, b); } catch (e) { h = ''; }
+      if (h && g.tagName === 'P') g.outerHTML = h;
+      else if (h) {
+        const need = [...g.querySelectorAll('.hlvn')].map((e) => plSay(e.textContent.trim())).filter(Boolean), bt = g.querySelector('.btns');
+        g.innerHTML = h + need.map((t) => '<p class="note pn">' + esc(t) + '</p>').join('') + (bt ? bt.outerHTML : '');
+      }
+    }
+    const l = B.querySelector('.note.land');
+    if (l) try { l.outerHTML = plLandRows(s, b); } catch (e) { /* its words stay */ }
+    for (const e of B.querySelectorAll('.earn')) { const q = e.querySelector('.et'); if (q) q.textContent = ', ' + q.textContent.split(' · ')[0]; }
+  }
+  for (const e of root.querySelectorAll('button')) for (const c of [e, ...e.querySelectorAll('*')]) for (const q of c.childNodes) if (q.nodeType === 3 && /\([^()]*\)/.test(q.textContent)) q.textContent = q.textContent.replace(/\s*\([^()]*\)/g, '');
+  // (said already: the growth button's small line in the rows above it, the month's costs in the table beside them)
+  for (const e of root.querySelectorAll('.plg ~ .btns small')) e.remove();
+  for (const e of root.querySelectorAll('.pcs[data-s=money] p, .pcs[data-s=money] div')) if (/^wages \$[\d,]+ · upkeep \$[\d,]+$/.test(e.textContent.trim()) && e.parentNode.querySelector('table.ledger')) e.remove();
+  for (const e of root.querySelectorAll('.why2 table')) e.remove();
+  for (const e of root.querySelectorAll('.pcs[data-s=goods] .line')) if (/^In the yard/.test(e.textContent.trim()) && [...e.parentNode.children].some((q) => /^Yard/.test(q.textContent.trim()))) e.remove();
+  plWalk(root);
+  for (const d of root.querySelectorAll('details.pcs')) {
+    const k = d.dataset.s, B = d.querySelector('.pcb'), seen = new Set();
+    for (const e of [...B.querySelectorAll('.note, .hlvn')]) { const t = e.textContent.trim(); if (seen.has(t)) e.remove(); seen.add(t); }
+    // red only for what is wrong now
+    if (/^(grow|land|about)$/.test(k) || st.good) for (const e of B.querySelectorAll('.note:not(.good):not(.risk)')) if (!/^(Main cause|Too |Nobody|Nothing|Another market|Only |No road)/.test(e.textContent)) e.classList.add('pn');
+    if (!B.textContent.trim()) { d.remove(); continue; }
+    const em = d.querySelector('summary em');
+    if (em && k !== 'needs') em.className = k === 'about' ? '' : B.querySelector('.note:not(.good):not(.risk):not(.pn):not(.land):not(.trip):not(.route):not(.old), .plt .n') ? 'r' : B.querySelector('.note.risk, .note.trip') ? 'a' : '';
+  }
+}
+{
+  const _cf = cardFoot;
+  cardFoot = function () {
+    const out = _cf.apply(this, arguments), s = APP.state, b = APP.ui.sel && s && bById(s, APP.ui.sel);
+    if (!b || !plOn()) return out;
+    try { const t = document.createElement('template'); t.innerHTML = out; plCard(s, b, t.content); return t.innerHTML; } catch (e) { return out; }
+  };
+  const _bc = calmBuildingCard;
+  calmBuildingCard = function () {
+    const m = _bc.apply(this, arguments);
+    if (m && m.line && plOn()) m.line = plSay(m.line) || m.line;
+    return m;
+  };
+  const _hh = calmCardHtml;
+  calmCardHtml = function () {
+    const h = _hh.apply(this, arguments);
+    if (!h || !plOn()) return h;
+    try { const t = document.createElement('template'); t.innerHTML = h; for (const e of t.content.querySelectorAll('.cl, p, span, small')) if (!e.closest('button, .cn') && plLeaf(e)) { const a = e.textContent.trim(), u = plSay(a); if (u && u !== a) e.textContent = u; } return t.innerHTML; } catch (e) { return h; }
+  };
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    if ($('plCss')) return r;
+    const st = document.createElement('style');
+    st.id = 'plCss';
+    st.textContent = `
+#card .note.pn { background: none; border: 0; padding: 4px 0; color: var(--ink2); }
+#card .plt { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 4px; } #card .plt b { font-size: 17px; } #card .plt span { font-size: 14.5px; font-weight: 700; color: var(--ink2); text-align: right; } #card .plt .n { color: var(--red); }
+#card .plr { display: flex; align-items: center; gap: 9px; min-height: 32px; font-size: 14.5px; border-top: 1px solid rgba(58, 42, 31, .12); } #card .plr .ic { width: 19px; height: 19px; flex: none; fill: var(--teal2); } #card .plr > span { flex: 1; color: var(--ink2); }
+#card .plr em { font-style: normal; font-variant-numeric: tabular-nums; white-space: nowrap; } #card .plr i { font-style: normal; margin: 0 6px; color: var(--ink2); }
+body.calm #card .pcb .line:not(:has(button)) { display: flex; flex-flow: row nowrap; justify-content: space-between; align-items: baseline; gap: 12px; } body.calm #card .pcb .line:not(:has(button)) > span:last-child { flex: 0 1 auto; text-align: right; } body.calm #card .pcb .line:not(:has(button)) > span:first-child { flex: 1 1 auto; }
+#card .line.pls { font-size: 14px; color: var(--ink2); } #card .line.pls > span:first-child { padding-left: 12px; }
+.plcs { display: flex; flex-wrap: wrap; gap: 5px; } .plc { padding: 3px 9px; border-radius: 12px; background: var(--paper2); box-shadow: inset 0 0 0 1px rgba(58, 42, 31, .2); font-size: 14px; white-space: nowrap; }
+`;
+    document.head.appendChild(st);
+    return r;
+  };
+}
+
+// ---- src/ui/undo_ui.js
+// Undo stays (1 Jan 2027, `nova/plain`). Tom, wanting a fresh tram line back: "the undo is gone already".
+// It went after 9 seconds (roads, trams), 7 or 30 (buildings), or the moment she pressed Done. Now it stays until the next thing is
+// built, at most UL.months game months; after UL.big ms it shrinks to its arrow so that it is in nobody's way.
+// Late, it takes back only the thing itself and returns its price: what changed on the island since (other tiles, the tram's other
+// stops, small squares) stays as it is now. Things that keep a picture of much more than themselves (a town plan, a lane of
+// the old town) have a minute. Nothing is saved. Off: TUNE.undoShort.
+if (TUNE.undoShort === undefined) TUNE.undoShort = false;
+const UL = { months: 6, big: 20000, some: 60000, hard: 0, s: null, m: 0, timer: 0 };
+const UL_WHOLE = ['tpundo', 'tpseat', 'otlane'];
+const UL_PARTS = ['tram', 'rail', 'rbt', 'rp', 'sr', 'lanes'];
+function ulOn() { return !TUNE.undoShort && calmOn(); }
+function ulLong(u) { return !u || !UL_WHOLE.some((k) => u[k]); }
+function ulOld() { const s = APP.state; return UL.s !== s || !s || s.month >= UL.m + UL.months; }
+// What stood when it was laid, so that later changes can be told from it.
+function ulMark(u) {
+  const s = APP.state;
+  if (!u || u.after || !s) return;
+  u.after = {};
+  for (const k of UL_PARTS) u.after[k] = !s[k] ? null : Array.isArray(s[k]) ? s[k].slice() : Object.assign({}, s[k]);
+  u.after.rx = typeof rxSnap === 'function' ? rxSnap(s) : null;
+  if (u.tiles) u.tiles = u.tiles.map(([i, v]) => [i, v, s.road[i]]);
+}
+// now, with only the step from after back to before taken: a list or a map.
+function ulBack(before, after, now) {
+  if (Array.isArray(before || after || now || [])) {
+    const B = before || [], A = after || [], N = now || [];
+    if (A.join() === N.join()) return B;
+    const add = new Set(A.filter((i) => !B.includes(i)));
+    return N.filter((i) => !add.has(i)).concat(B.filter((i) => !A.includes(i) && !N.includes(i)));
+  }
+  const o = Object.assign({}, now), B = before || {}, A = after || {};
+  for (const k of new Set(Object.keys(B).concat(Object.keys(A)))) if (JSON.stringify(B[k]) !== JSON.stringify(A[k])) { if (B[k] === undefined) delete o[k]; else o[k] = B[k]; }
+  return o;
+}
+function ulDrop() {
+  if (!CALM.undo && !APP.ui.undo) return;
+  UL.hard++;
+  try { if (APP.ui.undo) { APP.ui.undo = null; roadUndoRender(); } if (CALM.undo) calmUndoSet(null); } finally { UL.hard--; }
+}
+{
+  const _rc = roadUndoClear;
+  roadUndoClear = function () {
+    const u = APP.ui.undo;
+    if (!ulOn() || UL.hard || !u || ulOld()) return _rc.apply(this, arguments);
+    if (ulLong(u)) return;
+    const left = UL.some - (performance.now() - u.t);
+    if (left <= 0) return _rc.apply(this, arguments);
+    clearTimeout(APP.undoTimer);
+    APP.undoTimer = setTimeout(() => roadUndoClear(), left);
+  };
+  const _rr = roadUndoRender;
+  roadUndoRender = function () { if (ulOn()) ulMark(APP.ui.undo); return _rr.apply(this, arguments); };
+  const _ru = roadUndo;
+  roadUndo = function () {
+    const s = APP.state, u = APP.ui.undo;
+    if (ulOn() && u && u.after && ulLong(u)) {
+      for (const k of UL_PARTS) if (u[k]) u[k] = ulBack(u[k], u.after[k], s[k]);
+        else if ((k === 'rp' || k === 'sr') && u[k] === null) { const o = ulBack(null, u.after[k] || {}, s[k] || {}); u[k] = Object.keys(o).length ? o : null; }
+      if (u.rx && u.after.rx) { const n = rxSnap(s), a = u.after.rx; u.rx = { mtr: ulBack(u.rx.mtr, a.mtr, n.mtr), el: ulBack(u.rx.el, a.el, n.el), gr: u.rx.gr === a.gr ? n.gr : u.rx.gr }; }
+      const occ = occMap(s);
+      u.tiles = (u.tiles || []).filter(([i, v, a]) => a === undefined || (s.road[i] === a && !(v && !a && occ[i])));
+    }
+    return _ru.apply(this, arguments);
+  };
+  const _us = calmUndoSet;
+  calmUndoSet = function (u) {
+    // (Done, another tool, the old clock: it stays; a road's own end is its own)
+    if (!u && ulOn() && !UL.hard && CALM.undo && !(CALM.undo.kind === 'road' && !APP.ui.undo) && !ulOld()) return;
+    const r = _us.apply(this, arguments), el = $('calmUndo');
+    clearTimeout(UL.timer);
+    if (el) el.classList.remove('late');
+    if (!ulOn() || !CALM.undo) return r;
+    clearTimeout(CALM.undoTimer);
+    UL.s = APP.state; UL.m = APP.state ? APP.state.month : 0;
+    if (el) UL.timer = setTimeout(() => { el.classList.add('late'); calmPlace(true); }, UL.big);
+    return r;
+  };
+  const _un = calmUndoRun;
+  calmUndoRun = function () { UL.hard++; try { return _un.apply(this, arguments); } finally { UL.hard--; } };
+  const _hu = hudUpdate;
+  hudUpdate = function () {
+    const r = _hu.apply(this, arguments), u = CALM.undo;
+    // (on a narrow screen it lies over the lots: while something is in her hand it waits out of sight)
+    const el = $('calmUndo'), hide = u && el.classList.contains('late') && innerWidth < 900 && APP.ui.tool !== 'look' ? 'hidden' : '';
+    if (el && el.style.visibility !== hide) el.style.visibility = hide;
+    if (u && ulOn() && (ulOld() || ((u.kind === 'b' || u.kind === 'moved') && !bById(APP.state, u.id)))) ulDrop();
+    return r;
+  };
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    if ($('ulCss')) return r;
+    const st = document.createElement('style');
+    st.id = 'ulCss';
+    st.textContent = 'body.calm #calmUndo.show.late { width: 46px; min-height: 46px; padding: 0; justify-content: center; opacity: .92; } body.calm #calmUndo.late > span { display: none; }';
+    document.head.appendChild(st);
+    const el = $('calmUndo');
+    if (el) { el.title = 'Undo'; el.setAttribute('aria-label', 'Undo'); }
+    return r;
+  };
+}
+
 // ---- src/ui/folk_ui.js
 // People and work on the calm screen (31 Dec 2026, sim/folk.js; docs/PEOPLE.md). Tom: "employment and unemployment are not
 // clear at all". The number of people was a number and nothing more; who works was shown only in Details.
@@ -99430,6 +99967,8 @@ function folkPop() {
   calmGhostTag = function (s, type) {
     const t = _gt.apply(this, arguments), g = APP.ui.ghost;
     if (!folkOn() || !folkGives(type) || !g || g.type !== type) return t;
+    // (a place that is refused reaches nobody: the reason, not "no homes here" in the middle of homes)
+    if (g.why && !/money/i.test(g.why)) return t.split(' · ')[0] + ' · not on this spot';
     try {
       const f = typeof turnArmF === 'function' ? turnFoot(type, turnArmF(type)) : BUILDINGS[type], c = simCache(s), k = type + g.x + ',' + g.y + ',' + f.w + '|' + s.month;
       if (!c.fkGh || c.fkGh.k !== k) c.fkGh = { k, v: folkGhost(s, type, g.x, g.y, f.w, f.h) };
@@ -102910,6 +103449,27 @@ function wduCss() {
     const r = _ai.apply(this, arguments);
     $('card').addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#cardWd')) wduOpen(APP.ui.sel); });
     return r;
+  };
+}
+
+// ---- src/ui/servreach_ui.js
+// A clinic's and a school's card (sim/servreach.js): it said "works at 17 %" though one worker serves everybody, and its first button was "Shut".
+// Now it says whom it serves, and Shut stands under More while homes have it. Off: TUNE.servReachOff.
+function srHas(s, b) { return !TUNE.servReachOff && shIs(b) && b.workers > 0 && (vtLoads(s)[b.id] || 0) > 0; }
+{
+  const _bs = bStatus;
+  bStatus = function (s, b) {
+    const r = _bs.apply(this, arguments);
+    if (!r || r.good || !/^Short of workers/.test(r.text || '') || !srHas(s, b)) return r;
+    return { text: 'Serves ' + vtLoads(s)[b.id].toLocaleString('en-US') + ' people with ' + b.workers + ' of ' + defOf(b).jobs + ' workers. That is enough to keep it running.', good: true };
+  };
+}
+{
+  const _bc = calmBuildingCard;
+  calmBuildingCard = function (s, b) {
+    const m = _bc.apply(this, arguments);
+    if (m && m.btns && srHas(s, b)) m.btns = m.btns.filter((x) => x && x.sel !== '#cardOpen');
+    return m;
   };
 }
 
