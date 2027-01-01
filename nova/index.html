@@ -17668,11 +17668,11 @@ function wkUpkeep(state, b, def) {
   if (typeof lvalOn === 'function' && lvalOn() && state.stage >= LANDV.fromStage) u *= landWorksK(landOf(state, b), def);
   return Math.round(u);
 }
-// Hands for its jobs: the people within walking reach (half of them can work, transport.js commuteCap), the island's
+// Hands for its jobs: the people within walking reach, or whom a road brings (sim/workride.js) (half of them can work, transport.js commuteCap), the island's
 // people without work. short: jobs that would stand empty at that many jobs.
 function wkHands(state, b, jobs) {
   let cap = jobs, people = jobs * 2;
-  try { const p = jobPeople(state, b); people = p.near + p.tram; cap = Math.ceil(people / 2); } catch (e) { cap = jobs; }
+  try { const p = jobPeople(state, b); people = p.near + p.tram; cap = Math.ceil(people / 2); if (!TUNE.rideOff) { const q = rideHands(state, b); if (q > cap) { cap = q; people = q * 2; } } } catch (e) { cap = jobs; }
   const free = Math.max(0, state.jobless || 0), can = Math.min(cap, (b.workers || 0) + free);
   return { cap, people, free, jobs, can, short: Math.max(0, jobs - can) };
 }
@@ -39134,23 +39134,81 @@ function tpLay(plan, x, y, r, f) {
 // ---------- the ground ----------
 // What each tile of the island can carry: way and lane: 0 free, 1 under forest, 2 a road of hers, 3 not at all; lot: 0, 1, 3.
 // (asked as if the forest were cleared; once for a state of the island)
+// The Governor's hut is in nobody's way (tom, 1 Jan 2027: "why is there only one plan to choose?": on a new island it stands in
+// the middle of the free ground): the first plan laid over it takes it along to its own place by the square, free, as tpSeat does.
+function tpHut(s) {
+  if (TUNE.tpHutOff || tpHeart(s) || (s.ot && s.ot.seat !== undefined) || (s.pal && !s.palace)) return null;
+  const b = s.b.find((o) => o.type === 'residence');
+  return b && !b.wip && !b.build && b.w === 2 && b.h === 2 ? b : null;
+}
+// Must the hut move for layout L?
+function tpHutIn(s, L) {
+  const b = tpHut(s), at = L.lots && L.lots.residence;
+  if (!b || !at || (b.x === at.x && b.y === at.y)) return null;
+  const T = new Set([0, 1].flatMap((a) => [0, 1].map((c) => tileIdx(b.x + a, b.y + c))));
+  for (const k in L.lots) for (const a of [0, 1]) for (const c of [0, 1]) if (T.has(tileIdx(L.lots[k].x + a, L.lots[k].y + c))) return b;
+  return [L.ring, L.st, L.ln, L.sq, L.free, L.garden].some((l) => l.some((i) => T.has(i))) ? b : null;
+}
+// Her own streets make way (tom, 1 Jan 2027, who had drawn a road round the middle "so that there will be room for the old town"):
+// where the plan's ring runs along a street of hers it uses it, and the pieces that would lie under houses, lanes or the square
+// are taken up, free, with the dead ends that leaves. Only where every building keeps its street and its way to the pier.
+// { off: [tile] } or { why }. Nothing of a bridge, a tram, a bus stop or a roundabout is touched (removeInfo names those).
+function tpTakeMay(s, i) { if (TUNE.tpTakeOff || otLaneAt(s, i) || s.terrain[i] === WATER || s.terrain[i] === SEA) return false; const had = 'rbt' in s, r = removeInfo(s, i % MAP_W, (i / MAP_W) | 0); if (!had) delete s.rbt; return !r.why && !r.b && r.road === i && r.bus === undefined && r.rbt === undefined; }
+function tpTake(s, L) {
+  const keep = new Set(L.ring.concat(L.st)), off = new Set(), put = (i) => { if (s.road[i] && !keep.has(i)) off.add(i); };
+  for (const l of [L.ln, L.sq, L.free, L.garden]) l.forEach(put);
+  for (const k in L.lots) for (const a of [0, 1]) for (const b of [0, 1]) put(tileIdx(L.lots[k].x + a, L.lots[k].y + b));
+  // (a tile or three of her road on lots only, as the one from the pier: it stays, and so many lots fewer)
+  const must = new Set(L.ln.concat(L.sq)); for (const k of ['residence']) if (L.lots[k]) for (const a of [0, 1]) for (const b of [0, 1]) must.add(tileIdx(L.lots[k].x + a, L.lots[k].y + b));
+  if (!off.size || (off.size <= TP.bend && ![...off].some((i) => must.has(i)))) return { off: [] };
+  const hut = tpHutIn(s, L), B = s.b.filter((b) => b !== hut), door = new Set(B.flatMap((b) => bEntrances(s, b))), isR = (i) => (s.road[i] || keep.has(i)) && !off.has(i);
+  // (the dead ends the cut leaves, back to the next crossing or the next door)
+  const q = [...off].flatMap(tpNb);
+  for (let n = 0; n < q.length; n++) { const i = q[n]; if (!isR(i) || keep.has(i) || door.has(i) || !tpTakeMay(s, i)) continue; if (tpNb(i).filter(isR).length <= 1) { off.add(i); q.push(...tpNb(i)); } }
+  const pier = s.b.find((b) => b.type === 'pier'), T = tpTown(s).on, reach = () => { const from = pier ? bEntrances(s, pier).filter(isR) : [], on = new Set(from), w = from.slice(); for (let n = 0; n < w.length; n++) for (const j of tpNb(w[n])) if (isR(j) && !on.has(j)) { on.add(j); w.push(j); } return on; };
+  let on = reach();
+  // (and the pieces that would now run beside the ring to no door: each one only if nothing else is cut off by it)
+  const by = new Set(), near = []; for (const i of keep) { const x = i % MAP_W, y = (i / MAP_W) | 0; for (let v = -2; v <= 2; v++) for (let u = -2; u <= 2; u++) if (inMap(x + u, y + v)) { const j = tileIdx(x + u, y + v); if (!by.has(j)) { by.add(j); if (isR(j) && !keep.has(j) && !door.has(j) && on.has(j)) near.push(j); } } }
+  if (near.length <= 60) for (const i of near.sort((a, b) => a - b)) {
+    if (off.has(i) || !tpTakeMay(s, i)) continue;
+    const arm = tpNb(i).filter(isR); off.add(i);
+    if (arm.length > 1) { const r = reach(); if (r.size < on.size - 1) { off.delete(i); continue; } on = r; } else on.delete(i);
+    for (let m = arm.slice(); m.length;) { const j = m.pop(); if (isR(j) && !keep.has(j) && !door.has(j) && by.has(j) && tpNb(j).filter(isR).length <= 1 && tpTakeMay(s, j)) { off.add(j); on.delete(j); m.push(...tpNb(j)); } }
+  }
+  for (const b of B) { const E = bEntrances(s, b); if (E.some((i) => T[i]) && !E.some((i) => on.has(i))) return { why: b.type === 'pier' ? 'The pier would lose its road' : 'A street of yours here serves ' + (defOf(b).kind === 'home' ? 'a home' : 'the ' + defOf(b).name.toLowerCase()) }; }
+  return { off: [...off] };
+}
+// The ground her streets go all round, with nothing but the Governor's hut on it: kept for an old town, by the look of it.
+function tpMiddle(s) {
+  const c = simCache(s); if (c.tpIn) return c.tpIn;
+  const out = new Uint8Array(s.road.length), q = [], occ = occMap(s), hut = tpHut(s);
+  for (let x = 0; x < MAP_W; x++) q.push(x, (MAP_H - 1) * MAP_W + x);
+  for (let y = 0; y < MAP_H; y++) q.push(y * MAP_W, y * MAP_W + MAP_W - 1);
+  for (const i of q) out[i] = 1;
+  for (let k = 0; k < q.length; k++) for (const j of tpNb(q[k])) if (!out[j] && !s.road[j]) { out[j] = 1; q.push(j); }
+  const inn = new Uint8Array(out.length); let n = 0;
+  for (let i = 0; i < inn.length; i++) if (!out[i] && !s.road[i] && (!occ[i] || (hut && occ[i] === hut.id))) { inn[i] = 1; n++; }
+  return (c.tpIn = n >= 40 ? inn : null);
+}
 function tpGround(s) {
   const c = simCache(s), key = s.stage + ':' + (s.world ? Object.keys(s.world.open || {}).length : 0);
   if (c.tpG && c.tpG.key === key) return c.tpG;
-  const n = MAP_W * MAP_H, way = new Uint8Array(n).fill(3), lane = new Uint8Array(n).fill(3), lot = new Uint8Array(n).fill(3), occ = occMap(s), T = s.terrain, clear = s.stage >= TUNE.clearStage;
+  const n = MAP_W * MAP_H, way = new Uint8Array(n).fill(3), lane = new Uint8Array(n).fill(3), lot = new Uint8Array(n).fill(3), hut = tpHut(s), T = s.terrain, clear = s.stage >= TUNE.clearStage, keepB = s.b, ver = s.ver, cache = s._c;
   const gate = new Set(); for (const g of tpGatesOpen(s)) gate.add(g.out);
   s.terrain = T.map((t) => (t === FOREST ? GRASS : t));
+  if (hut) { s.b = keepB.filter((b) => b !== hut); s.ver = -1 - ver; s._c = null; }
   try {
+    const occ = occMap(s);
     for (let i = 0; i < n; i++) {
       if (T[i] === SEA || !tileOpenAt(s, i)) continue;
       const x = i % MAP_W, y = (i / MAP_W) | 0, wood = T[i] === FOREST;
-      if (s.road[i]) { way[i] = 2; continue; }
+      if (s.road[i]) { way[i] = 2; if (!otLaneAt(s, i)) lane[i] = tpTakeMay(s, i) ? 2 : 4; if (lane[i] === 2) lot[i] = 2; continue; }
       if (occ[i] || (wood && !clear) || canRoad(s, x, y) !== '') continue;
       way[i] = wood ? 1 : 0;
       if (otTileWhy(s, x, y) === '') lane[i] = way[i];
       if (!terrNoBuild(T[i]) && T[i] !== BEACH && !gate.has(i)) lot[i] = way[i];
     }
-  } finally { s.terrain = T; }
+  } finally { s.terrain = T; if (hut) { s.b = keepB; s.ver = ver; s._c = cache; } }
   return (c.tpG = { key, way, lane, lot });
 }
 // The distance from fresh water, in tiles (99: none near).
@@ -39250,13 +39308,21 @@ function tpCheck(s, L) {
   if (tpList(s).length >= TP.max) return no('No room for one more old town');
   if (tpList(s).length && s.stage < TP.more) return no('A second plan opens at ' + STAGES[TP.more].name);
   if (L.out) return no('Off the island');
-  const G = tpGround(s), hard = [...L.st.filter((i) => G.way[i] === 3), ...L.ln.concat(L.sq).filter((i) => G.lane[i] === 3)], soft = L.ring.filter((i) => G.way[i] === 3);
+  const G = tpGround(s);
+  // (a lane on a street she has already: that piece stays a street)
+  const mine = L.ln.filter((i) => G.lane[i] === 2 || G.lane[i] === 4);
+  if (mine.length && mine.length <= TP.bend) { const M = new Set(mine); o.L = L = Object.assign({}, L, { ln: L.ln.filter((i) => !M.has(i)), st: L.st.concat(mine) }); }
+  const hard = [...L.st.filter((i) => G.way[i] === 3), ...L.ln.concat(L.sq).filter((i) => G.lane[i] >= 3)], soft = L.ring.filter((i) => G.way[i] === 3);
   if (hard.length) return no(tpBadWhy(s, hard[0]), hard.concat(soft));
   if (soft.length) { const B = tpBend(L, G, soft); if (!B) return no(tpBadWhy(s, soft[0]), soft); o.L = L = B; if (!tpWalk(L).all) return no('A lane would lose its street', soft); }
+  // her streets under it
+  const take = tpTake(s, L);
+  if (take.why) return no(take.why);
+  o.take = take.off;
   // the lots
   const seat = [], civ = [];
   for (const k in L.lots) for (const a of [0, 1]) for (const b of [0, 1]) { const i = tileIdx(L.lots[k].x + a, L.lots[k].y + b); (k === 'residence' ? seat : civ).push(i); }
-  const gone = seat.filter((i) => G.lot[i] === 3), less = L.free.filter((i) => G.lot[i] === 3), civless = civ.filter((i) => G.lot[i] === 3);
+  const gone = seat.filter((i) => G.lot[i] === 3), less = L.free.filter((i) => G.lot[i] === 3 || (G.lot[i] === 2 && !take.off.length)), civless = civ.filter((i) => G.lot[i] === 3 || (G.lot[i] === 2 && !take.off.length));
   if (gone.length) return no('No room for the Governor’s house here', gone);
   o.lost = less.length + Math.ceil(civless.length / 2);
   if (o.lost > Math.max(2, Math.round(TP.lost * L.free.length)) || (L.bent && L.bent.length > 2 * TP.bend)) return no('Too little free ground here', less.concat(civless));
@@ -39270,6 +39336,7 @@ function tpCheck(s, L) {
   o.joined = road.some((i) => T.on[i] || tpNb(i).some((j) => T.on[j]));
   if (!o.joined) o.tip = 'Lay a road to one of its gates';
   o.poor = s.money < o.cost;
+  o.hut = !!tpHutIn(s, L);
   return o;
 }
 function tpBadWhy(s, i) {
@@ -39296,38 +39363,44 @@ function tpFits(s, plan) {
   if (!plan || !tpOn() || s.stage < TP.stage || tpList(s).length >= TP.max || (tpList(s).length && s.stage < TP.more)) return null;
   const c = simCache(s), G = tpGround(s), C = c.tpFit && c.tpFit.G === G ? c.tpFit : (c.tpFit = { G, m: {} });
   if (plan.id in C.m) return C.m[plan.id];
-  const { way, lane, lot } = G, T = tpTown(s), SD = landSeaDist(s), FD = tpFresh(s), found = [], each = clearTileCost(s) / 1500;
+  const { way, lane, lot } = G, T = tpTown(s), SD = landSeaDist(s), FD = tpFresh(s), found = [], each = clearTileCost(s) / 1500, IN = tpMiddle(s);
   if (!C.box) { let x0 = MAP_W, y0 = MAP_H, x1 = -1, y1 = -1; for (let i = 0; i < way.length; i++) if (way[i] < 3) { const x = i % MAP_W, y = (i / MAP_W) | 0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } C.box = [x0, y0, x1, y1]; }
   const [x0, y0, x1, y1] = C.box, off = (l) => Int32Array.from(l, (t) => t[1] * MAP_W + t[0]);
   for (let q = 0; q < 8; q++) {
     const o = tpTurn(plan, q >> 1, q & 1), z = o.off || (o.off = {
       // (the far corners of the ring first: a place that fails, fails at once)
-      ring: off(o.ring.map((t, k) => [k * 7919 % o.ring.length, t]).sort((a, b) => a[0] - b[0]).map((a) => a[1])), st: off(o.st), ln: off(o.ln.concat(o.sq)), lot: off(o.lot),
+      ring: off(o.ring.map((t, k) => [k * 7919 % o.ring.length, t]).sort((a, b) => a[0] - b[0]).map((a) => a[1])), st: off(o.st), ln: off(o.ln), sq: off(o.sq), lot: off(o.lot),
       seat: off(o.lots.residence ? [[0, 0], [1, 0], [0, 1], [1, 1]].map((a) => [a[0] + o.lots.residence[0], a[1] + o.lots.residence[1]]) : []),
       gate: off(o.gates.map((g) => [g[0] + g[2], g[1] + g[3]])) });
     const most = Math.max(2, Math.round(TP.lost * o.lot.length));
     for (let y = Math.max(0, y0 - 1); y + o.h <= Math.min(MAP_H, y1 + 2); y++) next: for (let x = Math.max(0, x0 - 1); x + o.w <= Math.min(MAP_W, x1 + 2); x++) {
-      const at = y * MAP_W + x; let bend = 0, wood = 0, lost = 0, mine = 0;
-      for (const d of z.ring) { const w = way[at + d]; if (w === 3) { if (++bend > TP.bend) continue next; } else if (w === 1) wood++; else if (w === 2) mine++; }
-      for (const d of z.ln) { const w = lane[at + d]; if (w === 3) continue next; if (w) wood++; }
+      const at = y * MAP_W + x; let bend = 0, wood = 0, lost = 0, mine = 0, inn = 0;
+      for (const d of z.ring) { const w = way[at + d]; if (w === 3) { if (++bend > 2 * TP.bend) continue next; } else if (w === 1) wood++; else if (w === 2) mine++; }
+      let own = 0, lift = 0, cut = 0; for (const d of z.ln) { const w = lane[at + d]; if (w === 3 || (w === 4 && ++own > TP.bend)) continue next; if (w === 1) wood++; else if (w) lift++; }
+      for (const d of z.sq) { const w = lane[at + d]; if (w > 2) continue next; if (w === 1) wood++; else if (w) { lift++; cut = 1; } }
       for (const d of z.st) { const w = way[at + d]; if (w === 3) continue next; if (w === 1) wood++; }
-      for (const d of z.seat) if (lot[at + d] === 3) continue next;
-      for (const d of z.lot) { const w = lot[at + d]; if (w === 3) { if (++lost > most) continue next; } else if (w) wood++; }
+      for (const d of z.seat) { if (lot[at + d] === 3) continue next; if (lot[at + d] === 2) cut = 1; }
+      for (const d of z.lot) { const w = lot[at + d]; if (w === 3) { if (++lost > most + 2) continue next; } else if (w === 1) wood++; else if (w) lift++; if (IN && IN[at + d]) inn++; }
+      if (lift > 60) continue;
       let gate = 0, far = 99;
       for (let k = 0; k < z.gate.length; k++) { const g = o.gates[k]; if (!inMap(x + g[0] + g[2], y + g[1] + g[3])) continue; const d = T.far[at + z.gate[k]]; if (d < far) far = d; if (!d) gate++; }
       if (gate === 0 && mine) far = Math.min(far, 1);
       const M = tpLand(s, o, x, y, SD, FD);
       if (!tpWants(plan, M)) continue;
       const wish = tpWish(plan, M);
-      found.push({ x, y, q, land: M, wish, score: 4 * wish + (plan.land && plan.land.shore ? 6 * M.s : 0) + (gate ? 2 : 0) - Math.min(4, far * 0.12) - wood * each * 0.5 - lost * 0.12 - bend * 0.35 - mine * 0.02 });
+      found.push({ x, y, q, land: M, wish, score: 4 * wish + (plan.land && plan.land.shore ? 6 * M.s : 0) + (gate ? 2 : 0) - Math.min(4, far * 0.12) - wood * each * 0.5 - lost * 0.12 - bend * 0.35 - mine * (IN ? -0.03 : 0.02) - (lift ? (IN ? lift * 0.05 : (cut || lift > TP.bend ? 50 : 0) + lift * 0.3) : 0) + (IN ? 8 * inn / Math.max(1, z.lot.length) : 0) });
     }
   }
   found.sort((a, b) => b.score - a.score || a.q - b.q || a.y - b.y || a.x - b.x);
-  let best = null;
-  for (let k = 0; k < found.length && k < 24 && !best; k++) {
+  let best = null, second = null;
+  for (let k = 0; k < found.length && k < 60 && !best; k++) {
     const a = found[k], r = tpCheck(s, tpLay(plan, a.x, a.y, a.q >> 1, a.q & 1));
-    if (!r.why) best = Object.assign({}, r.L, { check: r, score: a.score, wish: a.wish, land: a.land });
+    if (r.why) continue;
+    // (without touching her streets before with, unless they go round the middle she kept)
+    const b = Object.assign({}, r.L, { check: r, score: a.score, wish: a.wish, land: a.land });
+    if (IN || !r.take.length) best = b; else if (!second) second = b;
   }
+  best = best || second;
   return (C.m[plan.id] = best);
 }
 // A plan that needs fresh water and finds no place: 'later' when it would stand once the closed land is open, 'none' on an
@@ -39348,6 +39421,25 @@ function tpLater(s, plan) {
   s._tpLt = { key, v };
   return v;
 }
+// A plan without a place: what would give it one. { stage } the land or the felling that stage brings, { more: 1 } the land
+// beyond, by charter; null when nothing of that helps (something of hers is in the way, or the coast is too narrow).
+function tpWhen(s, plan) {
+  plan = tpPlan(plan);
+  if (!plan || !tpOn() || tpList(s).length || tpFits(s, plan)) return null;
+  const key = s.ver + ':' + s.stage + ':' + (s.tver || 0), m = s._tpWn && s._tpWn.key === key ? s._tpWn.m : (s._tpWn = { key, m: {} }).m;
+  if (plan.id in m) return m[plan.id];
+  const st = s.stage, w = s.world, ver = s.ver, c = s._c;
+  let v = null;
+  try {
+    for (let k = st + 1; k < STAGES.length && !v; k++) { s.stage = k; s.ver = -1 - Math.abs(ver) - k / 64; s._c = null; if (tpFits(s, plan)) v = { stage: k }; }
+    if (!v && typeof WORLD !== 'undefined') {
+      const open = {}; for (const d of WORLD.districts) open[d.id] = 0;
+      s.stage = Math.max(st, CH.from); s.world = Object.assign({}, w, { open: Object.assign(open, w && w.open) }); s.ver = -1 - Math.abs(ver) - 0.5; s._c = null;
+      if (tpFits(s, plan)) v = { more: 1 };
+    }
+  } finally { s.stage = st; if (w === undefined) delete s.world; else s.world = w; s.ver = ver; s._c = c; }
+  return (m[plan.id] = v);
+}
 // The sheet: all plans with their best places, and the three this island asks for. The ground decides; among plans that fit it
 // alike, the island's own number (another island's architects bring other drawings).
 function tpShelf(s) {
@@ -39362,12 +39454,15 @@ function tpShelf(s) {
 // The island's ground before a plan, and back to it: for the one undo (before anything else is built).
 function tpSnap(s) {
   const c = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)));
-  return { road: s.road.slice(), terrain: s.terrain.slice(), money: s.money, ot: c(s.ot), rp: c(s.rp), sr: c(s.sr), rc: c(s.rc), log: s.log.length };
+  const g = s.b.find((b) => b.type === 'residence');
+  return { hut: g ? [g.x, g.y, c(s.seatAt), g.ox || 0, g.oy || 0] : null, road: s.road.slice(), terrain: s.terrain.slice(), money: s.money, ot: c(s.ot), rp: c(s.rp), sr: c(s.sr), rc: c(s.rc), log: s.log.length };
 }
 function tpBack(s, u) {
   s.road = u.road.slice(); s.terrain = u.terrain.slice(); s.money = u.money;
   for (const k of ['ot', 'rp', 'sr', 'rc']) if (u[k] === undefined) delete s[k]; else s[k] = JSON.parse(JSON.stringify(u[k]));
   if (s.log.length > u.log) s.log.length = u.log;
+  const g = u.hut && s.b.find((b) => b.type === 'residence');
+  if (g && (g.x !== u.hut[0] || g.y !== u.hut[1])) { g.x = u.hut[0]; g.y = u.hut[1]; fgSet(g, [u.hut[3], u.hut[4]]); if (u.hut[2] === undefined) delete s.seatAt; else s.seatAt = u.hut[2].slice(); }
   s.tver = (s.tver || 0) + 1; s.ver++;
 }
 // Lays the whole plan for its price, or nothing: { ok, why, cost, undo }.
@@ -39379,11 +39474,15 @@ function tpBuild(s, plan, L, start) {
   const P = start && tpMayStart(s, p) ? tpStart(s, p.L) : null;
   if (P) p.cost = P.cost;
   if (s.money < p.cost) return no('Not enough money (' + money$(p.cost) + ')');
-  const undo = tpSnap(s), keep = s.money, road = P ? P.road : p.L.ring.concat(p.L.st), lane = P ? P.lane : p.L.ln.concat(p.L.sq), tool = s._srOn, peg = s._fgPeg, first = !tpHeart(s);
+  const undo = tpSnap(s);
+  if (p.take.length) { for (const i of p.take) { s.road[i] = 0; for (const k of ['rp', 'sr', 'rc']) if (s[k]) delete s[k][i]; } s.ver++; }
+  const keep = s.money, road = P ? P.road : p.L.ring.concat(p.L.st), lane = P ? P.lane : p.L.ln.concat(p.L.sq), tool = s._srOn, peg = s._fgPeg, first = !tpHeart(s);
   L = p.L;
+  const hut = tpHutIn(s, L), from = hut && [hut.x, hut.y];
+  if (hut) { hut.x = L.lots.residence.x; hut.y = L.lots.residence.y; fgSet(hut, null); s.seatAt = [hut.x, hut.y]; s.ver++; }
   if (p.wood.length) { for (const i of p.wood) s.terrain[i] = GRASS; s.tver = (s.tver || 0) + 1; s.ver++; }
   s.money = 1e9; s._srOn = false; delete s._fgPeg;
-  const kind = tpRoadKind(s), old = new Set(road.filter((i) => s.road[i]));
+  const kind = tpRoadKind(s), old = new Set(p.take.length ? [] : road.filter((i) => s.road[i]));
   placeRoad(s, road, kind);
   s._tpStart = 1;
   const n = road.every((i) => s.road[i]) ? otLaneBuild(s, lane) : { built: 0, why: 'The street could not be laid' };
@@ -39407,6 +39506,7 @@ function tpBuild(s, plan, L, start) {
     if (L.race.length) D.race = L.race.slice();
   }
   (s.ot.plan || (s.ot.plan = [])).push(rec);
+  if (hut) { s.ot.seat = s.month; simEvent(s, { kind: 'moved', id: hut.id, from, cost: 0 }); }
   s.ver++;
   simLog(s, plan.name + ' is laid out: ' + plural(L.gates.length, 'gate') + ', ' + plural(p.houses, 'lot') + '.', [L.x + L.w / 2, L.y + L.h / 2]);
   simEvent(s, { kind: 'townplan', id: plan.id });
@@ -39815,8 +39915,8 @@ function tpStart(s, L) {
   if (!best) return null;
   return { road: L.ring.concat(L.st).filter((i) => best.T.has(i)), lane: L.ln.concat(L.sq).filter((i) => best.T.has(i)), cost: best.cost, homes: best.homes };
 }
-// May this plan begin with its first part: only in the Settlement, on ground that asks for no felling.
-function tpMayStart(s, chk) { return s.stage < OT.stage && !!chk && !chk.why && !!chk.wood && !chk.wood.length; }
+// May this plan begin with its first part: only in the Settlement, on ground that asks for no felling and no street of hers taken up.
+function tpMayStart(s, chk) { return s.stage < OT.stage && !!chk && !chk.why && !!chk.wood && !chk.wood.length && !(chk.take && chk.take.length); }
 // The rest of the streets: { p, road, lane, cost, bad: [tile], why } or null (the plan is whole).
 function tpRest(s) {
   const p = tpOn() && tpList(s).find((q) => q.todo);
@@ -44582,6 +44682,116 @@ if (typeof exportPays === 'function') {
     const q = _xp.apply(this, arguments), sp = q && q.rows ? clSpare(s) : '';
     if (!sp) return q;
     return Object.assign({}, q, { rows: q.rows.map((r) => (r.t === sp ? Object.assign({}, r, { spare: true, why: 'a ' + BUILDINGS[sp].name.toLowerCase() + ' of yours stands spare: use or shut it first' }) : r)) });
+  };
+}
+
+// ---- src/sim/workride.js
+// The workers' cart (1 Jan 2027). Tom, on v64: "7 without work" in the top bar and 0 of 12 at the rum distillery, whose card said
+// "build homes"; then: "I want an industrial zone and a zone for living". People walk TR.walkToWork tiles to work at most
+// (sim/transport.js commuteCap), so works in a place of their own stood empty beside idle people until the tram, decades later.
+// Now whoever finds no work within a walk rides to work by road: where a road joins homes and workplace, the free jobs fill at any
+// distance. Nothing to build and nothing to manage. Those who ride cost WRIDE.fare dollars a month each (a line at payday); who
+// comes on foot, by tram or by train costs nothing, so nearer homes, a tram and a railway keep their worth. The walkers are placed first,
+// exactly as before; the cart only takes people who would be idle. State: none, the riders are counted from the workers.
+// From 1925 the same thing is called the works' bus (the picture of the time only; the fare stays). Off: TUNE.rideOff.
+const WRIDE = { fare: 1, bus: 1925 };
+if (TUNE.rideOff === undefined) TUNE.rideOff = false;
+moneyKey('wcRide', { label: 'Workers\' carts' });
+
+function rideWord(s) { return yearOf(s) < WRIDE.bus ? 'the workers\' cart' : 'the works\' bus'; }
+function ridePlace(s, b) { const d = defOf(b); return !!d && !!d.jobs && b.open !== false && !b.wip && !b.cs; }
+// The hands who come on foot, by tram or by train (commuteCap's own number).
+function rideFoot(s, b, P) {
+  const d = defOf(b);
+  if ((s.rail || []).length && railField(d) && railTakes(s, b)) return d.jobs;
+  const p = jobPeople(s, b, P);
+  return Math.ceil((p.near + p.tram) / 2);
+}
+// How many people live where a road joins their home to the workplace. Homes are summed by the road pieces they touch.
+function rideNets(s) {
+  const m = new Map();
+  for (const h of s.b) if (h.type === 'casita' && h.res) { const n = bNets(s, h), k = n.join(); if (!n.length) continue; const o = m.get(k); if (o) o.p += h.res; else m.set(k, { n, p: h.res }); }
+  return [...m.values()];
+}
+function rideHands(s, b, nets) {
+  const mine = bNets(s, b);
+  return mine.length ? Math.ceil((nets || rideNets(s)).reduce((a, o) => a + (o.n.some((k) => mine.includes(k)) ? o.p : 0), 0) / 2) : 0;
+}
+// Of a workplace's workers, those who ride.
+function rideOf(s, b, P) { return TUNE.rideOff || !ridePlace(s, b) || !b.workers ? 0 : Math.max(0, b.workers - rideFoot(s, b, P)); }
+function rideAll(s) {
+  if (TUNE.rideOff || !popCount(s)) return 0;
+  const P = resPrefix(s);
+  return s.b.reduce((a, b) => a + (defOf(b).jobs && b.workers ? rideOf(s, b, P) : 0), 0);
+}
+// Free jobs nobody reaches: too far to walk and no road to the homes: { near, jobs }, or null.
+function rideCut(s, b) {
+  const d = b && defOf(b);
+  if (TUNE.rideOff || !d || !d.jobs || !ridePlace(s, b) || b.strike || (b.workers || 0) >= d.jobs || !(s.jobless > 0)) return null;
+  return b.workers >= Math.max(rideFoot(s, b), rideHands(s, b)) ? { jobs: d.jobs } : null;
+}
+function rideCutText(s, b) {
+  return rideCut(s, b) ? 'No road joins it to the homes. People walk ' + TR.walkToWork + ' tiles to work at most; by road they ride from anywhere. Draw a road to the town.' : '';
+}
+// The ship's works with nobody on the island making what it uses: the step to its field, in the shape of sim/thrift.js thChain.
+function rideStarved(s) {
+  let best = null;
+  for (const r of exportPays(s).rows) {
+    const d = r.src && BUILDINGS[r.src];
+    if (!d || !r.works || LOCAL_GOODS.includes(goodNeed(r.g)) || s.exp[r.g] === false || s.b.some((b) => b.type === r.src || defOf(b).makes === d.makes) || !c4Spot(s, r.src)) continue;
+    const b = s.b.find((o) => o.type === r.t && ridePlace(s, o));
+    if (!b) continue;
+    const gain = Math.round(0.7 * r.brings * r.workers);
+    if (!best || gain > best.gain) best = { k: 'first', gain, cost: d.cost, tool: r.src, label: toolLabel(r.src), chain: true, good: r.g, first: false, rest: d.cost, line: 'The ' + defOf(b).name.toLowerCase() + ' has no ' + GOODS[d.makes].name.toLowerCase() };
+  }
+  return best;
+}
+{
+  const _cc = commuteCap;
+  commuteCap = function (state) {
+    const r = _cc.apply(this, arguments);
+    if (TUNE.rideOff || !(state.jobless > 0)) return r;
+    const list = state.b.filter((b) => ridePlace(state, b) && b.workers < defOf(b).jobs)
+      .sort((a, b) => ((defOf(a).food ? 0 : 1) - (defOf(b).food ? 0 : 1)) || (a.id - b.id));
+    if (!list.length) return r;
+    const nets = rideNets(state);
+    // one pair of hands at a time to the workplace with the smallest share of its jobs filled (equal: food first, then the older), so
+    // a works and the field that feeds it fill together: eight hands went to the distillery and one to its cane
+    const q = list.map((b) => ({ b, d: defOf(b).jobs, cap: Math.min(defOf(b).jobs, rideHands(state, b, nets)) })).filter((o) => o.cap > o.b.workers);
+    while (state.jobless > 0 && q.length) {
+      let k = 0;
+      for (let i = 1; i < q.length; i++) if (q[i].b.workers / q[i].d < q[k].b.workers / q[k].d) k = i;
+      q[k].b.workers++; state.jobless--;
+      if (q[k].b.workers >= q[k].cap) q.splice(k, 1);
+    }
+    return r;
+  };
+  const _pr = paydayRun;
+  paydayRun = function (state) {
+    const r = _pr.apply(this, arguments), n = rideAll(state);
+    if (n) moneyLine(state, r, 'wcRide', -n * WRIDE.fare);
+    return r;
+  };
+  // A works of the ship's that stands for want of its field comes before any new chain, with or without idle hands: since its people ride
+  // to it nobody is idle, so the chain was no longer named, and the bank (sim/bankloan.js) lends only for a named one. An island in the red
+  // with a distillery and no cane (tom's, September 1911: minus $3,045) could then neither build the field nor borrow for it.
+  const _tc = thChain;
+  thChain = function (s) {
+    const o = _tc.apply(this, arguments);
+    if (TUNE.rideOff || TUNE.thriftOff || typeof clOn !== 'function' || !clOn(s) || !countHarbors(s)) return o;
+    const c = simCache(s), key = s.month + '|' + s.ver;
+    if (c.wrcK !== key) { c.wrcK = key; c.wrcV = rideStarved(s); }
+    return c.wrcV || o;
+  };
+  const _wr = c4WorksRoot;
+  c4WorksRoot = function (s, b) {
+    const r = _wr.apply(this, arguments);
+    return r && r.why === 'workers' && rideCut(s, b) ? Object.assign({}, r, { why: 'road', icon: 'road', line: 'No road to the homes', fix: { tool: 'road', cost: TUNE.roadCost } }) : r;
+  };
+  const g = GUIDE_PROBLEMS.find((o) => o.key === 'workers'), _ck = g && g.check;
+  if (g) g.check = function (s) {
+    const r = _ck.apply(this, arguments), b = r && r.act && bById(s, r.act.select), t = b ? rideCutText(s, b) : '';
+    return t ? { text: 'The ' + defOf(b).name.toLowerCase() + ' has no workers. ' + t, btn: 'Road', act: { tool: 'road', at: [b.x, b.y], select: b.id, roads: true } } : r;
   };
 }
 
@@ -51321,7 +51531,12 @@ const ISO = (() => {
       seg(P(x + (fx * 0.2 + sx * 0.1) * k, y + (fy * 0.2 + sy * 0.1) * k, 0.32 * k), P(ox2 + sx * 0.05 * k, oy2 + sy * 0.05 * k, 0.38 * k), '#6b4a33', 1.5 * S);
       seg(P(x + (fx * 0.2 - sx * 0.1) * k, y + (fy * 0.2 - sy * 0.1) * k, 0.32 * k), P(ox2 - sx * 0.05 * k, oy2 - sy * 0.05 * k, 0.38 * k), '#6b4a33', 1.5 * S);
       obox(x, y, fx, fy, 0.58 * k, 0.42 * k, 0.2 * k, 0.12 * k, '#a8784c');
-      if (good && n > 0) {
+      if (good === 'folk') {
+        // the workers' cart: its people stand on the bed
+        const up = P(0, 0, 0)[1] - P(0, 0, 0.3 * k)[1], s0 = S;
+        ctx.save(); ctx.translate(0, -up); S = s0 * 0.72;
+        try { for (const a of fx + fy > 0 ? [-0.17, 0, 0.16] : [0.16, 0, -0.17]) paintPerson(x + fx * a * k, y + fy * a * k, a < 0 ? 1 : a ? 8 : 5, 0, false); } finally { S = s0; ctx.restore(); }
+      } else if (good && n > 0) {
         const kind = goodKind(good), m = Math.min(3, n);
         const offs = m === 1 ? [0] : m === 2 ? [-0.12, 0.12] : [-0.16, 0, 0.16];
         const its = offs.map((o) => [x + fx * o * k, y + fy * o * k]).sort((a, b) => (a[0] + a[1]) - (b[0] + b[1]));
@@ -55240,6 +55455,13 @@ const ISO = (() => {
       let [x, y, dx, dy] = pathAt(f.path, u * (f.path.length - 1), f.mode === 'car' || f.mode === 'bike' ? rbtSetOf(s) : null, back);
       if (back) { dx = -dx; dy = -dy; }
       const fr = go ? (Math.floor(now / 190) + f.v) % 2 : 0;
+      if (f.mode === 'ride') {
+        const px = x - dy * 0.17, py = y + dx * 0.17, h = head8(dx, dy);
+        if (!onScr(px, py)) return;
+        out.push(f.bus ? { k: 'bus', id: 'wr' + f.work + ',' + f.home, x: px, y: py, hx: dx, hy: dy, fx: h[0], fy: h[1] } : { k: 'cart', id: 'wr' + f.work + ',' + f.home, x: px, y: py, hx: dx, hy: dy, fx: h[0], fy: h[1], good: 'folk', n: 3, look: '', fr, bob: 0 });
+        st.rides = (st.rides || 0) + 1; st.drawn++;
+        return;
+      }
       if (f.mode === 'car' || f.mode === 'bike') {
         const side = f.mode === 'car' ? 0.17 : 0.27, px = x - dy * side, py = y + dx * side;
         if (!onScr(px, py)) return;
@@ -66752,7 +66974,9 @@ function cardButtons(s, b) {
     const x = bNumber(s, b), save = x.wages + Math.round(upkeepOf(def) * (1 - TUNE.closedUpkeep));
     // Fix4: a building with an income of its own says the net, and under it what stops and what it stops earning
     // ("Shut down · −$798 a month / saves $552, loses $1,350": the hotel said "saves $553" while it earned $1,350)
-    const c = b.open ? closeNet(s, b) : null, cl2 = typeof clOn === 'function' && clOn(s) && c, net = c && c.inc > 0 ? (c.net < 0 ? '−' : '+') + money$(Math.abs(c.net)) + ' a month' : '';
+    // (nobody works there and it sold nothing: shutting it saves the half of its upkeep, whatever the closed circle says of wages:
+    // the empty distillery said "saves $0, its wages came back as rent")
+    const bare = b.open && !b.workers && !x.wages && !(b.last && b.last.wages), c = b.open ? closeNet(s, b) : null, cl2 = typeof clOn === 'function' && clOn(s) && c && !bare, net = c && c.inc > 0 ? (c.net < 0 ? '−' : '+') + money$(Math.abs(c.net)) + ' a month' : '';
     const sub = net ? 'saves ' + money$(c.save) + ', loses ' + money$(c.inc) : '';
     const say = net ? 'Shut down · ' + net + '<small>' + sub + '</small>' : 'Shut down · saves ' + money$(cl2 ? c.save : save) + ' a month' + (cl2 && c.save < save ? '<small>its wages came back as rent</small>' : '');
     if (b.open) h += '<div class="btns"><button class="shut' + (cf === 'shut' ? ' sure' : '') + '" id="cardOpen"' + (net ? ' aria-label="' + esc('Shut down: ' + net + ', ' + sub) + '"' : '') + '>' + (cf === 'shut' ? 'Tap again to shut it down' + (net ? ' · ' + net : '') : say) + '</button></div>';
@@ -67543,7 +67767,10 @@ function trCardHtml(s, b) {
   if (def.jobs && b.type !== 'airfield') {
     const p = jobPeople(s, b);
     if (p.tram > 0) h += '<p class="note good">' + esc(p.tram + ' people reach its jobs by tram (' + p.near + ' live within ' + TR.walkToWork + ' tiles).') + '</p>';
-    else if (Math.ceil(p.near / 2) < def.jobs && b.workers < def.jobs) h += '<p class="note">' + esc('Only ' + p.near + ' people live within ' + TR.walkToWork + ' tiles: workers do not walk farther. Build homes near it' + (s.stage >= TR.tramStage ? ', or a tram line from the town with a stop by it.' : '.')) + '</p>';
+    else if (TUNE.rideOff && Math.ceil(p.near / 2) < def.jobs && b.workers < def.jobs) h += '<p class="note">' + esc('Only ' + p.near + ' people live within ' + TR.walkToWork + ' tiles: workers do not walk farther. Build homes near it' + (s.stage >= TR.tramStage ? ', or a tram line from the town with a stop by it.' : '.')) + '</p>';
+    // (sim/workride.js: who lives farther rides)
+    const rd = rideOf(s, b);
+    if (rd) h += '<p class="note good">' + esc(plural(rd, 'worker comes', 'workers come') + ' by ' + rideWord(s) + ': more than ' + TR.walkToWork + ' tiles from home, ' + money$(rd * WRIDE.fare) + ' a month.' + (s.stage >= TR.tramStage ? ' A tram line would carry them for nothing.' : '')) + '</p>';
   }
   if (b.type === 'airfield') {
     const v = airVisitors(s);
@@ -70742,7 +70969,19 @@ function* commuteBuild(s, key, oldPaths) {
     if (plan.figs.length >= COMMUTE.maxFigures) break;
     yield 1;
     if (!bById(s, w.id)) continue;
-    let n = Math.max(1, Math.round(w.workers / K));
+    // (sim/workride.js: who lives beyond a walk rides: a cart, from 1925 a bus, for every dozen of them, six at most)
+    const rides = typeof rideOf === 'function' ? rideOf(s, w) : 0;
+    let n = w.workers > rides ? Math.max(1, Math.round((w.workers - rides) / K)) : 0;
+    if (rides) {
+      const far = homes.filter((h) => footDist(w, h) > reach && roadJoined(s, h, w)).sort((a, b2) => footDist(w, a) - footDist(w, b2) || a.id - b2.id), carts = Math.min(6, Math.ceil(rides / 12));
+      for (let c = 0; c < carts && far.length; c++) {
+        const h = far[Math.floor(c * far.length / carts)], path = pathOf(w, h);
+        if (!path) continue;
+        const r = dayHash(w.id * 31 + c, h.id), dur = Math.min(COMMUTE.maxMin, Math.max(8, (path.length - 1) / COMMUTE.bike));
+        plan.figs.push({ path, mode: 'ride', bus: year >= WRIDE.bus, dep: 385 + 12 * c + 20 * r, ret: 990 + 12 * c + 20 * r, dur, home: h.id, work: w.id, v: Math.floor(r * 4096) });
+        yield 1;
+      }
+    }
     const near = nearOf(w, reach);
     yield 1;
     let i = 0, tries = 0;
@@ -75056,7 +75295,7 @@ function wkCardHtml(s, b) {
   const notes = [];
   notes.push(plural(q.months, 'month', 'months') + ' of building; it works on meanwhile.' + (q.add ? ' It takes ' + plural(q.add, 'free tile', 'free tiles') + ' beside it (outlined on the map)' + (q.clear ? ', ' + money$(q.clear) + ' of it to clear forest' : '') + '.' : q.plot ? ' On the same lot.' : ''));
   const H = q.hands;
-  notes.push('Hands: ' + plural(H.people, 'person lives', 'people live') + ' within ' + TR.walkToWork + ' tiles (half of them can work here: ' + H.cap + ') and ' + plural(H.free, 'person is', 'people are') + ' without work' + (H.short ? ': ' + plural(H.short, 'job', 'jobs') + ' of its ' + q.next.jobs + ' would stand empty. Homes near it bring the hands.' : ': its ' + q.next.jobs + ' jobs would fill.'));
+  notes.push('Hands: ' + plural(H.people, 'person lives', 'people live') + (TUNE.rideOff ? ' within ' + TR.walkToWork + ' tiles' : ' near enough or ride by road') + ' (half of them can work here: ' + H.cap + ') and ' + plural(H.free, 'person is', 'people are') + ' without work' + (H.short ? ': ' + plural(H.short, 'job', 'jobs') + ' of its ' + q.next.jobs + ' would stand empty. Homes near it bring the hands.' : ': its ' + q.next.jobs + ' jobs would fill.'));
   const mk = (BUILDINGS[makerOf(q.g)] || { name: 'maker' }).name.toLowerCase();
   if (q.feed) notes.push(gn + ': the island’s ' + plural(q.feed.n, mk, wkPl(mk)) + ' made ' + q.feed.made + ' last month; its works use ' + q.feed.use + ' a month at full work now, ' + q.feed.useNext + ' after' + (q.feed.made < q.feed.useNext ? ': build ' + inputSource(q.g) + ' for the rest.' : '.'));
   else if (q.g === 'flour') notes.push('Flour: the ship brings it to the bakery (' + money$(GOODS.flour.cost) + ' a sack), ' + q.now.use + ' a month now, ' + q.next.use + ' after.');
@@ -97128,6 +97367,9 @@ function tpuClose() {
 function tpuNoWhy(s, plan) {
   const l = plan.land || {}, w = plan.size[0], h = plan.size[1];
   const a = TPU.shelf && TPU.shelf.all.find((q) => q.id === plan.id);
+  const when = tpWhen(s, plan);
+  if (when && when.stage) return 'Fits from ' + STAGES[when.stage].name + ' on, when more land opens';
+  if (when && !(a && a.later)) return 'Fits once you open the land beyond';
   return a && a.later ? 'Opens with the land by the river' : (l.river || 0) >= 0.5 ? 'Needs free ground along a river' : (l.coast || 0) >= 0.9 ? 'Needs a long stretch of free shore' : (l.hill || 0) >= 0.9 ? 'Needs a free hill' : 'Needs free ground, ' + w + ' by ' + h + ' tiles';
 }
 function tpuCard(s, id) {
@@ -97176,7 +97418,7 @@ function tpuHtml(s) {
   if (!best.length) out += '<p>' + esc(o ? 'The drawn plans need free ground, and your island has none large enough.' : 'No plan finds free ground here now. Clear some forest or take down what stands in the way.') + '</p>';
   else out += '<div class="tps">' + best.map((id) => tpuCard(s, id)).join('') + '</div>';
   if (TPU.all) out += '<div class="tps">' + rest.map((a) => tpuCard(s, a.id)).join('') + '</div>';
-  if (rest.length) out += '<div class="ft"><button data-tp="all">' + (TPU.all ? 'Fewer' : 'All plans') + '</button></div>';
+  if (rest.length) out += '<div class="ft"><button data-tp="all">' + (TPU.all ? 'Fewer' : 'All ' + TPU.shelf.all.length + ' plans · ' + TPU.shelf.all.filter((a) => a.L).length + ' fit now') + '</button></div>';
   return out;
 }
 function tpuRender() {
@@ -97312,7 +97554,7 @@ function tpuPanel() {
   const s = APP.state, h = TPU.hand, el = $('tphand');
   if (!h || !el) return;
   const p = tpPlan(h.id), c = h.chk || {}, full = h.old ? h.old.cost : c.cost, S = !h.old && tpMayStart(s, c) ? c.st || (c.st = tpStart(s, c.L)) : null, cost = S ? S.cost : full, bad = !h.old && !!c.why, poor = s.money < cost, model = p && /^after /.test(p.model || '') ? p.model.split(/[:;,]/)[0] : '';
-  const say = h.old ? tpuOldSay(h.old) : bad ? calmCap(c.why) : [plural(c.gates || 0, 'gate', 'gates'), plural(c.houses || 0, 'house lot', 'house lots')].join(' · ') + (c.wood && c.wood.length ? ' · clears some forest' : '') + tpuLostSay(s, c) + (c.tip ? '. ' + c.tip : '');
+  const say = h.old ? tpuOldSay(h.old) : bad ? calmCap(c.why) : [plural(c.gates || 0, 'gate', 'gates'), plural(c.houses || 0, 'house lot', 'house lots')].join(' · ') + (c.wood && c.wood.length ? ' · clears some forest' : '') + (c.hut ? ' · the Governor’s house moves to its square, free' : '') + (c.take && c.take.length ? ' · takes over your road here' : '') + tpuLostSay(s, c) + (c.tip ? '. ' + c.tip : '');
   const first = S ? '. First the teal streets with ' + plural(S.homes, 'lot', 'lots') + ', the rest later' : '';
   const left = bad || poor ? '' : tpuLeaves(s, cost);
   const go = (h.old ? 'Close them to carts' : 'Build here') + (bad ? '' : ' · ' + money$(cost));
@@ -97949,9 +98191,10 @@ function folkPopHtml(s) {
   const w = folkWork(s), mv = s.lastMoves || {}, rest = Math.max(0, w.pop - w.hands), home = folkHome(s, rest), n = (v) => Math.round(v).toLocaleString('en-US');
   const came = mv.inn !== undefined ? mv.inn : mv.came || 0, left = mv.out !== undefined ? mv.out : (mv.left || 0) + (mv.rentLeft || 0), boat = shipSettlers(s), pc = (v) => (w.pop ? (100 * v / w.pop).toFixed(1) : 0) + '%';
   const row = (cls, label, v, sub) => '<div class="line"><span><i class="fkd ' + cls + '"></i>' + esc(label) + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span><span>' + v + '</span></div>';
+  const rd = rideAll(s);
   let h = '<b>' + n(w.pop) + ' people</b><div class="fkbar" aria-hidden="true"><i class="w" style="width:' + pc(w.work) + '"></i><i class="s" style="width:' + pc(w.seek) + '"></i></div>';
-  h += row('w', 'At work', n(w.work)) + row('s', 'Without work', n(w.seek)) + row('r', 'Children and the old', n(rest - home)) + (home ? row('r', 'At home', n(home)) : '');
-  const far = w.open && w.far >= 4 ? 'too far from the homes: over ' + TR.walkToWork + ' tiles, no tram' : '';
+  h += row('w', 'At work', n(w.work), rd ? n(rd) + ' by ' + rideWord(s) + ' · ' + money$(rd * WRIDE.fare) + ' a month' : '') + row('s', 'Without work', n(w.seek)) + row('r', 'Children and the old', n(rest - home)) + (home ? row('r', 'At home', n(home)) : '');
+  const far = w.open && w.far >= 4 ? (TUNE.rideOff ? 'too far from the homes: over ' + TR.walkToWork + ' tiles, no tram' : 'no road joins them to the homes') : '';
   h += row('j', 'Free jobs', n(w.open), far);
   h += '<div class="fkm"><div class="line"><span>Last month</span><span>' + n(came) + ' came · ' + n(left) + ' left</span></div>' +
     '<div class="line"><span>The next boat</span><span>' + (foodStood(s) && s.happy < TUNE.happyArrive ? 'nobody' : 'up to ' + n(boat)) + '</span></div>' + welMarks(s) + '<p>' + esc(folkWhy(s)) + '</p></div>' + welHtml(s);
@@ -98224,6 +98467,20 @@ function folkPop() {
     const r = _pg.apply(this, arguments);
     if (spare(s, b)) for (const x of cb.querySelectorAll('button.up')) { x.classList.remove('up'); x.classList.add('fkcalm'); }
     return r;
+  };
+}
+
+// ---- src/ui/workride_ui.js
+// The workers' cart on the screen (sim/workride.js): a works that no road joins to the homes says so, in place of "build homes".
+// (The riders stand on the works' card, ui/transport_ui.js, and on the people card, ui/folk_ui.js; the cart drives in the morning
+// and back in the evening, ui/daytime.js.)
+{
+  const _bs = bStatus;
+  bStatus = function (s, b) {
+    const r = _bs.apply(this, arguments);
+    if (!r || r.good || !/^(No workers|Short of workers)/.test(r.text || '')) return r;
+    const t = rideCutText(s, b);
+    return t ? { text: t } : r;
   };
 }
 
