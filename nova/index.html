@@ -45171,6 +45171,61 @@ function efNet(s, t) {
   };
 }
 
+// ---- src/sim/variety.js
+// Fish and fruit (1 Jan 2027, `nova/whylead`). Tom: "what is the fishing hut there for when nobody recommends it, why would I build it".
+// Measured on 46 saved islands: it was never offered, and it is a weaker grove (10 baskets against 20, $1,500 against $1,200), because a
+// home counts baskets and does not care which. Now it has its own point, in one sentence: where the market sells both fish and fruit, homes
+// are happier, up to +4 points for the whole island, by the share of homes with such a market in reach (last month's sales; the scarcer of
+// the two at least VAR.part of what was sold). Only on islands of the closed circle (state.eco 2): an older island plays on to the dollar.
+// The coordinator's choice, not tom's: easy to turn off. State: state.fv = { n, s }: fish and fruit sold by market, this month and last.
+// Off: TUNE.varietyOff.
+if (TUNE.varietyOff === undefined) TUNE.varietyOff = false;
+const VAR = { happy: 4, part: 0.08 };
+function varOn(s) { return !TUNE.varietyOff && !!s && s.eco === 2; }
+// The share of homes that can buy both, 0 to 1.
+function varShare(s) {
+  const q = s.fv && s.fv.s;
+  if (!varOn(s) || !q) return 0;
+  const ok = new Set(Object.keys(q).filter((m) => Math.min(q[m][0], q[m][1]) >= (q[m][0] + q[m][1]) * VAR.part && q[m][0] && q[m][1]).map(Number));
+  if (!ok.size) return 0;
+  const H = homesOccupied(s), R = homeReach(s);
+  return H.length ? H.filter((h) => R[h.id] && R[h.id].markets.some((m) => ok.has(+m))).length / H.length : 0;
+}
+function varHappy(s) { return Math.round(VAR.happy * varShare(s)); }
+// What is missing at the markets, fish or grove ('' = nothing, or it was only just built and its first loads are on the way).
+function varLacks(s) {
+  if (!varOn(s) || !s.fv || !s.fv.s || !countType(s, 'market')) return '';
+  const L = (t) => s.b.filter((b) => b.type === t && !b.wip && !b.cs), f = L('fishing'), g = L('grove');
+  if (!f.length && !g.length) return '';
+  if (s.b.some((b) => (b.type === 'fishing' || b.type === 'grove') && (b.wip || b.cs || (b.built || 0) > s.month - 3 && f.length && g.length))) return '';
+  if (!f.length) return 'fishing';
+  if (!g.length) return 'grove';
+  return varShare(s) < 0.6 && f.length < countType(s, 'market') && f.every((b) => b.open && b.workers >= 3) ? 'fishing' : '';
+}
+{
+  const _mt = marketTick;
+  marketTick = function (state, m) {
+    if (!varOn(state) || !m.open || !m.workers) return _mt.apply(this, arguments);
+    const a = m.stock.fish || 0, c = m.stock.fruit || 0, r = _mt.apply(this, arguments), f = a - (m.stock.fish || 0), g = c - (m.stock.fruit || 0);
+    if (f > 1e-9 || g > 1e-9) {
+      const V = state.fv || (state.fv = { n: {}, s: null }), q = V.n[m.id] || (V.n[m.id] = [0, 0]);
+      q[0] += Math.max(0, f); q[1] += Math.max(0, g);
+    }
+    return r;
+  };
+  const _me = monthEnd;
+  monthEnd = function (state) {
+    if (varOn(state) && state.fv) { state.fv.s = state.fv.n; state.fv.n = {}; }
+    return _me.apply(this, arguments);
+  };
+  const _hc = happyCalc;
+  happyCalc = function (state) {
+    const r = _hc.apply(this, arguments), v = varOn(state) ? varHappy(state) : 0;
+    if (v) { r.parts.push({ label: 'Fish and fruit at the market', v }); r.value = Math.max(0, Math.min(100, r.value + v)); }
+    return r;
+  };
+}
+
 // ---- src/sim/servreach.js
 // A clinic and a school serve the town around them (1 Jan 2027). Tom, November 1923: the clinic built on the lot the old town plan keeps for it
 // "does not touch the homes at all": 76 of 224 people. Its reach was 10 tiles, the old town alone is up to 15 across, so the homes on
@@ -99054,7 +99109,7 @@ if (TUNE.allRed === undefined) TUNE.allRed = false;
 // A new building of any part: whyBuild(id, { wait: (s, F) => 'after ...' or '', now: (s, F) => 'sentence with a number.' or '' }).
 // Looks and words only: nothing is saved, no rule changes. Off: TUNE.whyOff.
 if (TUNE.whyOff === undefined) TUNE.whyOff = false;
-const WHYB = { wait: {}, now: {}, lead: ['builders', 'lighthouse', 'power', 'university', 'opera'], pay: 48 };
+const WHYB = { wait: {}, now: {}, lead: ['builders', 'lighthouse', 'power', 'university', 'opera'], pay: 48, good: { waterworks: '+5 happiness and more settlers', university: '+5 happiness', hospital: '+5 happiness, fewer people leave' } };
 function whyBuild(id, o) { if (o.wait) WHYB.wait[id] = o.wait; if (o.now) WHYB.now[id] = o.now; }
 function whyOn() { return !TUNE.whyOff && shelfOn(); }
 // Homes that lack this at their next level (and could reach that level in this stage).
@@ -99108,7 +99163,10 @@ function whyGain(s, id) {
   // a works waits for the field it lives from; on the first two stages every step of the chain stands in the row
   const RAW = { cigars: 'tobacco', sawmill: 'lumber', roastery: 'coffee', central: 'cane', butcher: 'cattle', steelworks: 'iron ore', armsworks: 'iron ore' };
   for (const t in RAW) whyBuild(t, { wait: (s, F) => { const u = BUILDINGS[t] && BUILDINGS[t].uses; return !u || Object.keys(u).every((g) => F.made[g]) ? '' : 'after ' + RAW[t]; } });
-  whyBuild('cannery', { wait: (s, F) => ((F.has.fishing || 0) >= 2 ? '' : 'after more fish') });
+  // (the two waited for each other: fish is a weaker grove until it goes into tins, so the cannery is the way in)
+  whyBuild('cannery', { now: (s) => { const n = s.b.filter((b) => b.type === 'fishing' && !b.wip).length; return n >= 2 ? '' : 'Tins sell far better than fish. It needs fishing huts.'; } });
+  // (fish and fruit together: sim/variety.js; with that switched off the hut is a weaker grove and waits for the cannery)
+  whyBuild('fishing', { wait: (s, F) => (varOn(s) || F.has.cannery || F.has.fishing || !F.has.grove ? '' : 'after a cannery'), now: (s) => (s.b.some((b) => b.type === 'cannery') ? 'Fish for the cannery: tins sell far better.' : varOn(s) ? 'Homes that buy both fish and fruit are happier, up to +' + VAR.happy + '.' : 'Feeds homes from the beach, where no grove fits.') });
 }
 function whyYet(s, id, F) {
   if (TUNE.whyOff || !WHYB.wait[id] || F.ask.has(id) || APP.ui.tool === id) return '';
@@ -99149,22 +99207,45 @@ function whyNow(s, id) {
   const _cr = calmRows;
   calmRows = function (s) {
     const G = _cr.apply(this, arguments);
-    if (TUNE.whyOff || !G || !G.rows || s !== APP.state || G.rows.length > 3 || s.money < 0 || c4Saving(s) || thNext(s)) return G;
+    if (TUNE.whyOff || !G || !G.rows || s !== APP.state || G.rows.length > 5 || G.rows.filter((q) => !q.ok).length > 3 || s.money < 0 || c4Saving(s) || thNext(s)) return G;
     const c = simCache(s), k = s.month + '|' + s.ver;
     if (c.whyLK !== k) {
       c.whyLK = k; c.whyL = null;
       let best = 0;
-      for (const id of WHYB.lead) {
+      // (fish beside the fruit, or fruit beside the fish: cheap, and it helps at once)
+      const v = varLacks(s);
+      if (v && s.money >= BUILDINGS[v].cost * 2 && (s.jobless || 0) >= BUILDINGS[v].jobs && !thHold(s, BUILDINGS[v].cost) && !shelfLacks(s, v)) c.whyL = { id: v, g: 0 };
+      else for (const id of WHYB.lead) {
         const d = BUILDINGS[id], g = d && d.stage <= s.stage && !(d.year > yearOf(s)) ? whyGain(s, id) : 0;
-        if (g < 20 || d.cost / g > WHYB.pay || s.money < d.cost * 2 || thHold(s, d.cost) || g / d.cost <= best || !c4Spot(s, id)) continue;
+        if (g < 20 || d.cost / g > WHYB.pay || s.money < d.cost * 2 || thHold(s, d.cost) || g / d.cost <= best || !c4Spot(s, id) || shelfLacks(s, id)) continue;
         best = g / d.cost; c.whyL = { id, g };
+      }
+    }
+    // (nothing pays and she is rich: what makes the island happier, if its month carries the wages and the upkeep)
+    if (c.whyLG !== k) {
+      c.whyLG = k;
+      const r = s.lastReceipt;
+      if (!c.whyL && r) for (const id in WHYB.good) {
+        const d = BUILDINGS[id];
+        if (!d || d.stage > s.stage || d.year > yearOf(s) || s.b.some((b) => b.type === id) || s.money < d.cost * 3 || r.result < ((d.upkeep || 0) + (d.jobs || 0) * 40) * 2 || (s.jobless || 0) < (d.jobs || 0) || thHold(s, d.cost) || !c4Spot(s, id) || shelfLacks(s, id)) continue;
+        c.whyL = { id, g: 0 }; break;
       }
     }
     if (c.whyL) {
       const { id, g } = c.whyL, d = BUILDINGS[id];
-      G.rows.push({ k: 'why', icon: d.icon, name: d.name, n: '', of: '', ok: false, nobar: true, keep: true, line: id === 'builders' ? 'Twice as fast, a tenth of each price back' : 'Brings ' + whyMoney(g), fix: calmToolFix(id) });
+      G.rows.push({ k: 'why', icon: d.icon, name: d.name, n: '', of: '', ok: false, nobar: true, keep: true, line: id === 'builders' ? 'Twice as fast, a tenth of each price back' : !g ? WHYB.good[id] || 'Fish and fruit: happier homes' : 'Brings ' + whyMoney(g), fix: calmToolFix(id) });
     }
     return G;
+  };
+}
+// The cards of the three it concerns say it too.
+{
+  const _ch = cardHtml;
+  cardHtml = function (s, b) {
+    const h = _ch.apply(this, arguments);
+    if (!b || !['fishing', 'grove', 'market'].includes(b.type) || !varOn(s)) return h;
+    const v = varHappy(s), x = '<div class="line"><span>Fish and fruit at the market</span><span>' + (v ? '+' + v + ' happiness' : 'not both yet') + '</span></div>', at = h.indexOf('<div class="btns">');
+    return at >= 0 ? h.slice(0, at) + x + h.slice(at) : h + x;
   };
 }
 
@@ -99386,6 +99467,7 @@ const PL = { max: 12, say: [
   [/^Lay a tram line with a stop within .*$/, 'Bring a tram stop or a station near them.'],
   [/^The (.+?) in reach serves .*$/, 'The $1 is full. Enlarge it or build another.'],
   [/^The land here is worth (\S+), it needs (\d+): .*$/, 'Land value $1, needs $2. A park or tram helps.'],
+  [/^By cart: (\d+) tiles? of road .*$/, 'To its works by cart: $1 tiles'],
   // ---------- goods and carts ----------
   [/^Carts: /, ''],
   [/^Its carts go to the .*? by the .*$/, ''],
