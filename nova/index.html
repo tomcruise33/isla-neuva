@@ -44894,6 +44894,60 @@ function pdWhy(s, b) {
   };
 }
 
+// ---- src/sim/eatfirst.js
+// The homes eat first (1 Jan 2027). Tom, June 1920, 160 people: "why does fruit have zero export?" "What pays to export" put fruit first with $78 a
+// worker while no basket left: carts serve the markets before the ship (economy.js consumerFind), and 160 people eat about 40 a month, all that
+// two groves bring. Played on a made island of 160: 2 groves ship 0, 3 ship 4, 4 ship 28. Now the row says what the homes eat, and a
+// worker's worth counts only what ONE MORE works would put on the ship. And "N without work" offers such a works only where that pays.
+// Read at the moment it is asked for; nothing is kept. Off: TUNE.eatFirstOff.
+const EATF = { busy: 0.85, pay: 24 };
+if (TUNE.eatFirstOff === undefined) TUNE.eatFirstOff = false;
+
+// What the homes want of a need a month, and what the island made for it last month.
+function efEaten(s, need) { return homesOccupied(s).reduce((t, h) => t + eatRate(h, need) * h.res / LEVELS[h.level].people, 0); }
+function efMade(s, need) { return s.b.reduce((t, b) => t + (defOf(b).kind === 'producer' && goodNeed(defOf(b).makes) === need && b.last && b.last.m === s.month - 1 ? b.last.made || 0 : 0), 0); }
+// { eat, made, next: what one more works of it would ship a month }, or null for a good the homes do not eat.
+function efOf(s, g) {
+  const need = goodNeed(g), d = BUILDINGS[xpMaker(g)];
+  if (TUNE.eatFirstOff || !d || !LOCAL_GOODS.includes(need)) return null;
+  const eat = Math.round(efEaten(s, need)), made = Math.round(efMade(s, need));
+  return { eat, made, next: Math.round(Math.max(0, Math.min(d.rate, made + d.rate * EATF.busy - eat))) };
+}
+function efText(s, r) {
+  const q = r.eats, d = BUILDINGS[r.t], u = GOOD_UNIT[r.g] || 'loads';
+  if (!q || q.eat < 1) return '';
+  const all = !q.made ? 'The homes eat first: ' + q.eat + ' ' + u + ' a month.' : q.made <= q.eat ? 'The homes eat all ' + q.made + ' ' + u + ' made.' : 'The homes eat first: ' + q.eat + ' of the ' + q.made + ' ' + u + ' made.';
+  return q.next >= d.rate ? (r.ship < q.made * 0.25 || !r.works ? all : '') : all + ' ' + (r.works ? 'One more ' : 'A ') + d.name.toLowerCase() + ' would ship ' + (q.next ? 'about ' + q.next + ' of its ' + Math.round(d.rate) : 'none') + '.';
+}
+// One more works of it, in dollars a month on an island of the closed circle: what it ships, less its upkeep and the part of its wages that leaves.
+function efNet(s, t) {
+  const d = BUILDINGS[t], q = efOf(s, d.makes);
+  return q ? Math.round(q.next * exportPrice(s, d.makes) * (countHarbors(s) && s.exp[d.makes] ? 1 : 0) - upkeepOf(d) - d.jobs * wageNow(s) * LEVERS.wages[s.lev.wages].mult * (1 - clBackOf(s))) : 0;
+}
+{
+  const _xp = exportPays;
+  exportPays = function (s) {
+    const r = _xp.apply(this, arguments);
+    let any = false;
+    for (const o of r.rows) {
+      o.eats = efOf(s, o.g);
+      if (!o.eats) continue;
+      any = true;
+      o.full = o.brings;
+      o.brings = Math.round(o.brings - (BUILDINGS[o.t].rate - o.eats.next) * o.price / o.workers);
+    }
+    if (any) r.rows.sort((a, b) => b.brings - a.brings);
+    return r;
+  };
+  const _jp = c4JobsPick;
+  c4JobsPick = function (s) {
+    const o = _jp.apply(this, arguments);
+    if (!o || TUNE.eatFirstOff || typeof clOn !== 'function' || !clOn(s) || !BUILDINGS[o.t] || !LOCAL_GOODS.includes(goodNeed(BUILDINGS[o.t].makes)) || efMade(s, goodNeed(BUILDINGS[o.t].makes)) < efEaten(s, goodNeed(BUILDINGS[o.t].makes))) return o;
+    const n = efNet(s, o.t);
+    return n > 0 && o.cost / n <= EATF.pay ? o : null;
+  };
+}
+
 // ---- src/sim/lives.js
 // The islanders as people (1 Jan 2027, `nova/lives`; docs/LIVES.md). Tomáš, 1 Jan (from Slovak): "it is very important to
 // have people"; "people with their own lives, work, opinions, family"; "but so that it fits into the whole game".
@@ -52138,6 +52192,17 @@ const ISO = (() => {
     for (let q = 0; q < v.length; q++) if (k[q] > 0.001 && v[q] > 0 && v[q] < 1.4) v[q] += (Math.max(0, v[q] - 0.4) * 1.4 - v[q]) * k[q];
     return (R.relT = relLimit({ N: B.N, M: B.M, v, wet: B.wet, tkey: key }));
   }
+  // The squares of a town plan lie level (render/oldtown_art.js otaSqLevel): before the lots and the streets look at the land,
+  // and once more when those are laid (relUpdate).
+  function relSquares(R, s, B) {
+    const L = OTSQ && !(typeof TUNE !== 'undefined' && TUNE.sqLevelOff) ? OTSQ(s).map((q) => ({ q, z: otaSqHeight(B, SLA, q) })).filter((o) => o.z !== null) : [];
+    if (!L.length) return B;
+    const key = (B.tkey || B.key) + '|sq' + L.map(({ q }) => q.poly.join() + '/' + q.doors.map((d) => d[1].map((v) => v.toFixed(2))).join()).join(';');
+    if (R.relS && R.relS.tkey === key) return R.relS;
+    const f = { N: B.N, M: B.M, v: Float32Array.from(B.v), wet: B.wet, tkey: key, sqs: L };
+    for (const o of L) otaSqLevel(f, SLA, o.q, o.z, 2.2);
+    return (R.relS = relLimit(f));
+  }
   // What ui/slope_ui.js needs of here: the land's field, and the pen of the frame.
   const SLA = { RES, PAD, at: relAt, paths: (f, z) => pathOf(contour(f, z)), course: relCourse };
   function slBase(R, b) { return R.rel && R.rel.base && !TOP ? R.rel.base.get(b.id) : null; }
@@ -52177,7 +52242,7 @@ const ISO = (() => {
     const slOn = typeof slopeOn === 'function' && typeof slLand === 'function' && slopeOn(), vk = bk + '|' + s.ver + '|' + s.b.length + (slOn ? 's' : '');
     if (R.relVer === vk && R.rel) { REL = R.rel; return; }
     R.relVer = vk;
-    const B = relTown(R, s, R.relB), pads = [];
+    const B = relSquares(R, s, relTown(R, s, R.relB)), pads = [];
     for (const b of s.b) { const h = relAt(B, fgX(b) + b.w / 2, fgY(b) + b.h / 2); if (h > 0.03 || (slOn && slopeFall((x, y) => relAt(B, x, y), fgX(b), fgY(b), b.w, b.h))) pads.push([fgX(b), fgY(b), b.w, b.h, h, b.id, slOn ? tuOf(s, b, 0) : null, slOn && slopeGrows(b.type)]); }
     const rl = typeof srNb === 'function' && !TUNE.earthOff ? relRoadLines(s, B) : null; let rh = 0;
     if (rl) for (const i of rl.near) { const q = rl.on.get(i).q; rh = (Math.imul(rh, 31) + i * 7 + (q ? srCode(q) : 1)) | 0; }
@@ -52205,12 +52270,14 @@ const ISO = (() => {
       f.bed = bed;
       const road = (k, x, y) => { const c = bed && bed.get(k); return c ? c[0] < RW1.half + 0.08 : isRoad(s, Math.floor(x), Math.floor(y)); };
       if (slSettle(s, f, slB, pads, SLA, road)) relLimit(f);
+      if (B.sqs) relSqAgain(f, B, pads, bed);
       f.slCut = slCuts(f, B, slB, pads, SLA); f.base = slFloors(f, slB, SLA);
       // (a road's bank stops at a house's floor)
       if (f.digN) for (const p of pads) slCells(f, SLA, p, 0, (k, q) => { if (q < -0.06) f.digN[k] = 0; });
     }
     // (round a town plan small cuttings grow over: render/oldtown_art.js)
     if (typeof otaCalmCuts === 'function') otaCalmCuts(s, f, SLA);
+    if (B.sqs) { if (!slOn) relSqAgain(f, B, pads, bed); otaSqWalls(f, SLA, f.sqs); }
     let mx = 0; for (let k = 0; k < f.v.length; k++) if (f.v[k] > mx) mx = f.v[k];
     f.max = mx; f.id = ++RELID;
     // only the chunks whose land changed are painted again
@@ -52223,6 +52290,12 @@ const ISO = (() => {
     } else { for (const c of R.chunks.values()) c.stale = true; R.groundDirty = true; }
     if (old) for (const c of old.shades) canvasFree(c);
     R.relKey = key; REL = R.rel = f; R.objKey = '';
+  }
+  function relSqAgain(f, B, pads, bed) {
+    const lot = new Uint8Array(f.v.length); for (const p of pads) slCells(f, SLA, p, 0.02, (k, q) => { if (q < 0.02) lot[k] = 1; });
+    const no = (k) => { const c = bed && bed.get(k); return lot[k] || (c && c[0] < RW1.half + 0.08); }, L = otaSqFit(f, SLA, B.sqs, no);
+    for (const o of L) otaSqLevel(f, SLA, o.q, o.z, 0.7, no);
+    f.sqs = L; relLimit(f);
   }
   // How far below its own edge a chunk's flat ground must be painted (CSS px): the highest lift that can reach into it.
   function relExt(R, B, ci, cj) {
@@ -52288,6 +52361,8 @@ const ISO = (() => {
     g.putImageData(id, 0, 0);
     // and the same light again in flat shapes with an edge, as the houses are shaded
     const neg = noisy(blurF({ N, M, v: L.map((x) => -x) }, 2, 2), 0.34, 0.6), pos = blurF({ N, M, v: L }, 1, 1);
+    // (no shade of a slope on a square's level floor)
+    for (const o of f.sq || []) otaSqCells(f, SLA, o.q, 0.1, (q) => { neg.v[q] = pos.v[q] = 0; });
     c.cel = [[pathOf(contour(neg, 0.22)), 'rgba(44,44,78,.20)'], [pathOf(contour(neg, 0.62)), 'rgba(40,34,70,.24)'], [pathOf(contour(pos, 0.5)), 'rgba(255,240,186,.20)']];
     return (f.shades[r] = c);
   }
@@ -59692,7 +59767,7 @@ const ISO = (() => {
   // ground, a closed row of houses that reach forward to them, low garden walls where nothing stands. A house that
   // reaches over its tile is sorted by the ground it really covers (topo below); where two would want the same corner
   // of a lane one of them stays behind its forecourt.
-  let OTPLAN = null, OTUNDER = null, OTLAWN = true;
+  let OTPLAN = null, OTUNDER = null, OTLAWN = true, OTSQ = null;
   if (typeof otHouse === 'function') {
     const WD = [[1, 0], [0, 1], [-1, 0], [0, -1]], homeAt = (s, i) => { const id = occMap(s)[i], b = id ? bById(s, id) : null; return b && mdOldHouse(b) && b.w === 1 && b.h === 1 ? b : null; };
     const at = (x, y) => (inMap(x, y) ? tileIdx(x, y) : -1);
@@ -59904,7 +59979,8 @@ const ISO = (() => {
     // (steep: how the lane climbs over this tile, + up along its line, - down)
     const climb = (t) => { const a = t.line[0], b = t.line[t.line.length - 1], l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, d = REL && !TOP ? (relAt(REL, b[0], b[1]) - relAt(REL, a[0], a[1])) / l : 0; return Math.abs(d) > 0.2 ? Math.sign(d) : 0; };
     const _tk = trackPaint; trackPaint = function (g, s, x0, y0, x1, y1) { const N = plan(s), l = N.tiles.filter((t) => !t.sq && t.x >= x0 - 1 && t.x <= x1 + 1 && t.y >= y0 - 1 && t.y <= y1 + 1); if (l.length) { for (const t of l) t.climb = climb(t); otaGround(g, l, h2); const q = N.sq.filter((q) => q.box[2] >= x0 && q.box[0] <= x1 + 1 && q.box[3] >= y0 && q.box[1] <= y1 + 1); if (q.length) otaSqPaint(g, q, true); } return _tk.apply(this, arguments); };
-    OTUNDER = (g, s, x0, y0, x1, y1, over) => { const N = plan(s); if (!N.sq || !(N.sq.length + N.yards.length + N.gaps.length)) return; if (over) { otaGapPaint(g, N.gaps, 0); return; } otaGapPaint(g, N.gaps, 1); const hit = (r) => r[2] >= x0 && r[0] <= x1 + 1 && r[3] >= y0 && r[1] <= y1 + 1; otaYardPaint(g, N.yards.filter((q) => hit(q.r)), h2); if (N.civic.length) otaCivicPaint(g, N.civic, h2); otaSqPaint(g, N.sq.filter((q) => hit(q.box)), false); };
+    OTSQ = (s) => plan(s).sq || [];
+    OTUNDER = (g, s, x0, y0, x1, y1, over) => { const N = plan(s); if (!N.sq || !(N.sq.length + N.yards.length + N.gaps.length)) return; if (over) { otaGapPaint(g, N.gaps, 0); return; } otaGapPaint(g, N.gaps, 1); const hit = (r) => r[2] >= x0 && r[0] <= x1 + 1 && r[3] >= y0 && r[1] <= y1 + 1; otaYardPaint(g, N.yards.filter((q) => hit(q.r)), h2); if (N.civic.length) otaCivicPaint(g, N.civic, h2); otaSqPaint(g, N.sq.filter((q) => hit(q.box)), false); if (REL && !TOP && REL.sq) otaSqWallPaint(g, REL.sq.filter((w) => hit(w.q.box)), SLA.paths); };
     // (their way to the street is the lane: no trodden path is drawn over its stones, nor any over a plan's lanes, squares and lots)
     const _fg = footGround; footGround = function (R, s) {
       if (typeof footWay !== 'function' || !(plan(s).map.size + plan(s).tiles.length)) return _fg.apply(this, arguments);
@@ -62535,6 +62611,62 @@ function otaSquares(s) {
     while (left.size) { const T = [left.values().next().value]; left.delete(T[0]); for (let k = 0; k < T.length; k++) for (const j of tpNb(T[k])) if (left.has(j)) { left.delete(j); T.push(j); } put(otaOutline(new Set(T)), T, 0); }
   }
   return out;
+}
+// A square lies level (tom, 1 Jan 2027: "the square is uneven"). Its floor is one flat terrace; round it a low stone wall, then a
+// bank eased into the slope; where a lane comes in there is no wall, the lane climbs to it by steps. Drawing only, worked out from
+// the land, so a square that stands already has it too. Switch: TUNE.sqLevelOff.
+const OTLV = { wall: 0.2, bank: 0.45, ramp: 0.45, show: 0.1 };
+// How far out of the polygon a spot lies, tiles (under 0: inside).
+function otaOut(x, y, q) { let d = 1e9; for (let i = 0; i < q.length; i++) d = Math.min(d, tpDist(x, y, q[i], q[(i + 1) % q.length])); return otaInPoly(x, y, q) ? -d : d; }
+// fn(k, d, x, y) for every cell of the land's field f within e tiles of the square q. a: { RES, PAD }
+function otaSqCells(f, a, q, e, fn) {
+  const X = q.poly.map((p) => p[0]), Y = q.poly.map((p) => p[1]), c = (v) => Math.floor((v + a.PAD) * a.RES);
+  for (let j = Math.max(0, c(Math.min(...Y) - e)); j <= Math.min(f.M - 1, c(Math.max(...Y) + e)); j++) for (let i = Math.max(0, c(Math.min(...X) - e)); i <= Math.min(f.N - 1, c(Math.max(...X) + e)); i++) {
+    const x = (i + 0.5) / a.RES - a.PAD, y = (j + 0.5) / a.RES - a.PAD, d = otaOut(x, y, q.poly); if (d <= e) fn(j * f.N + i, d, x, y);
+  }
+}
+// The height of its floor: the land's mean under it, so what is dug on one side fills the other.
+function otaSqHeight(f, a, q) { let n = 0, z = 0; otaSqCells(f, a, q, 0, (k) => { n++; z += f.v[k]; }); return n ? z / n : null; }
+// The streets and the lots lie: every floor low enough that the land falls from it to them, and to the next square, no steeper than it may
+// (else its edge would be cut off). L: [{ q, z }], fix(k): the spot stays as it is
+function otaSqFit(f, a, L, fix) {
+  const own = new Map(); L.forEach((o) => otaSqCells(f, a, o.q, 0.19, (k) => own.set(k, o)));
+  const by = L.map((o) => { const m = []; otaSqCells(f, a, o.q, 1.7, (k, d) => { if (d < 0.19) return; const n = own.get(k); if (n ? n !== o : fix(k)) m.push([n || k, d - 0.19]); }); return m; });
+  const Z = L.map((o) => o.z); for (let it = 0; it < 4; it++) L.forEach((o, i) => { for (const [n, d] of by[i]) Z[i] = Math.min(Z[i], (typeof n === 'number' ? f.v[n] : Z[L.indexOf(n)]) + 0.62 * d); })
+  return L.map((o, i) => ({ q: o.q, z: Z[i] }));
+}
+// Levels the field f: the floor, and out to e tiles the land no further from it than the wall and the bank allow. no(k): a spot
+// that is somebody's lot or a street's bed stays.
+function otaSqLevel(f, a, q, z, e, no) {
+  otaSqCells(f, a, q, e, (k, d, x, y) => {
+    // (the cells just outside carry its edge: the field is read between them)
+    if (d < 0.19) { f.v[k] = z; return; }
+    if ((f.wet && f.wet[k] > 0.02) || (no && no(k))) return;
+    let w = 1; for (const o of q.doors) { const dx = o[1][0] - o[0][0], dy = o[1][1] - o[0][1], l = Math.hypot(dx, dy) || 1, lat = Math.abs((x - o[1][0]) * dy - (y - o[1][1]) * dx) / l, on = ((x - o[1][0]) * dx + (y - o[1][1]) * dy) / l; if (on > -0.2 && on < 2) w = Math.min(w, Math.max(0, Math.min(1, (lat - 0.32) / 0.2))); }
+    const r = d - 0.19, m = (OTLV.wall + OTLV.bank * Math.max(0, r - 0.2)) * w + OTLV.ramp * r * (1 - w);
+    f.v[k] = Math.max(z - m, Math.min(z + m, f.v[k]));
+  });
+}
+// The squares that lie on uneven land, on the finished field: f.sq, [{ poly, z, h: how far the land beside it lies from its floor }]
+function otaSqWalls(f, a, L) {
+  f.sq = L.map(({ q, z }) => { const v = new Float32Array(f.N * f.M); let any = false; otaSqCells(f, a, q, 0.75, (k, d) => { if (d < 0.19) return; v[k] = Math.abs(f.v[k] - z); if (v[k] > OTLV.show) any = true; });
+    // (the strip between its edge and the wall's first course belongs to the wall beside it)
+    const u = Float32Array.from(v); otaSqCells(f, a, q, 0.3, (k, d) => { if (d < -0.15) return; for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) v[k] = Math.max(v[k], u[k + j * f.N + i]); }); for (const g of [f.digN, f.slCut]) if (g) otaSqCells(f, a, q, 0.45, (k) => { g[k] = 0; }); return { q, z, h: any ? { N: f.N, M: f.M, v } : null }; });
+}
+// The wall round such a square, painted into the ground: its face in courses, its coping along the edge. paths(field, level) -> Path2D
+function otaSqWallPaint(g, l, paths) {
+  for (const w of l) {
+    if (!w.h) continue;
+    if (!w.p) w.p = paths(w.h, OTLV.show);
+    const n = w.q.poly.length, line = (o) => { const r = otaRing(w.q.poly, w.q.poly.map(() => -o)), P = new Path2D(); r.forEach((p, i) => (i ? P.lineTo(p[0], p[1]) : P.moveTo(p[0], p[1]))); P.closePath(); return P; };
+    const all = new Path2D(); all.addPath(line(0.45)); all.addPath(line(0));
+    g.save(); g.lineJoin = 'miter'; g.setLineDash([]); g.clip(w.p, 'evenodd'); g.clip(all, 'evenodd');
+    g.fillStyle = '#cdbd98'; g.fill(all, 'evenodd');
+    g.strokeStyle = 'rgba(110,86,58,.5)'; g.lineWidth = 0.014; for (const o of [0.2, 0.28, 0.36]) g.stroke(line(o));
+    const J = new Path2D(); w.q.poly.forEach((p, i) => { const b = w.q.poly[(i + 1) % n], m = Math.hypot(b[0] - p[0], b[1] - p[1]) || 1, d = [(b[0] - p[0]) / m, (b[1] - p[1]) / m]; for (let c = 0; c < 4; c++) for (let u = (c & 1) * 0.1; u < m; u += 0.2) { const o = 0.12 + c * 0.08, x = p[0] + d[0] * u, y = p[1] + d[1] * u; J.moveTo(x - d[1] * o, y + d[0] * o); J.lineTo(x - d[1] * (o + 0.08), y + d[0] * (o + 0.08)); } }); g.stroke(J);
+    const C = new Path2D(); C.addPath(line(0.12)); C.addPath(line(0)); g.fillStyle = '#eadfc2'; g.fill(C, 'evenodd'); g.lineWidth = 0.02; g.strokeStyle = 'rgba(74,58,44,.55)'; g.stroke(line(0.12)); g.stroke(line(0.44));
+    g.restore();
+  }
 }
 // What stands on a square: palms and orange trees in its corners, benches, tables and lamps along its sides, all off the ways
 // in and off the fountain. [{ v, x, y }] (v: otaYard's kinds)
@@ -101745,7 +101877,7 @@ function xpHtml(s) {
   for (const r of q.rows) {
     const d = BUILDINGS[r.t], u = GOOD_UNIT[r.g] || GOODS[r.g].name.toLowerCase(), b = BUILDINGS[r.step];
     const now = r.works ? plural(r.ship, 'load', 'loads') + ' shipped last month' : 'none made yet';
-    h += '<div class="xpr"><div><b>' + esc(GOODS[r.g].name) + '</b><small>' + esc(money$(r.price) + ' a load · ' + now) + '</small>' + (r.why ? '<small class="n">' + esc(calmCap(r.why)) + '</small>' : '') + '</div>' +
+    h += '<div class="xpr"><div><b>' + esc(GOODS[r.g].name) + '</b><small>' + esc(money$(r.price) + ' a load · ' + now) + '</small>' + (r.why ? '<small class="n">' + esc(calmCap(r.why)) + '</small>' : '') + (efText(s, r) ? '<small>' + esc(efText(s, r)) + '</small>' : '') + '</div>' +
       '<div class="v' + (r.brings < q.wage ? ' n' : '') + '">' + money$(r.brings) + '<small>a worker</small></div>' +
       (r.spare ? '<span></span></div>' : r.works && !s.exp[r.g] ? '<button data-xps="' + r.g + '">Sell to the ship</button></div>' : '<button data-xpt="' + r.step + '">' + esc(b.name + ' · ' + money$(b.cost)) + '</button></div>');
   }
