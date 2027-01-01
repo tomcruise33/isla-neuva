@@ -100140,20 +100140,47 @@ function folkHome(s, rest) {
     return Math.min(rest, n);
   } catch (e) { return 0; }
 }
+// What holds newcomers back right now, in one or two short sentences, and the one button that helps most: { t, ok, fix, pay } (1 Jan 2027; tom, 1938:
+// "and how to draw more people to the island?" The card said it under eleven rows of numbers, and the paid passage was nowhere until homes stood free).
+function folkSay(s) {
+  const w = folkWork(s), boat = shipSettlers(s), v = welOn() ? welInvite(s) : null, pay = v && s.money >= v.cost ? v : null, o = (t, x) => Object.assign({ t, ok: false, fix: null, pay: null }, x);
+  const end = (t) => t.replace(/ · /g, ', ').replace(/([^.!?])$/, '$1.');
+  if (foodStood(s) && s.happy < TUNE.happyArrive) { const h = calmHappyPick(s), why = h.pick ? h.pick.why : ''; return o('Nobody new comes below ' + TUNE.happyArrive + ' % happiness. It is ' + s.happy + ' %.' + (why && why.length < 48 ? ' ' + end(why) : ''), { fix: folkFix(s) }); }
+  if (w.wait || !w.beds || w.beds < boat) {
+    const r = calmPeopleRow(s, popCount(s) + 1), full = w.wait || !w.beds;
+    let fix = folkFix(s) || r.fix;
+    if (!fix && !/food/.test(r.line || '') && spotsFor(s, 'casita').n) fix = calmToolFix('casita', null, 'Build homes');
+    const why = (r.line || '').indexOf('Beds for') === 0 || r.line === 'Every home is full' ? '' : fix && r.fix && fix.key === r.fix.key ? r.line : w.wait ? plural(w.wait, 'settler waits', 'settlers wait') + ' for a home' : '';
+    return o((full ? 'Every home is full.' : 'The boat could bring ' + boat + ', but only ' + plural(w.beds, 'place is', 'places are') + ' free.') + (why ? ' ' + end(why) : ''), { fix });
+  }
+  if (folkBoatK(s) < 1) return o('There is room, but too few jobs: fewer people come.', { fix: folkFix(s) });
+  if (s.happy < WEL.happy && welOn() && popCount(s) >= FOLK.from) {
+    const h = pay ? null : calmHappyPick(s);
+    return o('There is room. More people come from ' + WEL.happy + ' % happiness. It is ' + s.happy + ' %.', { pay, fix: h && h.pick ? h.pick.fix : null });
+  }
+  return o(boat ? 'There is room. The next boat brings up to ' + boat + '.' : 'No boat of settlers comes this month.', { ok: true, pay, fix: pay ? null : folkFix(s) });
+}
+let FOLK_MORE = null;   // the rows below, open or folded by her last tap (null: open only while many have no work)
 function folkPopHtml(s) {
   const w = folkWork(s), mv = s.lastMoves || {}, rest = Math.max(0, w.pop - w.hands), home = folkHome(s, rest), n = (v) => Math.round(v).toLocaleString('en-US');
   const came = mv.inn !== undefined ? mv.inn : mv.came || 0, left = mv.out !== undefined ? mv.out : (mv.left || 0) + (mv.rentLeft || 0), boat = shipSettlers(s), pc = (v) => (w.pop ? (100 * v / w.pop).toFixed(1) : 0) + '%';
   const row = (cls, label, v, sub) => '<div class="line"><span><i class="fkd ' + cls + '"></i>' + esc(label) + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span><span>' + v + '</span></div>';
   const rd = rideAll(s);
-  let h = '<b>' + n(w.pop) + ' people</b><div class="fkbar" aria-hidden="true"><i class="w" style="width:' + pc(w.work) + '"></i><i class="s" style="width:' + pc(w.seek) + '"></i></div>';
-  h += row('w', 'At work', n(w.work), rd ? n(rd) + ' by ' + rideWord(s) + ' · ' + money$(rd * WRIDE.fare) + ' a month' : '') + row('s', 'Without work', n(w.seek)) + row('r', 'Children and the old', n(rest - home)) + (home ? row('r', 'At home', n(home)) : '');
+  const say = folkSay(s), q = welOn() ? welTrouble(s) : { stage: 0 }, town = q.stage || (s.fk && ((s.fk.pw && s.fk.h) || s.fk.inv > 0)), badge = folkBadge(s), open = FOLK_MORE === null ? !!(badge && badge.cls === 'neg') : FOLK_MORE;
+  const f = say.fix, few = f && /^tool:/.test(f.key) && welOn() && !(s.fk && s.fk.pw) && q.stage >= 2 && welWorks(s).n > 3 * ((BUILDINGS[calmFixTool({ key: f.key })] || {}).jobs || 0);
+  let h = '<b>' + n(w.pop) + ' people</b><p class="fksay' + (say.ok ? ' ok' : '') + '">' + esc(say.t) + '</p>';
+  if (town) h += few ? welHtml(s).replace('class="fkgo wl"', 'class="fkgo"') : welHtml(s);
+  else if (say.pay) h += welHtml(s).replace('class="fkgo wl', 'class="fkgo');
+  if (f && !(say.pay && !town)) h += '<button class="fkgo' + (few ? ' wl' : '') + (f.poor ? ' poor' : '') + '" data-key="' + esc(f.key) + '">' + esc(f.label) + (f.sub ? '<small>' + esc(f.sub) + '</small>' : '') + '</button>';
+  let d = '<div class="fkbar" aria-hidden="true"><i class="w" style="width:' + pc(w.work) + '"></i><i class="s" style="width:' + pc(w.seek) + '"></i></div>';
+  d += row('w', 'At work', n(w.work), rd ? n(rd) + ' by ' + rideWord(s) + ' · ' + money$(rd * WRIDE.fare) + ' a month' : '') + row('s', 'Without work', n(w.seek)) + row('r', 'Children and the old', n(rest - home)) + (home ? row('r', 'At home', n(home)) : '');
   const far = w.open && w.far >= 4 ? (TUNE.rideOff ? 'too far from the homes: over ' + TR.walkToWork + ' tiles, no tram' : 'no road joins them to the homes') : '';
-  h += row('j', 'Free jobs', n(w.open), far);
-  h += '<div class="fkm"><div class="line"><span>Last month</span><span>' + n(came) + ' came · ' + n(left) + ' left</span></div>' +
-    '<div class="line"><span>The next boat</span><span>' + (foodStood(s) && s.happy < TUNE.happyArrive ? 'nobody' : 'up to ' + n(boat)) + '</span></div>' + welMarks(s) + '<p>' + esc(folkWhy(s)) + '</p></div>' + welHtml(s);
-  const f = folkFix(s), few = f && /^tool:/.test(f.key) && welOn() && !(s.fk && s.fk.pw) && welTrouble(s).stage >= 2 && welWorks(s).n > 3 * ((BUILDINGS[calmFixTool({ key: f.key })] || {}).jobs || 0);
-  if (few) h = h.replace('class="fkgo wl"', 'class="fkgo"');
-  if (f) h += '<button class="fkgo' + (few ? ' wl' : '') + (f.poor ? ' poor' : '') + '" data-key="' + esc(f.key) + '">' + esc(f.label) + (f.sub ? '<small>' + esc(f.sub) + '</small>' : '') + '</button>';
+  d += row('j', 'Free jobs', n(w.open), far);
+  const ln = (a, b) => '<div class="line"><span>' + a + '</span><span>' + b + '</span></div>';
+  // (the paid passage is named before it can be paid: what it waits for)
+  const need = boat * WEL.times, shut = welOn() && popCount(s) >= FOLK.from && !town && !welInvite(s) && foodStood(s) && s.happy >= TUNE.happyArrive && (w.wait || w.beds < need);
+  d += '<div class="fkm">' + ln('Last month', n(came) + ' came · ' + n(left) + ' left') + ln('The next boat', foodStood(s) && s.happy < TUNE.happyArrive ? 'nobody' : 'up to ' + n(boat)) + (shut ? ln('You can pay the passage', 'at ' + n(need) + ' free places') : '') + welMarks(s) + '</div>';
+  h += '<details class="fkd1"' + (open ? ' open' : '') + '><summary>Who works, who came</summary>' + d + '</details>';
   return h;
 }
 // The happiness card: every line that made the number in the top bar, so that 50 and the lines give it exactly; from the
@@ -100190,6 +100217,8 @@ function folkPop() {
   el.dataset.folk = '1';
   el.classList.add('show');
   el.onclick = (e) => {
+    const sm = e.target.closest && e.target.closest('.fkd1 summary');
+    if (sm) { FOLK_MORE = !sm.parentNode.open; clearTimeout(APP.popTimer); APP.popTimer = setTimeout(() => el.classList.remove('show'), 20000); return; }
     const b = e.target.closest && e.target.closest('.fkgo');
     // (the card stays open: she sees what it did)
     if (b && b.dataset.wel) { welTap(b.dataset.wel); return; }
@@ -100214,6 +100243,7 @@ function folkPop() {
     '#pop .fkgo { display: block; width: 100%; min-height: 44px; margin-top: 8px; padding: 6px 12px; border-radius: 12px; border: 2px solid var(--ink); background: #e2674a; color: #fff8ea; font: inherit; font-weight: 800; cursor: pointer; }',
     '#pop .wlm { display: flex; justify-content: space-between; gap: 8px; font-size: 13.5px; font-weight: 700; margin: 3px 0; } #pop .wlm .y { color: #1f6f45; } #pop .wlm .n { color: #b2412c; }',
     '#pop .wlt { margin: 6px 0 2px; font-size: 13.5px; font-weight: 700; color: #b2412c; } #pop .wlt.ok { color: #1f6f45; } #pop .fkgo.wl { background: var(--paper2); color: var(--ink); }',
+    '#pop .fksay { margin: 6px 0 2px; font-size: 16px; line-height: 1.35; font-weight: 700; } #pop .fksay.ok { color: #1f6f45; } #pop .fkd1 { margin-top: 8px; } #pop .fkd1 summary { min-height: 40px; display: flex; align-items: center; font-weight: 700; font-size: 14px; color: var(--ink2); cursor: pointer; list-style: none; } #pop .fkd1 summary::-webkit-details-marker { display: none; } #pop .fkd1 summary::after { content: " ▾"; white-space: pre; } #pop .fkd1[open] summary::after { content: " ▴"; }',
     '#pop .fkgo.poor { opacity: .6; } #pop .fkgo small { display: block; font-weight: 600; font-size: 12px; }',
     '#calmCard.pic .cb button.pcg.fkcalm, #calmCard .cb button.fkcalm { background: var(--paper2); } #calmCard .fksp { margin-top: 4px; font-size: 13.5px; font-weight: 700; color: var(--ink2); }',
     // a narrow screen: the words go under the number
@@ -103968,6 +103998,7 @@ function lvCss() {
 #pop .lvyou .lvfs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 7px; } #pop .lvyou p { flex: 1; min-width: 0; margin: 0; font: italic 600 14px/1.25 var(--serif); color: var(--ink2); }
 #pop .lvtk { display: flex; align-items: flex-start; gap: 10px; border-top: 2px dotted rgba(58, 42, 31, .2); margin-top: 9px; padding-top: 10px; } #pop .lvtk > .lvf { flex: none; width: 40px; height: 40px; border-radius: 50%; padding: 1px; } #pop .lvtk p { margin: 0; font: italic 600 15px/1.3 var(--serif); }
 #pop .lvtkb { min-height: 40px; margin-top: 6px; padding: 4px 14px; border-radius: 11px; background: var(--paper2); color: var(--ink); font-weight: 800; font-size: 13.5px; box-shadow: inset 0 0 0 1.8px var(--ink); }
+@media (min-width: 600px) { #pop .fkp { max-height: calc(100vh - 226px); overflow-y: auto; } }
 @media (max-width: 599px) { #pop .fkp { max-height: calc(100vh - 214px - var(--st) - var(--sb)); max-height: calc(100dvh - 214px - var(--st) - var(--sb)); overflow-y: auto; } #sheet .lvkin { grid-template-columns: repeat(4, 1fr); } #sheet .lvtop { gap: 14px; min-height: 104px; } #sheet .lvbig > svg { width: 100px; height: 100px; } #sheet .lv h2 { font-size: 23px; padding-right: 22px; } #sheet .lvbk + .lvtop { padding: 30px 0 0; } #sheet .lvsay::before { left: 50px; } #sheet .lvbk ~ .lvsay::before { left: 50px; } #sheet .lvgo { font-size: 14px; gap: 6px; padding: 0 4px; } #sheet .lvgo.star { flex-grow: 1.6; } #sheet .lvsay { flex-direction: column; align-items: flex-start; } #sheet .lvsay button { max-width: none; } }
 `;
   document.head.appendChild(st);
