@@ -47308,10 +47308,20 @@ function xfRow(s, r) {
 // empty and the minus grows: no way out. Now, while settlers wait for a roof (or every bed is taken) and jobs stand free, the
 // bank pays for homes: HL.n at a time (homes ready to move up first, else new ones on the lots nearest the town), their price (felling and groundwork with it)
 // added to the loan with the bank's tenth on top (sim/bankloan.js: paid back out of half of every good month). It lends so
-// while the debt for homes is under HL.cap. A home's four people bring two pairs of hands to works that wait for them.
+// while what it is owed is under a year of what the island sells abroad (hlJudge; at least HL.cap). A home's four people bring two pairs of hands to works that wait for them.
 // State: state.bank (as the export loan) and state.bank.hm (dollars lent for homes). Off: TUNE.homeLoanOff.
 if (TUNE.homeLoanOff === undefined) TUNE.homeLoanOff = false;
-const HL = { n: 10, free: 8, cap: 120000, near: 1.5, far: 5 };
+const HL = { n: 10, free: 8, cap: 120000, near: 1.5, far: 5, year: 12, back: 36, roomy: 80 };
+// What the bank judges by (2 Jan 2027; tom, August 1946: the step was gone at minus $75,736 with 176 jobs free, because the
+// cap counted every dollar ever lent for homes and the next level costs $2,350): what the island sells abroad in a month.
+// { world (dollars a month from abroad), hand (of it, for each pair of hands at work), cap (the most it is owed), home (the
+// most it pays for one home's step: two pairs of hands, HL.back months) }
+function hlJudge(s) {
+  let world = 0;
+  try { const c = moneyCircles(s); world = c ? Math.max(0, Math.round(c.world.in)) : 0; } catch (e) { world = 0; }
+  const work = Math.max(1, (s.workforce || 0) - (s.jobless || 0)), hand = world / work;
+  return { world, hand, cap: Math.max(HL.cap, HL.year * world), home: Math.max(Math.round(BUILDINGS.casita.cost * HL.near), Math.round(2 * hand * HL.back)) };
+}
 
 // The offer now: { up (1: homes that move up), n, cost, ids | lots, free (jobs), wait } or null.
 // Homes ready to move up come first: four more people on the same lot, no land, no trees (tom's island: 117 of them).
@@ -47320,7 +47330,9 @@ function hlOffer(s) {
   const w = folkWork(s);
   if (w.open < HL.free || w.seek > 0) return null;
   if (!(s.waiting > 0) && freeBeds(s) > 0) return null;
-  if (s.bank && (s.bank.hm || 0) >= HL.cap) return null;
+  const J = hlJudge(s);
+  // (what is still owed counts, not what was ever lent)
+  if (s.bank && (s.bank.left || 0) >= J.cap) return null;
   // (a home under scaffolding already is on its way: count its hands before lending for more)
   const coming = s.b.filter((b) => b.type === 'casita' && (b.build > 0 || b.wip)).length;
   const want = Math.min(HL.n, Math.ceil(w.open / 2) - coming);
@@ -47337,8 +47349,10 @@ function hlOffer(s) {
   // (tom's rule: where a building stands is the player's choice, so the bank picks no lots; TUNE.homeLoanLots = true would)
   if (TUNE.homeLoanLots) try { lots = hlLots(s, want); } catch (e) { lots = []; }
   if (lots.length) return { up: 0, n: lots.length, cost: lots.length * d.cost, lots, free: w.open, wait: s.waiting || 0 };
-  // (no lot left: dearer steps up, still within reason)
-  const dear = ready.filter((h) => upgradeCost(h.level) <= d.cost * HL.far && upgradeCost(h.level) > s.money).slice(0, want);
+  // (dearer steps up, while two more pairs of hands sell enough abroad to pay one back in HL.back months)
+  // (and only while HL.roomy jobs stand free: on like-tom-1951.json about 30 of them paid, filling every job so cost $260,000 in eight years)
+  if (w.open < HL.roomy) return null;
+  const dear = ready.filter((h) => upgradeCost(h.level) <= J.home && upgradeCost(h.level) > s.money).slice(0, want);
   return dear.length ? asUp(dear) : null;
 }
 // Lots for homes, those nearest the homes that stand first (no two on one tile).
