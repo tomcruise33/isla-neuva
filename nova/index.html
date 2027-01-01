@@ -99609,7 +99609,7 @@ if (TUNE.allRed === undefined) TUNE.allRed = false;
 // A new building of any part: whyBuild(id, { wait: (s, F) => 'after ...' or '', now: (s, F) => 'sentence with a number.' or '' }).
 // Looks and words only: nothing is saved, no rule changes. Off: TUNE.whyOff.
 if (TUNE.whyOff === undefined) TUNE.whyOff = false;
-const WHYB = { wait: {}, now: {}, lead: ['builders', 'lighthouse', 'power', 'university', 'opera'], pay: 48, good: { waterworks: '+5 happiness and more settlers', university: '+5 happiness', hospital: '+5 happiness, fewer people leave' } };
+const WHYB = { wait: {}, now: {}, lead: ['builders', 'lighthouse', 'power', 'university', 'opera', 'cannery', 'hotel'], pay: 48, good: { waterworks: '+5 happiness and more settlers', university: '+5 happiness', hospital: '+5 happiness, fewer people leave', cathedral: '+5 happiness, and a church for everybody' } };
 function whyBuild(id, o) { if (o.wait) WHYB.wait[id] = o.wait; if (o.now) WHYB.now[id] = o.now; }
 function whyOn() { return !TUNE.whyOff && shelfOn(); }
 // Homes that lack this at their next level (and could reach that level in this stage).
@@ -99626,11 +99626,15 @@ function whyMoney(n) { return 'about +' + money$(Math.round(n / 10) * 10) + ' a 
 // Dollars a month from a building no other advice names (0: none, or it stands already).
 function whyGain(s, id) {
   const r = s.lastReceipt;
+  // (beds for the guests who sailed on for want of one: each hotel more while that goes on)
+  if (id === 'hotel') { const T = r && portTourDone(s), d = BUILDINGS.hotel; return T && T.turned >= 5 && (s.jobless || 0) >= d.jobs ? Math.min(T.turned, H2.beds) * H2.spend - (d.upkeep || 0) - d.jobs * wageNow(s) : 0; }
   if (!r || s.b.some((b) => b.type === id || (id === 'builders' && defOf(b).gives === 'build'))) return 0;
   if (id === 'lighthouse') return whyShip(s) * 0.1;
   if (id === 'power') return whyShip(s) * PROJECT_FX.power.output;
   if (id === 'university') return whyRent(s, PROJECT_FX.university.rent);
   if (id === 'opera') return whyRent(s, TUNE.operaRent, 0.5);
+  // (the forecast counts every tin made and sold: the canneries of eight played islands made $200 to $1,600 a month, two fifths of it)
+  if (id === 'cannery') return countHarbors(s) && (s.jobless || 0) >= BUILDINGS.cannery.jobs && s.b.some((b) => b.type === 'fishing' && !b.wip) && c4Spot(s, 'cannery') ? c4Month(s, 'cannery') * 0.4 : 0;
   // (a tenth of what she could spend from the month's plus)
   if (id === 'builders') return Math.max(0, r.result) * BLDR.back;
   return 0;
@@ -99649,6 +99653,7 @@ function whyGain(s, id) {
   whyBuild('power', { now: (s) => 'Every workplace makes 10 % more' + (whyShip(s) ? ': ' + whyMoney(whyShip(s) * 0.1) + ' from the ship' : '') + ', and +3 happiness.' });
   whyBuild('university', { now: (s) => { const g = whyRent(s, PROJECT_FX.university.rent); return '+5 happiness, and 5 % more rent' + (g ? ': ' + whyMoney(g) + '.' : ' once wages allow it. Today they do not.'); } });
   whyBuild('opera', { now: (s) => (whyRent(s, TUNE.operaRent) ? 'Homes around it pay 10 % more rent.' : 'Homes around it pay 10 % more rent once wages allow it. Today they do not.') });
+  WHYB.wait.opera = (s) => (whyRent(s, TUNE.operaRent) ? '' : 'when wages are higher');
   whyBuild('waterworks', { now: () => '+5 happiness, and the boats bring 2 more settlers a month.' });
   whyBuild('hospital', { now: () => '+5 happiness, and half as many people leave.' });
   whyBuild('hotel', { wait: (s) => (qkGuests(s) ? '' : 'after a passenger line'), now: () => 'Each guest spends ' + money$(H2.spend) + ' in the town; up to ' + H2.beds + ' a month.' });
@@ -99714,7 +99719,7 @@ function whyNow(s, id) {
       let best = 0;
       // (fish beside the fruit, or fruit beside the fish: cheap, and it helps at once)
       const v = varLacks(s);
-      if (v && s.money >= BUILDINGS[v].cost * 2 && (s.jobless || 0) >= BUILDINGS[v].jobs && !thHold(s, BUILDINGS[v].cost) && !shelfLacks(s, v)) c.whyL = { id: v, g: 0 };
+      if (v && s.happy < 95 && s.money >= BUILDINGS[v].cost * 2 && (s.jobless || 0) >= BUILDINGS[v].jobs && !thHold(s, BUILDINGS[v].cost) && !shelfLacks(s, v)) c.whyL = { id: v, g: 0 };
       else for (const id of WHYB.lead) {
         const d = BUILDINGS[id], g = d && d.stage <= s.stage && !(d.year > yearOf(s)) ? whyGain(s, id) : 0;
         if (g < 20 || d.cost / g > WHYB.pay || s.money < d.cost * 2 || thHold(s, d.cost) || g / d.cost <= best || !c4Spot(s, id) || shelfLacks(s, id)) continue;
@@ -99725,7 +99730,7 @@ function whyNow(s, id) {
     if (c.whyLG !== k) {
       c.whyLG = k;
       const r = s.lastReceipt;
-      if (!c.whyL && r) for (const id in WHYB.good) {
+      if (!c.whyL && r && s.happy < 95) for (const id in WHYB.good) {
         const d = BUILDINGS[id];
         if (!d || d.stage > s.stage || d.year > yearOf(s) || s.b.some((b) => b.type === id) || s.money < d.cost * 3 || r.result < ((d.upkeep || 0) + (d.jobs || 0) * 40) * 2 || (s.jobless || 0) < (d.jobs || 0) || thHold(s, d.cost) || !c4Spot(s, id) || shelfLacks(s, id)) continue;
         c.whyL = { id, g: 0 }; break;
@@ -99870,6 +99875,7 @@ const PL = { max: 12, say: [
   [/^Open: ([\d,]+) works of art; .*$/, '$1 works of art on show.'],
   [/^People walk up to (\d+) tiles to it and reach .*$/, 'People ride it to work and shops.'],
   [/^(Another .*?) on the same ground: room for ([\d,]+) people, (\d+) more jobs, (\d+) months? of building\..*$/, '$1: room for $2 people, $3 more workers.'],
+  [/^Enlarge on the same ground: room for ([\d,]+) people, (\d+) more jobs.*$/, 'Bigger: room for $1 people, $2 more workers.'],
   [/^Each part brings (\d+) passengers a month .*$/, 'Each berth brings $1 visitors a month.'],
   [/^The island pays (\$[\d,]+) a month for it: .*?It pays its way from (\d+) (visitors|homes).*$/, 'Costs you $1 a month. It needs $2 $3 to pay.'],
   [/^Every visitor to the island pays \$(\d+) .*$/, 'Each visitor pays $$$1 for each wing.'],
@@ -100292,6 +100298,263 @@ function ulDrop() {
     document.head.appendChild(st);
     const el = $('calmUndo');
     if (el) { el.title = 'Undo'; el.setAttribute('aria-label', 'Undo'); }
+    return r;
+  };
+}
+
+// ---- src/ui/plain_over.js
+// Plain words everywhere else (1 Jan 2027, `nova/whylead2`): sheets, the goals panel, notices, visitors, lists. The cards are plain_ui.js.
+// The same rule as on a card: one short sentence of everyday words, no brackets, no rule told unless she must decide.
+// The texts stay as they are in the code, in the log and in the save; they are said plainly where they are shown, before the screen is
+// painted. Known texts have their words in PO.say; of any other only the brackets go, and outside buttons all but its first short sentence.
+// tests/words_all.py lists whatever is still too long. Looks only. Off: TUNE.plainOverOff (and with TUNE.plainOff).
+if (TUNE.plainOverOff === undefined) TUNE.plainOverOff = false;
+const PO = { max: 14, skip: /^(top|calmCard|card|paper|brand|plCss)$/, drop: '.flowrules', say: [
+  // ---------- the council and bad months ----------
+  [/^.*: (?:the council asks to shut )?(\d+) (?:workplaces|[\w’ ]+?)(?: \([^)]*\))? whose yards were full (?:\(|cost )(\$[\d,]+) a month in wages and upkeep.*$/, 'Close $1 workplaces? Nobody takes what they make, and they cost $2 a month.'],
+  [/^.*: (?:the council asks to shut )?(?:the )?([\w’ ]+?) whose yard was full (?:\(|costs? )(\$[\d,]+) a month in wages and upkeep.*$/, 'Close the $1? Nobody takes what it makes, and it costs $2 a month.'],
+  [/^.*: the council asks to shut (.+?)(?: \([^$)]*\))? \((\$[\d,]+) a month.*$/, 'Close $1? That saves $2 a month.'],
+  [/^.*: the council keeps .* open\.$/, 'Money is short. The council keeps open what the homes need.'],
+  [/^.*: the council shut (.+?)(?: \([^)]*\))?(?: whose yards? (?:was|were) full)?, (\$[\d,]+) a month.*$/, 'The council closed $1. That saves $2 a month.'],
+  [/^Shut on your word: (.*?), (\+\$[\d,]+) a month\. Reopen .*$/, 'Closed: $1. It saves $2 a month.'],
+  [/^Leaner times: .*$/, 'Lean times: wages and rents go down a little.'],
+  [/^The workers of the (.+?) are on strike: .*$/, 'Strike at the $1: low wages, unhappy people. No work for a month.'],
+  // ---------- room, roads, markets ----------
+  [/^The (.+?) family, (\d+), waits at the pier: no free home.*$/, 'The $1 family waits at the pier. They need a home.'],
+  [/^(\d+) settlers? waits? at the pier(?: \([^)]*\))?: no free home.*$/, '$1 people wait at the pier. They need homes.'],
+  [/^(\d+) settlers? sailed away again.*$/, '$1 people sailed away. They found no home here.'],
+  [/^(\d+) homes? (?:has|have) no market in reach: no free lot .*$/, 'A home has no market near it. Make the nearest market bigger.'],
+  [/^Your markets have no food · .*the dotted road reaches it.*$/, 'Your markets have no food. Follow the dotted road to free land.'],
+  [/^(.+?) · no spot for an? (.+?): this (.+?) blocks the road .*?: Move it .*$/, 'No room for a $2. Move the $3 in the way.'],
+  [/^(.+?) · no spot for an? (.+?): open land .*the dotted road reaches it.*$/, 'No room for a $2. Follow the dotted road to free land.'],
+  [/^Town needs (\d+) Houses \((\d+) now\): (\d+) homes lack (\w+) · build a (.+?)\.$/, '$3 homes wait for $4. Build a $5.'],
+  [/^A year without a new road, market or home on the far coast: .*$/, 'The second town can wait. You build on here.'],
+  [/^The harbor’s second berth is built: .*: (\d+) loads a month.*$/, 'A second ship now comes each month. It takes $1 loads.'],
+  [/^(.*?) of (.*?) gave up its office: (.*?)\.?$/, '$1 left its office: $3.'],
+  [/^New money rules from .*$/, 'New money rules: markets, carts and wages are now paid apart.'],
+  [/^(\d+) tourists? landed from .*?: (\d+) found no hotel bed.*$/, '$1 visitors came. $2 found no hotel bed.'],
+  [/^(\d+) visitors? landed from .*?: (\d+) found no hotel bed.*$/, '$1 visitors came. $2 found no hotel bed.'],
+  [/^An accident at (.+?): a .*$/, 'Accident at $1. Carts go slowly there for a while.'],
+  [/^The railway now has level crossings.*$/, 'Carts can now cross your railway.'],
+  [/^.* a home a month: twice as many .*$/, 'Twice as many people come for a while.'],
+  [/^(.*?) begins: you pay (\$[\d,]+).*$/, '$1 begins. You pay $2.'],
+  [/^(.*?) begins: he pays, and keeps .*$/, '$1 begins. He pays, and keeps the rent for some years.'],
+  [/^Britain is selling off its war machines: .*$/, 'Guard boats and planes are a quarter cheaper until 1923.'],
+  [/^(.*?): the world is getting used to it\. .*$/, 'The world knows your $1 by now. Research makes it new.'],
+  // ---------- rent and wages ----------
+  [/^A worker’s family a month \(.*$/, 'A family’s month'],
+  [/^They need (\$[\d,.]+) \(.*it adds up\.$/, 'They need $1 left over. They have it.'],
+  [/^They need (\$[\d,.]+) \(.*$/, 'They need $1 left over.'],
+  [/^They need (\$[\d,.]+): short by (\$[\d,.]+)\. .*$/, 'They need $1 left over, and $2 is missing. People protest and leave.'],
+  [/^Rent \((\$[\d.,]+) a person at fair.*$/, 'Rent: $1 a person'],
+  [/^Wages \((\$[\d.,]+) a worker at fair.*$/, 'Wages: $1 a worker'],
+  [/^Each choice shows what it would change over a month.*$/, 'Under each choice you see what it brings in a month.'],
+  [/^Since you (raised|lowered|changed) (\w+) in (.+?) \(.*?\): the first payday .*$/, 'You $1 $2 in $3. The next payday shows what it did.'],
+  [/^A worker’s family \(4 people, two wages\) pays .*?it needs (\$[\d,.]+) .*$/, 'If a family keeps less than $1, people protest and leave.'],
+  [/^Low wages: workers make (\d+) % less; high wages: (\d+) % more\..*$/, 'Low: they make $1 % less. High: $2 % more.'],
+  [/^A workplace pays its own wage if you set one .*$/, 'You can pay one kind of work more than another.'],
+  [/^Exported goods go to the harbor once .*buys up to (\d+) .*$/, 'Your homes buy first. The ship takes the rest.'],
+  [/^Homes buy their food, bread and meat at the markets at these .*$/, 'What homes pay at the market.'],
+  [/^(\$[\d.,]+ )each · switch:$/, '$1each · if you change it:'],
+  [/^Fair: (\$[\d.,]+) .*?Dear: .*$/, 'Dear food brings more money, but people are less happy.'],
+  [/^Fish and fruit \(fair: (\$[\d.,]+) a basket\)$/, 'Fish and fruit: $1 a basket'],
+  // ---------- the build bar's sentence ----------
+  [/^Forest stands between .*$/, 'Draw a road through the forest first.'],
+  [/^([^.]+\.) .+ (Here (?:about )?[+−-]\$[\d,]+ a month\.)$/, '$1 $2'],
+  [/^The island builds for itself: twice as fast.*$/, 'Builds twice as fast, and a tenth of each price comes back.'],
+  [/^Its extra power goes to the homes .*?( Opens in \d+\.)?$/, 'A lot of power for homes or factories.$1'],
+  [/^The palm avenue opens: .*?( Opens in \d+\.)?$/, 'Homes near it pay more rent, and it can grow.$1'],
+  [/^The Faculty of Medicine takes its first .*?( Opens in \d+\.)?$/, 'Every home pays 1 % more rent, and it can grow.$1'],
+  [/^The plenary hall opens: .*?( Opens in \d+\.)?$/, 'Brings guests who spend money. They need hotel beds.$1'],
+  [/^The first berth takes its first ship: .*?( Opens in \d+\.)?$/, 'Ships bring visitors who spend money in the town.$1'],
+  [/^The first galleries open: .*?( Opens in \d+\.)?$/, 'Every visitor of the island pays to see it.$1'],
+  [/^Visitors and everybody with a tram stop pay for its concerts.*?( Opens in \d+\.)?$/, 'People pay for its concerts, and land near it is worth more.$1'],
+  [/^The studio and its mast go on the air: .*?( Opens in \d+\.)?$/, 'Sponsors pay for every home near it.$1'],
+  [/^It draws what the island’s works make, .*?( Opens in \d+\.)?$/, 'Ships pay more for what its designers draw.$1'],
+  [/^No room: move the (.+?) in the way \((.+?)\) and it fits\.$/, 'No room. Move the $1 in the way: $2.'],
+  [/^Open land for an? .+ lies past the road\.$/, 'No room by a road. Draw a road to free land.'],
+  [/^The land opens for an? (.+?): .*?(\$[\d,]+)\.$/, 'There is now room for a $1. It cost $2.'],
+  [/^(\d+) homes? stepped down: no food in their market.*$/, '$1 homes went down a level. Their market has no food.'],
+  [/^Payday was (−\$[\d,]+)\. Biggest cost: (.+?), (\$[\d,]+) a month\..*$/, 'Last month: $1. The biggest cost: $2.'],
+  [/^A station stands beside the track, .*$/, 'Lay the track past open grass first.'],
+  [/^Forest blocks the way to open land .*$/i, 'Clear the dotted line through the forest first.'],
+  [/^(.+?) · no spot for an? (.+?): forest blocks .*$/, 'No room for a $2. Clear the dotted line through the forest.'],
+  [/^No lot by a road yet: lay one first.*$/, 'No free land by a road yet. Lay a road first.'],
+  [/^Lay a road along the beach first: .*$/, 'Lay a road along the beach first.'],
+  [/^Lay a road to the edge of the forest first: .*$/, 'Lay a road to the edge of the forest first.'],
+  [/^What one worker brings a month, .* A worker earns (\$[\d.,]+)\.$/, 'What one worker brings a month. You pay each $1.'],
+  [/^The homes eat all ([\d,]+) (\w+) made\. .*$/, 'The homes eat all $1 $2. Make more, and the ship buys it.'],
+  [/^A year without a new building: the (.+?) steps aside .*$/, 'The $1 can wait. You build on here.'],
+  // ---------- what a fresh reader stumbled over ----------
+  [/^Work for (?:your )?(\d+)(?: of your (\d+))? without work, and no wages from you\.(.*)$/, 'Gives $1 people work. You pay no wages.'],
+  [/^(\d+) homes waits? for (.+) to grow\.(.*)$/, '$1 homes need $2 to get bigger.$3'],
+  [/^(\d+) homes? waits? for (.+) to grow\.(.*)$/, '$1 home needs $2 to get bigger.$3'],
+  [/^No lot for an? (.+) by any road$/, 'No free land by a road for a $1'],
+  [/^A home walls the land in$/, 'A home blocks the way to free land'],
+  [/^full home, or hands missing$/, 'Home full, or workers missing'],
+  [/^Twice as fast, a tenth of each price back$/, 'Builds twice as fast and a tenth cheaper'],
+  [/^The treasury holds it$/, 'You have the money'],
+  [/^(\d+) homes? waits?: enough food is made, the carts bring it late$/, '$1 homes lack food: the carts are slow'],
+  [/^Carts stand at the market: (\d+) works have full yards$/, 'Carts are stuck: $1 works cannot send goods'],
+  [/^(The .+?) stopped: its yard is full, nobody takes the (.+?)\.$/, '$1 stopped. Nobody takes its $2.'],
+  [/^.+? · more [\w ]+? than the works use · (.+?) · (\$[\d,]+)$/, '$1 · $2'],
+  [/^(.*)costs more than it brings now$/, '$1loses money for now'],
+  [/^(.* · )?back in (.+)$/, '$1pays back in $2'],
+  [/^A (?:tinted view with room for a message|white border card|chrome card) of (\d{4})$/, 'A postcard of $1'],
+  [/^(\d+) worn street tiles? slow your carts\. .*$/, '$1 broken bits of street slow your carts. It mends them.'],
+  [/^Puts fish the homes do not eat into tins for the ship\.(.*)$/, 'Turns leftover fish into tins for the ship.$1'],
+  // ---------- other news ----------
+  [/^.+? · lacks (?:an? )?[\w ]+? · (.+?) · (\$[\d,]+)$/, '$1 · $2'],
+  [/^Red stones in the hills: .*$/, 'There is iron in the hills. The place is marked for a mine.'],
+  [/^(.*?): no work, and the land is not theirs\. .*$/, '$1: no work and no land. A family sails away.'],
+  [/^The hurricane .*?struck the harbor.*?: (\d+) loads spoiled.*$/, 'The hurricane hit the harbor. $1 loads are lost.'],
+  [/^The hurricane .*?struck the harbor.*$/, 'The hurricane hit the harbor.'],
+  [/^The island’s (\d+) harbors are made fast for .*$/, 'Your harbors are ready for the storm.'],
+  [/^The harbor is made fast for .*$/, 'Your harbor is ready for the storm.'],
+  [/^The road to the far coast is laid: .*$/, 'The road to the far coast is ready. Build homes along it.'],
+  [/^(.+?) is founded on the far coast: .*$/, '$1 is founded on the far coast. More people come each month.'],
+  [/^The first robotaxis are on the streets\. .*$/, 'The first robotaxis are on the streets.'],
+  [/^(.+?) stands: (\d+) floors, room for ([\d,]+) people\..*$/, '$1 stands: $2 floors, room for $3 people.'],
+  [/^(\d+) old houses? comes? down for (.+?)(?: \(.*)?\..*$/, '$1 old houses make room for $2.'],
+  [/^The old track along the street is relaid .*$/, 'The old track now runs beside the street.'],
+  [/^The first shops open in the old town: .*$/, 'The first shops open in the old town.'],
+  [/^The town paid the passage for .*$/, 'The town paid their passage. Twice as many people come.'],
+  [/^The bank lends (\$[\d,]+)\. .*$/, 'The bank lends $1. Half of each good month pays it back.'],
+  [/^The island could not be saved on this device .*$/, 'The island could not be saved. The device is full or the window is private.'],
+  // ---------- what waits in the Story ----------
+  [/^A tower with a mast\. .*$/, 'A tower where airships land. Rich guests come with them.'],
+  [/^One rope over roofs, mountains and water\. .*$/, 'It goes where no street can. Guests pay for the view.'],
+  [/^Families from Barbados, who dug the Panama Canal, .*$/, 'Families from Barbados look for a shore to build on.'],
+  [/^A concert hall in old walls\. .*$/, 'A concert hall in an old harbor or station. Guests come for it.'],
+  [/^Floors for foreign firms, who .*$/, 'Foreign firms rent its floors and fly in on your planes.'],
+  [/^Lay out lanes and a square by a plan, or .*$/, 'Lay out lanes and a square, all from one plan.'],
+  [/^A developer brings architects .*$/, 'An architect draws a whole quarter. You say yes or no.'],
+  [/^It came off the ship and drove up to your door by itself\. .*$/, 'Cars that drive themselves. Nobody needs their own, but drivers lose work.'],
+  [/^Designers under an old roof, for everything the island makes\. .*$/, 'Designers move into an old works and make your goods better.'],
+  [/^A harbor for sails\. .*$/, 'Once your regatta is known, boats come from abroad and spend.'],
+  [/^Your streets have grown long and people walk them twice a day\. .*$/, 'Your streets are long. A tram carries people, and you can drive it.'],
+  // ---------- the schooner full of families: what each answer brings must stay ----------
+  [/^Their parents left Barbados to dig the Panama Canal, .*$/, 'They want to live on the empty shore. Whose is the land?'],
+  [/^They came from Barbados and dug the Panama Canal\. .*$/, 'They want to live on the empty shore. Whose is the land?'],
+  [/^No rent, for good\. They stay whatever comes.*$/, 'No rent, ever. They stay for good and build more.'],
+  [/^(\$[\d.]+) a person each month, once a way joins you\. Today’s wages are low.*$/, '$1 a person each month. In bad years they leave.'],
+  [/^(\$[\d.]+) a person each month, once a way joins you\. .*$/, '$1 a person each month. In bad years they leave.'],
+  [/^(.*?) Move and zoom the island under the frame, then Take\.$/, 'Move the island under the frame, then press Take.'],
+  [/^Move and zoom the island under the frame, then Take\.$/, 'Move the island under the frame, then press Take.'],
+] };
+function poOn() { return !TUNE.plainOverOff && plOn(); }
+// t: the text; free: it may lose its second sentence (not in a button, where each sentence may be what the choice brings).
+function poSay(t, free) {
+  t = t.replace(/(\$\d+\.\d)(?!\d)/g, (m) => m + '0');
+  for (const [re, to] of PO.say) if (re.test(t)) return calmCap(t.replace(re, to).replace(/\b(a) ([aeiou])/g, 'an $2').replace(/^1 homes went/, 'A home went').replace('Their', (m) => (/^1 home /.test(t) ? 'Its' : m)).trim());
+  const u = t.replace(/\s*\([^()]*[a-z][^()]*\)/g, '').replace(/\s+([.,;:])/g, '$1').trim();
+  if (u) t = u;
+  if (free && plWords(t) > PO.max && !/^“/.test(t)) { const p = t.split(/(?<=[.!?]) (?=[A-Z0-9])/); if (p.length > 1 && plWords(p[0]) >= 4 && plWords(p[0]) <= PO.max) t = p[0]; }
+  return t;
+}
+// A choice says one thing, what it does to the month; the rest stands under it once it is pressed (poRest).
+function poChoice(e, full, plain) {
+  const P = plain.split(' · '), bt = e.closest('button'), short = /needs \$/.test(full);
+  // (cheap wages a family cannot live on are no saving: that is the one thing to say)
+  if (short && bt.dataset.wgs) P.unshift('families cannot live on it');
+  const k = short && bt.dataset.wgs ? 0 : P.findIndex((p) => /\$.* a month|a month more|more a month/.test(p) && !/keeps/.test(p)), one = P[k >= 0 ? k : 0];
+  if (P.length > 1) { bt.dataset.rest = P.filter((p) => p !== one && p !== 'counting…').join(' · '); bt.dataset.short = short ? '1' : ''; e.classList.toggle('poshort', !!bt.dataset.short); }
+  if (e.textContent !== one) e.textContent = one;
+}
+function poKey(bt) { const d = bt.dataset; return d.lever ? 'lever:' + d.lever : d.wgs ? 'wgs:' + d.wgs.split(':')[0] : d.price ? 'price:' + d.price : d.exp ? 'exp' : ''; }
+function poRest(sh) {
+  const q = PO.pick, bt = q && [...sh.querySelectorAll('button')].find((b) => poKey(b) === q.key);
+  if (!bt || !q.rest) return;
+  const d = document.createElement('div');
+  d.className = 'porest' + (bt.closest('.dk') ? ' dk' : '');
+  d.innerHTML = q.rest.split(' · ').map((p) => '<span class="plc' + (q.short && /keeps/.test(p) ? ' r' : '') + '">' + esc(calmCap(p)) + '</span>').join('');
+  (bt.closest('.seg, .wgseg, .exp') || bt).insertAdjacentElement('afterend', d);
+}
+// This island's own month in a few rows: what goes out, what comes back. No rules, no prices.
+function poMonth(s) {
+  const m = moneySources(s);
+  if (!m) return '';
+  const sum = (L, re, no) => L.reduce((a, o) => a + (re.test(o.key) !== !!no ? o.n : 0), 0), c = m.costs, i = m.income;
+  const wages = sum(c, /^wages$/), cart = sum(c, /^carters$/), rest = sum(c, /^(wages|carters)$/, true), home = sum(i, /^(rent|shop)$/), ship = sum(i, /^exp:/), other = sum(i, /^(rent|shop|exp:.*)$/, true);
+  const R = [['worker', 'Wages you pay', wages], ['home', 'Rent and shopping', home], ['anchor', 'The ship buys', ship], ['road', 'Carters', cart], ['coin', 'Upkeep and town', rest], ['coin', 'Other income', other]].filter((r) => Math.round(r[2]));
+  const top = Math.max(1, ...R.map((r) => Math.abs(r[2]))), sg = (n) => (n < 0 ? '−' : '+') + money$(Math.abs(Math.round(n)));
+  return '<div class="pomon dk"><h4>Your last month</h4>' + R.map((r) => '<div class="pom' + (r[2] < 0 ? ' o' : '') + '">' + iconSvg(r[0]) + '<span>' + r[1] + '</span><i style="width:' + Math.round(100 * Math.abs(r[2]) / top) + '%"></i><b>' + sg(r[2]) + '</b></div>').join('') +
+    '<div class="pom sum"><span></span><span>Left for you</span><span></span><b' + (m.result < 0 ? ' class="poshort"' : '') + '>' + sg(m.result) + '</b></div></div>';
+}
+function poDesk(sh) {
+  // (no paragraphs: what the last change did stays, one line)
+  for (const e of sh.querySelectorAll('p.sub, p.rule, .flowrules')) e.remove();
+  for (const e of sh.querySelectorAll('h4')) { const n = e.nextElementSibling; if (/^The ship buys/.test(e.textContent) && !(n && n.classList.contains('exp'))) e.remove(); }
+  // (the price and the wage as they are set now)
+  const s = APP.state, hd = (k) => { const b = sh.querySelector('[data-lever=' + k + ']'); return b && b.closest('.seg').previousElementSibling; }, rk = typeof richK === 'function' ? richK(s) : 1;
+  if (hd('rent')) hd('rent').textContent = 'Rent: $' + (LEVELS[1].rent / LEVELS[1].people * rk * LEVERS.rent[s.lev.rent].mult).toFixed(2) + ' a person';
+  if (hd('wages')) hd('wages').textContent = 'Wages: $' + Math.round(wageNow(s) * LEVERS.wages[s.lev.wages].mult) + ' a worker';
+  for (const e of sh.querySelectorAll('p.after')) if (/first payday/.test(e.textContent)) e.classList.add('pon');
+  for (const e of sh.querySelectorAll('h4.ph')) e.textContent = e.textContent.replace(/\s*\(.*$/, '');
+  for (const b of sh.querySelectorAll('[data-exp]')) { const em = b.querySelector('em'), on = b.classList.contains('on'), t = b.querySelector('b'); t.textContent = t.textContent.replace(/: export$/, ': sold').replace(/: keep$/, ': kept'); if (em) em.parentNode.replaceChildren(on ? 'Keep it: ' : 'Sell it: ', em); }
+  const m = sh.querySelector('#dkMore');
+  if (m && !sh.querySelector('.pomon')) { const h = poMonth(APP.state); if (h) m.insertAdjacentHTML('afterend', h); }
+  poRest(sh);
+}
+function poWalk(e) {
+  if (/^(svg|STYLE|SCRIPT|CANVAS|IMG|INPUT|TEXTAREA|SELECT)$/i.test(e.tagName)) return;
+  if (e.matches(PO.drop)) { if (!e.hidden) e.hidden = true; return; }
+  const free = !e.closest('button, summary, [role=button]');
+  // (a child that the game fills in later keeps its place: only the words around it change)
+  if (plLeaf(e) && !(e.children.length && e.closest('#bar')) && [...e.children].every((c) => !c.id && !Object.keys(c.dataset).length)) {
+    const t = e.textContent.replace(/\s+/g, ' ').trim();
+    if (!t) return;
+    const u = free && /^\([^()]*[a-z][^()]*\)$/.test(t) ? '' : poSay(t, free);
+    if (u !== t) e.textContent = u;
+    if (e.dataset.pv || (e.parentElement.dataset.wgs && e.tagName === 'SPAN')) poChoice(e, t, u);
+    return;
+  }
+  for (const c of [...e.childNodes]) {
+    if (c.nodeType === 1) poWalk(c);
+    else if (c.nodeType === 3) { const t = c.textContent.replace(/\s+/g, ' ').trim(), u = t && poSay(t, free); if (u && u !== t) c.textContent = c.textContent.replace(/\S[\s\S]*\S|\S/, () => u); }
+  }
+}
+function poRoot(n) { let e = n.nodeType === 1 ? n : n.parentElement; while (e && e.parentElement && e.parentElement !== document.body) e = e.parentElement; return e && e.parentElement ? e : null; }
+function poSeen(list) {
+  if (!poOn()) return;
+  const S = new Set();
+  for (const m of list) {
+    const t = m.type === 'characterData' ? [m.target.parentElement] : m.addedNodes;
+    for (const n of t) { const e = n && (n.nodeType === 1 ? n : n.parentElement); if (e && e.isConnected) S.add(e); }
+  }
+  for (const e of S) { const r = poRoot(e); if (r && r.id && !PO.skip.test(r.id)) try { poWalk(e); } catch (x) { /* its words stay */ } }
+}
+{
+  const _do = deskOpen;
+  deskOpen = function () {
+    const r = _do.apply(this, arguments), sh = $('sheet');
+    if (poOn() && sh) try { poDesk(sh); } catch (e) { /* the desk as it was */ }
+    return r;
+  };
+  const _sc = sheetClose;
+  sheetClose = function () { PO.pick = null; return _sc.apply(this, arguments); };
+  // (before the button's own hand: it opens the sheet anew)
+  document.addEventListener('click', (ev) => {
+    const b = ev.target.closest && ev.target.closest('#sheet [data-lever], #sheet [data-wgs], #sheet [data-price], #sheet [data-exp]');
+    if (b && poOn()) PO.pick = { key: poKey(b), rest: b.dataset.rest || '', short: b.dataset.short };
+  }, true);
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    if (!PO.eye && typeof MutationObserver === 'function') { PO.eye = new MutationObserver(poSeen); PO.eye.observe(document.body, { childList: true, subtree: true, characterData: true });
+      // (what stood on the screen before the eye opened)
+      poSeen([{ type: 'childList', addedNodes: [...document.body.children] }]);
+      const st = document.createElement('style');
+      st.id = 'poCss';
+      st.textContent = `.nmw .nm { padding-left: 0; padding-right: 0; margin: 0; }
+#sheet .pomon { margin: 14px 0 4px; } #sheet .pomon h4 { margin: 0 0 6px; }
+#sheet .pom { display: grid; grid-template-columns: 22px minmax(0, 11em) 1fr auto; align-items: center; gap: 10px; min-height: 34px; font-size: 15px; border-top: 1px solid rgba(58, 42, 31, .12); }
+#sheet .pom .ic { width: 20px; height: 20px; fill: var(--teal2); } #sheet .pom i { display: block; height: 10px; border-radius: 5px; background: var(--teal); min-width: 3px; } #sheet .pom.o i { background: #c9a36a; }
+#sheet .pom b { font-variant-numeric: tabular-nums; text-align: right; } #sheet .pom.sum { border-top: 2px solid rgba(58, 42, 31, .35); font-weight: 800; }
+#sheet .poshort { color: var(--red, #b3372a) !important; font-weight: 700; } #sheet .on .poshort { color: inherit !important; }
+#sheet .after.pon { background: none; border: 0; box-shadow: none; color: var(--ink2); font-weight: 400; } #sheet .porest { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; } #sheet .porest .r { color: #b3372a; }`;
+      document.head.appendChild(st);
+    }
     return r;
   };
 }
@@ -101857,14 +102120,18 @@ function nmDress(root) {
       e.textContent = m[0]; act(e, key); f.appendChild(e);
       at = m.index + m[0].length;
     }
-    if (at) { f.appendChild(document.createTextNode(t.slice(at))); n.replaceWith(f); }
+    if (at) {
+      f.appendChild(document.createTextNode(t.slice(at)));
+      // (in a row that lays its parts out side by side the words stay one part, or "Shops &" and "markets" fall apart)
+      if (/flex|grid/.test(getComputedStyle(n.parentElement).display)) { const one = document.createElement('span'); one.className = 'nmw'; one.appendChild(f); n.replaceWith(one); } else n.replaceWith(f);
+    }
   }
 }
 {
   const _hi = hudInit;
   hudInit = function () {
     const r = _hi.apply(this, arguments), st = document.createElement('style');
-    st.textContent = '.nm { cursor: pointer; } span.nm { text-decoration: underline dotted; text-underline-offset: 3px; padding: 11px 2px; margin: 0 -2px; } .nmr .nmn { text-decoration: underline dotted; text-underline-offset: 3px; }' +
+    st.textContent = '.nmw, #sheet .wgsec h5 > .nmw { font: inherit; color: inherit; } .nm { cursor: pointer; } span.nm { text-decoration: underline dotted; text-underline-offset: 3px; padding: 11px 2px; margin: 0 -2px; } .nmr .nmn { text-decoration: underline dotted; text-underline-offset: 3px; }' +
       ' .nm:focus-visible { outline: 3px solid var(--teal); outline-offset: 2px; border-radius: 8px; } #calmGoals .keep.nmr { min-height: 40px; box-sizing: border-box; }' +
       ' @media (hover: hover) { .nm:hover, .nmr:hover .nmn { text-decoration-style: solid; } }';
     document.head.appendChild(st);
