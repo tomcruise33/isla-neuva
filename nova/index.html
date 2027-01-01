@@ -32218,10 +32218,13 @@ function srNb(road, i) {
   if (y > 0 && road[i - MAP_W]) out.push(i - MAP_W);
   return out;
 }
-// Tiles whose road must stay on the tile's middle: track, bridges and their ramps, roundabouts, extra lanes, water.
+// Tiles whose road must stay on the tile's middle: a railway, bridges and their ramps, roundabouts, extra lanes, water.
+// A tram's rails do not count (1 Jan 2027, tom: "laying the tram deforms everything"): they lie in the street's lanes and
+// follow its line, as the tram does (iso.js tramRailLines, pathAt). Until then a curved road with a tram on it fell back to
+// steps from tile to tile. TUNE.tramPin: as before (and while the tram is drawn the old way, down the tiles' middles).
 function srPinned(state) {
   const out = new Set();
-  for (const k of ['tram', 'rail', 'rbt']) for (const i of state[k] || []) out.add(i);
+  for (const k of TUNE.tramPin || TUNE.tramRunOff ? ['tram', 'rail', 'rbt'] : ['rail', 'rbt']) for (const i of state[k] || []) out.add(i);
   for (const k in state.lanes || {}) if (state.lanes[k] > 1) out.add(+k);
   for (const k in state.bridges || {}) { const i = +k; for (const d of [0, 1, -1, MAP_W, -MAP_W]) out.add(i + d); }
   if (state.world && state.world.span) for (const k in state.world.span) out.add(+k);
@@ -54855,6 +54858,30 @@ const ISO = (() => {
       }
     }
   }
+  // How far a stop on tile i moves from its place by a straight street: where the street's line runs off the tile's middle
+  // (a curved road) the sign and those who wait stand beside that line, on the side nearer to her; at a slanted crossing in
+  // the nearest corner that no street runs through.
+  function tramStopOff(s, i) {
+    if (TUNE.tramPin || !s.sr || typeof fgLines !== 'function') return [0, 0];
+    const c = simCache(s), M = c.tmvOff || (c.tmvOff = new Map()); let v = M.get(i);
+    if (v) return v;
+    const x = i % MAP_W, y = (i / MAP_W) | 0, L = [], geo = otRingGeo(s), q = geo && geo.get(i), m = fgMid(s, i), x0 = x + 0.82, y0 = y + 0.82;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (inMap(x + dx, y + dy) && s.road[tileIdx(x + dx, y + dy)]) L.push(...otaRoad(s, tileIdx(x + dx, y + dy)));
+    const far = (a, b) => otaSegD(a, b, L);
+    let to = [x0, y0];
+    if (q) {
+      const k = SR.n >> 1, o = q.pts[k], a = q.pts[k - 1], b = q.pts[k + 1], l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+      let nx = -(b[1] - a[1]) / l, ny = (b[0] - a[0]) / l; if (nx + ny < 0) { nx = -nx; ny = -ny; }
+      to = [o[0] + nx * 0.44, o[1] + ny * 0.44];
+    }
+    if (far(to[0], to[1]) < 0.3) {
+      const o = q ? q.pts[SR.n >> 1] : m; let best = 1e9, at = null;
+      for (const r of [0.45, 0.6, 0.75, 0.9]) for (let k = 0; k < 16; k++) { const a = o[0] + Math.cos(k * Math.PI / 8) * r, b = o[1] + Math.sin(k * Math.PI / 8) * r, w = r + 0.5 * Math.hypot(a - x0, b - y0); if (w < best && far(a, b) >= 0.42) { best = w; at = [a, b]; } }
+      if (at) to = at;
+    }
+    M.set(i, (v = [to[0] - x0, to[1] - y0]));
+    return v;
+  }
   // The tram's rails where the tram drives (sim/tramrun.js): one track in each lane, round the corners and a roundabout
   // as the vehicles go, and the way over from lane to lane at the end of the line.
   const TRAM_GAUGE = 0.042;
@@ -55067,7 +55094,7 @@ const ISO = (() => {
       const T = tramLines(s);
       T.lines.forEach((L, k) => {
         // (track too short for a tram: no stop signs either)
-        if (L.go) for (const st of L.stops) { const x = st % MAP_W, y = (st / MAP_W) | 0; out.push({ k: L.metro ? 'metro' : 'stop', x: x + 0.82, y: y + 0.82 }); }
+        if (L.go) for (const st of L.stops) { const x = st % MAP_W, y = (st / MAP_W) | 0; const o = tramStopOff(s, st); out.push({ k: L.metro ? 'metro' : 'stop', x: x + 0.82 + o[0], y: y + 0.82 + o[1] }); }
         if (L.metro || !L.go || L.path.length < 2 || (typeof tmvOn === 'function' && tmvOn(s))) return;
         const len = L.path.length - 1, q = pingpong(t * 1.3 + k * 5, len, 1.5);
         const [x, y, dx, dy] = pathAt(L.path, Math.min(len - 0.001, q.pos)), h = head8(dx * q.dir, dy * q.dir), f = [Math.round(h[0]), Math.round(h[1])];
@@ -55591,7 +55618,14 @@ const ISO = (() => {
     const tram = ui.tool === 'tram', belt = ui.tool === 'belt', plan = tram ? tramPlan(s, ui.stroke) : belt ? beltPlan(s, ui.stroke) : railPlan(s, ui.stroke), bad = new Set(plan.bad.map((b) => b.i));
     const g = R.ctx, d = R.dpr;
     g.setTransform(d, 0, 0, d, 0, 0);
-    for (const i of ui.stroke) { const x = i % MAP_W, y = (i / MAP_W) | 0; diamond(R, x + 0.1, y + 0.1, x + 0.9, y + 0.9, bad.has(i) ? 'rgba(196,85,63,.45)' : tram ? 'rgba(70,90,120,.38)' : 'rgba(120,85,50,.42)', bad.has(i) ? '#a33a28' : '#fbf3df', 1.6, [5, 3]); }
+    // (a tram's rails follow the street's own line, so its preview does too)
+    const flow = tram && !TUNE.tramPin && typeof srGeo === 'function' ? otRingGeo(s) : null, lines = [];
+    for (const i of ui.stroke) { const x = i % MAP_W, y = (i / MAP_W) | 0, fl = flow && !bad.has(i) && flow.get(i); if (fl) { lines.push(fl.pts); continue; } diamond(R, x + 0.1, y + 0.1, x + 0.9, y + 0.9, bad.has(i) ? 'rgba(196,85,63,.45)' : tram ? 'rgba(70,90,120,.38)' : 'rgba(120,85,50,.42)', bad.has(i) ? '#a33a28' : '#fbf3df', 1.6, [5, 3]); }
+    if (lines.length) {
+      const way = () => { g.beginPath(); for (const l of lines) l.forEach((z, k) => { const c = P(z[0], z[1], 0); if (k) g.lineTo(c[0], c[1]); else g.moveTo(c[0], c[1]); }); };
+      g.lineCap = 'butt'; g.lineJoin = 'round'; way(); g.strokeStyle = 'rgba(70,90,120,.38)'; g.lineWidth = APP.view.z * 0.62; g.stroke();
+      way(); g.setLineDash([5, 3]); g.strokeStyle = '#fbf3df'; g.lineWidth = 2; g.stroke(); g.setLineDash([]);
+    }
     const blk = ui.strokeBlock;
     if (blk) { const bx = blk.i % MAP_W, by = (blk.i / MAP_W) | 0; diamond(R, bx + 0.04, by + 0.04, bx + 0.96, by + 0.96, 'rgba(196,85,63,.6)', '#a33a28', 2.4); }
     const last = ui.stroke[ui.stroke.length - 1], p = P(last % MAP_W + 0.5, ((last / MAP_W) | 0) + 0.5, 0), afford = s.money >= plan.cost;
@@ -55601,7 +55635,7 @@ const ISO = (() => {
     // the tram: where its stops will be, and under the price who would ride, where to, and its month (ui/tramline_ui.js)
     const see = tram && !plan.bad.length && typeof tlnStroke === 'function' ? tlnStroke(s, ui.stroke) : null;
     if (see) {
-      for (const i of see.stops) { const q = P(i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5, 0); uiDraw(R, stopSprite(R), q[0], q[1] - 8); }
+      for (const i of see.stops) { const l = flow && flow.get(i), m = l ? l.pts[SR.n >> 1] : fgMid(s, i), q = P(m[0], m[1], 0); uiDraw(R, stopSprite(R), q[0], q[1] - 8); }
       let sp = labelSprite(R, see.text, see.ok);
       // (a phone: without the places)
       if (sp.w > R.w - 12 && see.ok) sp = labelSprite(R, see.short, see.ok);
@@ -55936,7 +55970,7 @@ const ISO = (() => {
       for (const L of T.lines) {
         if (L.stops.length < 2) continue;
         for (const i of L.stops) {
-          const x = i % MAP_W, y = (i / MAP_W) | 0;
+          const so = tramStopOff(s, i), x = i % MAP_W + so[0], y = ((i / MAP_W) | 0) + so[1];
           for (let j = 0; j < per && st.drawn < wcap; j++) {
             // each waits from a moment in the first half hour and boards at a moment in the last
             const r = h2(i * 3 + j, 17);
