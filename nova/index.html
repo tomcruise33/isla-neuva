@@ -104075,6 +104075,100 @@ function prHitAt(sx, sy) {
   };
 }
 
+// ---- src/ui/goldsay_ui.js
+// The Money sheet says what to do first, and the vault shows itself when it is of use (2 Jan 2027, night). tom, October 1944,
+// minus $72,167: "why did I notice the gold only now": the vault stood at the very bottom of the sheet under nine lines of
+// text, both buttons pale, and the last green button offered "Shut coffee finca · saves $64 a month" on a month of thousands.
+// 1. Top of the sheet, under the verdict: one sentence and one button, the panel's own best step (ui/thrift_ui.js thFixOf:
+//    homes on credit, the export chain, the gate ...). A shut that saves less than GS.small of the month's costs is no step.
+// 2. The vault: with spare money above GS.keep months of costs and room in it, its sentence and "Put $X in gold" stand at
+//    the top (when no step stands there), and a notice says so once a year. Below zero with no gold it is not shown at all.
+// 3. "What changed since", and "Where it comes from" with the rules' notes and the vault's table, fold under one line each.
+// State: state.gold.told (the year of the last notice). Off: TUNE.goldSayOff.
+if (TUNE.goldSayOff === undefined) TUNE.goldSayOff = false;
+const GS = { small: 0.02, least: 250, keep: 3 };
+
+function gsCosts(s) { try { return Math.round(goldCap(s) / GOLD.months); } catch (e) { return 0; } }
+// The vault's offer now: { n (dollars of gold), cost, line } or null.
+function gsOffer(s) {
+  if (TUNE.goldSayOff || typeof goldOn !== 'function' || !goldOn(s) || s.stage < GOLD.stage || !s.lastReceipt) return null;
+  const step = goldStep(s), cost = goldCost(step);
+  if (goldBuyWhy(s, step) || s.money - cost < GS.keep * gsCosts(s)) return null;
+  return { n: step, cost, line: 'Spare money. Gold in the vault pays the months that end below zero.' };
+}
+// The step that stands at the top: { line, key, label, gold } or null.
+function gsTop(s, w) {
+  if (TUNE.goldSayOff) return null;
+  let q = null;
+  try { q = w && w.trend !== 'earn' || s.money < 0 ? thFixOf(s) : null; } catch (e) { q = null; }
+  if (q && q.fix && q.fix.key && !q.fix.poor && !gsSmall(s, q.fix.label)) return { line: q.o.line || '', key: q.fix.key, label: q.fix.label };
+  const g = gsOffer(s);
+  return g ? { line: g.line, key: 'gold', label: 'Put ' + money$(g.n) + ' in gold', gold: g.n } : null;
+}
+// a saving too small to be a step on this island
+function gsSmall(s, label) {
+  const m = /saves \$([\d,]+) a month/.exec(label || '');
+  return !!m && +m[1].replace(/,/g, '') < Math.max(GS.least, GS.small * gsCosts(s));
+}
+{
+  const _mh = mwHelp;
+  mwHelp = function (s, w) {
+    const out = _mh.apply(this, arguments);
+    if (TUNE.goldSayOff) return out;
+    const top = gsTop(s, w), keep = out.filter((f) => !gsSmall(s, f.label) && !(top && f.key === top.key));
+    // (the earning step the first rule left out because a small shut stood before it)
+    if (!keep.length && out.length) try { const f = c4EarnFix(s); if (f && f.key && !f.poor && !(top && f.key === top.key)) keep.push({ key: f.key, label: f.label }); } catch (e) { /* none */ }
+    return keep;
+  };
+  const _gh = goldHtml;
+  goldHtml = function (s) {
+    if (!TUNE.goldSayOff && s.money < 0 && !goldWorth(s)) return '';
+    return _gh.apply(this, arguments);
+  };
+  const _ch = mwCardHtml;
+  mwCardHtml = function (s, w) {
+    let h = _ch.apply(this, arguments);
+    if (TUNE.goldSayOff) return h;
+    const at = h.indexOf('<h4>Where it comes from</h4>');
+    if (at >= 0) h = h.slice(0, at) + '<details class="mwmore gsfold"><summary>Where it comes from, the rules' + (h.indexOf('<h4>The vault</h4>') >= 0 ? ', the vault' : '') + '</summary>' + h.slice(at) + '</details>';
+    // (what changed since the best months: the heading stays, its rows open on a tap)
+    const c0 = h.indexOf('<h4>What changed since'), c1 = h.indexOf('<h4>A month now</h4>');
+    if (c0 >= 0 && c1 > c0) {
+      const he = h.indexOf('</h4>', c0);
+      h = h.slice(0, c0) + '<details class="mwmore gsfold"><summary>' + h.slice(c0 + 4, he) + '</summary>' + h.slice(he + 5, c1) + '</details>' + h.slice(c1);
+    }
+    const top = gsTop(s, w), end = h.indexOf('</div>') + 6;
+    if (top) h = h.slice(0, end) + '<div class="gstop">' + (top.line ? '<p>' + esc(top.line.replace(/([^.!?])$/, '$1.')) + '</p>' : '') +
+      '<div class="btns mwh"><button class="mwfix" ' + (top.gold ? 'data-gold="buy" data-n="' + top.gold + '"' : 'data-gsfix="' + esc(top.key) + '"') + '>' + esc(top.label) + '</button></div></div>' + h.slice(end);
+    return h;
+  };
+  // the notice, once a year while the offer stands
+  const _pr = paydayRun;
+  paydayRun = function (s) {
+    const r = _pr.apply(this, arguments);
+    try {
+      const g = gsOffer(s), y = yearOf(s);
+      if (g && !(s.gold && s.gold.told >= y)) {
+        (s.gold || (s.gold = { oz: 0, paid: 0 })).told = y;
+        simLog(s, 'The treasury holds spare money. Gold in the vault would pay the months that end below zero: Money, "Put ' + money$(g.n) + ' in gold".');
+        if (typeof toastShow === 'function' && typeof APP !== 'undefined' && APP.state === s) toastShow('Spare money: the vault can keep it as gold for bad months. Tap the money.');
+      }
+    } catch (e) { /* no notice */ }
+    return r;
+  };
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('click', (e) => {
+    const b = e.target && e.target.closest ? e.target.closest('[data-gsfix]') : null;
+    if (!b) return;
+    sheetClose(); calmFix(b.dataset.gsfix);
+  });
+  const st = document.createElement('style');
+  // (a panel button whose words wrap keeps air above and below them)
+  st.textContent = 'body #calmGoals button.fix{padding-top:6px;padding-bottom:6px}.gstop{margin:10px 0 14px;padding:12px 14px;border-radius:14px;background:rgba(46,139,62,.10)}.gstop p{margin:0 0 10px;font-weight:600}.gstop .btns{margin:0}.gstop button{min-height:44px}.gsfold{margin-top:12px}.gsfold>summary{min-height:40px;display:flex;align-items:center;cursor:pointer}';
+  document.head.appendChild(st);
+}
+
 // ---- src/ui/homebook_ui.js
 // Who lives and works in every building, and how far it has paid itself back (1 Jan 2027; sim/homebook.js, docs/HOMES.md).
 // - The short card: "7 of 8 people" in place of "7 people", and under it one bar: how much of its price the building has
