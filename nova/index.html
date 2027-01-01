@@ -44802,6 +44802,98 @@ function rideStarved(s) {
   };
 }
 
+// ---- src/sim/paydraw.js
+// Who pays more wins people, from afar too (1 Jan 2027). Tom: "how come only 8 work there although they have the higher wage?" The rum
+// distillery stood at 8 of 12 on high wages. The rule was there (sim/flows.js wgBalance: the best-paid jobs fill first, from places that
+// pay less), but it counted only who can walk, and the distillery's people ride (sim/workride.js). Now a better-paid works a road joins to the
+// homes draws people too, from goods makers that pay less. Three things stay whole: the food the homes eat (with PAYDRAW.food to spare), what
+// the works itself uses (its cane field is not emptied for it, and it takes no more hands than that field can feed), and one worker everywhere. The market
+// and the harbor give nobody. Within a walk an old island keeps its rule as it was; an island of the closed circle has this one for both.
+// State: none. Off: TUNE.payDrawOff.
+const PAYDRAW = { food: 1.25, feed: 1.1, busy: 0.95 };
+if (TUNE.payDrawOff === undefined) TUNE.payDrawOff = false;
+
+function pdOpen(b) { return b.open && !b.wip && !b.cs; }
+function pdMakes(s, b, w) { const d = defOf(b); return d.rate * (w === undefined ? b.workers : w) / d.jobs * outputMult(s, b); }
+// How many hands the island's own makers of what it uses can keep busy here (all its jobs where the island makes none of it).
+function pdFed(s, b) {
+  const d = defOf(b);
+  let k = 1;
+  for (const g in d.uses || {}) {
+    let made = 0, used = 0;
+    for (const o of s.b) {
+      const q = defOf(o);
+      if (!q.jobs || !pdOpen(o)) continue;
+      if (q.makes === g) made += pdMakes(s, o, q.jobs);
+      if (q.uses && q.uses[g]) used += q.uses[g] * pdMakes(s, o, q.jobs);
+    }
+    if (made > 0 && used > 0) k = Math.min(k, made * PAYDRAW.feed / used);
+  }
+  k = Math.ceil(d.jobs * k);
+  // and what it really made last month: hands that stood idle for want of cane, or beside a full yard, call for no more. (Without this a
+  // distillery 30 tiles from its field took four hands from a grove and made not a barrel more, 4.75 a month, for $48 less.) Each good month opens room for a few.
+  const one = pdMakes(s, b, 1), L = b.last;
+  if (d.kind === 'producer' && one > 0 && L && L.m >= s.month - 2 && L.made !== undefined) k = Math.min(k, Math.max(1, Math.ceil(L.made / one / PAYDRAW.busy)));
+  return Math.min(d.jobs, k);
+}
+// How many of its workers a food works can spare: what is left over the homes' meals.
+function pdFoodSpare(s, b) {
+  const d = defOf(b), all = foodMade(s), need = foodEaten(s) * PAYDRAW.food, one = pdMakes(s, b, 1);
+  return !d.food || !d.makes || homesOccupied(s).some((h) => (h.miss || []).includes('food')) || !(one > 0) ? 0 : Math.max(0, Math.min(b.workers - 1, Math.floor((all - need) / one)));
+}
+function pdSpare(s, d, r) {
+  const q = defOf(d), u = defOf(r).uses || {};
+  if (d === r || q.kind !== 'producer' || d.workers < 2 || WG_RANK[wageOf(s, d)] >= WG_RANK[wageOf(s, r)] || u[q.makes]) return 0;
+  return foodBuilding(d) ? pdFoodSpare(s, d) : d.workers - 1;
+}
+function pdDraw(s) {
+  const nets = rideNets(s), P = resPrefix(s);
+  const want = s.b.filter((b) => defOf(b).jobs && pdOpen(b) && !b.strike && b.workers < defOf(b).jobs && WG_RANK[wageOf(s, b)] > 0)
+    .sort((a, b) => WG_RANK[wageOf(s, b)] - WG_RANK[wageOf(s, a)] || a.id - b.id);
+  for (const r of want) {
+    let room = Math.min(pdFed(s, r), Math.max(rideFoot(s, r, P), rideHands(s, r, nets))) - r.workers;
+    const donors = room > 0 ? s.b.filter((d) => defOf(d).jobs && pdOpen(d)).sort((a, b) => WG_RANK[wageOf(s, a)] - WG_RANK[wageOf(s, b)] || b.id - a.id) : [];
+    for (const d of donors) {
+      if (room <= 0) break;
+      const k = Math.min(room, pdSpare(s, d, r));
+      if (k > 0) { d.workers -= k; r.workers += k; room -= k; }
+    }
+  }
+}
+{
+  const _wb = wgBalance;
+  wgBalance = function (s) {
+    if (TUNE.payDrawOff || TUNE.rideOff) return _wb.apply(this, arguments);
+    const own = typeof clOn === 'function' && clOn(s);
+    if (!own) _wb.apply(this, arguments);
+    if (e1On() && wgMixed(s)) pdDraw(s);
+  };
+}
+// Why places stay empty at an open works, in one sentence ('' when they are filled or something else is the matter).
+function pdWhy(s, b) {
+  const d = defOf(b);
+  if (TUNE.payDrawOff || !d || !d.jobs || d.kind !== 'producer' || !pdOpen(b) || b.strike || b.workers >= d.jobs) return '';
+  const cut = rideCutText(s, b);
+  if (cut) return cut;
+  if (b.workers >= pdFed(s, b)) {
+    const u = listAnd(Object.keys(d.uses || {}).map((g) => GOODS[g].name.toLowerCase()));
+    const f = b.blocked !== 'yard' && s.b.find((o) => pdOpen(o) && (d.uses || {})[defOf(o).makes] && o.workers < defOf(o).jobs);
+    if (f) return 'More hands would stand idle: the ' + defOf(f).name.toLowerCase() + ' that feeds it has only ' + f.workers + ' of ' + defOf(f).jobs + ' workers. A higher wage there, or new homes, fill it.';
+    if (b.blocked !== 'yard' && u) return 'More hands would stand idle: its ' + u + ' comes too slowly. A field nearer, or one more, helps.';
+    return b.blocked === 'yard' ? 'More hands would stand idle: its yard is full, the carts and the ship take no more.' : '';
+  }
+  if (s.jobless > 0) return 'The people without work live too far: no road joins them to it.';
+  const top = WG_RANK[wageOf(s, b)] >= 2;
+  return 'Everybody on the island has work: ' + s.workforce + ' workers, ' + s.jobs + ' jobs. ' + (top ? 'The rest grow food, trade and load ships; new homes bring more.' : 'New homes bring more; a higher wage here draws them from works that pay less.');
+}
+{
+  const _fw = flowWhy;
+  flowWhy = function (s, b) {
+    const r = _fw.apply(this, arguments);
+    return /^Short of workers/.test(r || '') ? pdWhy(s, b) || r : r;
+  };
+}
+
 // ---- src/sim/lives.js
 // The islanders as people (1 Jan 2027, `nova/lives`; docs/LIVES.md). Tomáš, 1 Jan (from Slovak): "it is very important to
 // have people"; "people with their own lives, work, opinions, family"; "but so that it fits into the whole game".
@@ -98231,7 +98323,7 @@ function qkFold(body, key) {
     }
     if (c.contains('wgseg')) { for (const q of e.querySelectorAll('button > span')) { const p = q.textContent.split(' · '); if (p.length > 2) { const n = document.createElement('p'); n.className = 'note'; n.textContent = q.parentNode.firstElementChild.textContent + ': ' + q.textContent; more.push(n); q.textContent = p.slice(0, 2).join(' · '); } } continue; }
     if (e.tagName === 'TABLE' && c.contains('ledger')) { if (c.contains('worth')) { e.remove(); more.push(e); } else { c.add('qlast'); for (const r of [...e.querySelectorAll('tr')]) if (/^[–—-]$/.test(r.lastElementChild.textContent.trim())) r.remove(); } continue; }
-    if (c.contains('earn') || c.contains('wghead') || c.contains('hlv') || c.contains('ndg') || c.contains('ndl') || c.contains('pct') || c.contains('hold') || e.tagName === 'BUTTON' || e.tagName === 'DETAILS' || e.querySelector('button, details, canvas, img, input')) continue;
+    if (c.contains('earn') || c.contains('wgwhy') || c.contains('wghead') || c.contains('hlv') || c.contains('ndg') || c.contains('ndl') || c.contains('pct') || c.contains('hold') || e.tagName === 'BUTTON' || e.tagName === 'DETAILS' || e.querySelector('button, details, canvas, img, input')) continue;
     if (/^(P|DIV)$/.test(e.tagName) && t.length > QK.row) { e.remove(); more.push(e); }
   }
   if (!more.length) return;
@@ -98254,7 +98346,11 @@ function qkFold(body, key) {
       const t = document.createElement('template');
       t.innerHTML = out;
       for (const d of t.content.querySelectorAll('details.pcs')) { const q = d.querySelector('.pcb'); if (q) qkFold(q, d.dataset.s); }
-      const w = qkWhy(s, b), num = w && t.content.querySelector('.num');
+      // (empty places: one line says why, the red one; not the verdict above it nor the Workers part over again)
+      const red = /Short of workers/.test((t.content.querySelector('p.note:not(.good)') || {}).textContent || '');
+      const wg = red && t.content.querySelector('.wgwhy');
+      if (wg) wg.remove();
+      const w = red && b.workers < defOf(b).jobs ? '' : qkWhy(s, b), num = w && t.content.querySelector('.num');
       if (num) { const p = document.createElement('p'); p.className = 'qkw'; p.textContent = w; num.after(p); }
       // what shutting does, in one number
       const sh = t.content.querySelector('#cardOpen.shut:not(.sure)'), sm = sh && sh.querySelector('small');
@@ -98953,6 +99049,33 @@ function folkPop() {
     const t = rideCutText(s, b);
     return t ? { text: t } : r;
   };
+}
+
+// ---- src/ui/paydraw_ui.js
+// The card's Workers part says in one sentence why places stay empty (sim/paydraw.js pdWhy).
+{
+  const _ch = cardHtml;
+  cardHtml = function (s, b) {
+    const h = _ch.apply(this, arguments), t = b ? pdWhy(s, b) : '';
+    if (!t) return h;
+    const at = h.indexOf('<div class="line"><span>Workers</span>'), e = at < 0 ? -1 : h.indexOf('</div>', at);
+    return e < 0 ? h : h.slice(0, e + 6) + '<p class="wgwhy">' + esc(t) + '</p>' + h.slice(e + 6);
+  };
+}
+{
+  // and the card's first words name that cause, not always "Build homes"
+  const _bs = bStatus;
+  bStatus = function (s, b) {
+    const r = _bs.apply(this, arguments);
+    if (!r || r.good || !/^Short of workers/.test(r.text || '')) return r;
+    const t = pdWhy(s, b);
+    return t ? Object.assign({}, r, { text: 'Short of workers (' + b.workers + '/' + defOf(b).jobs + '). ' + t }) : r;
+  };
+}
+{
+  const st = document.createElement('style');
+  st.textContent = '#card .wgwhy { margin: 4px 0 8px; font-size: 14px; line-height: 1.35; color: var(--ink2); }';
+  document.head.appendChild(st);
 }
 
 // ---- src/ui/builders_ui.js
