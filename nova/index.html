@@ -30895,7 +30895,12 @@ function thChain(s) {
     if ((s.thw && s.thw.away && s.thw.away[r.g] > s.month) || LOCAL_GOODS.includes(goodNeed(r.g)) || (r.why && r.works && !/workers/.test(r.why) && !first)) continue;
     // its steps still to do, in order: the field while the works has too little, the works, the harbor
     const todo = [], begun = r.works > 0 || (r.src && have(r.src) && r.step === r.t);
-    if (!r.works || !first) { if (r.step !== r.t) todo.push(r.step); todo.push(r.t); }
+    // (the works is being built already: only what it lacks of its raw goods, not a field for a second works)
+    const rising = first && !r.works && s.b.some((b) => b.type === r.t && b.open !== false), D = BUILDINGS[r.t], raw = r.src && D.uses ? Object.keys(D.uses)[0] : '';
+    let grown = 0;
+    if (raw) for (const b of s.b) { const q = defOf(b); if (q.kind === 'producer' && b.open !== false && q.makes === raw) grown += q.rate; }
+    const short = raw ? Math.ceil((D.uses[raw] * D.rate * 0.75 - grown) / BUILDINGS[r.src].rate) : 0;
+    if (rising) { if (short > 0) todo.push(r.src); } else if (!r.works || !first) { if (r.step !== r.t) for (let k = first ? Math.max(1, short) : 1; k > 0; k--) todo.push(r.step); todo.push(r.t); }
     if (!hb) todo.push('harbor');
     if (!todo.length) continue;
     const t = todo[0], cost = todo.reduce((a, x) => a + BUILDINGS[x].cost, 0), gain = 0.7 * (r.brings * r.workers - hrBill(s, r.workers * wageNow(s) * LEVERS.wages[s.lev.wages].mult));
@@ -53398,6 +53403,7 @@ const ISO = (() => {
     }
     // (every lit lot off the screen: "Build homes" armed, 21 lots lit beyond the edge and nothing to say where; an arrow at
     // the edge points to the nearest, the view stays hers)
+    R.stats.litAway = null;
     if (BUILDINGS[ui.tool] && sp.valid.anchors && sp.valid.anchors.length) spaceAway(R, ui, sp.valid.anchors, BUILDINGS[ui.tool], t);
     const pz = ui.calmPulse;
     if (pz && performance.now() - pz.t < 1600) {
@@ -53416,12 +53422,12 @@ const ISO = (() => {
     const sh = Math.max(0, (R.w - R.canvas.clientWidth) / 2), sv = Math.max(0, (R.h - R.canvas.clientHeight) / 2), g = R.ctx;
     const x0 = sh + 34, x1 = R.w - sh - 34, y0 = sv + 34, y1 = R.h - sv - 34, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
     const H = (ui.hudRects || []).map((q) => [q[0] + sh, q[1] + sv, q[2] + sh, q[3] + sv]), under = (x, y, m) => H.some((q) => x > q[0] - m && x < q[2] + m && y > q[1] - m && y < q[3] + m);
-    let to = null, best = Infinity;
+    let to = null, lot = null, best = Infinity;
     for (const a of anchors) {
       const p = P(a[0] + def.w / 2, a[1] + def.h / 2, 0);
       if (p[0] > sh && p[0] < R.w - sh && p[1] > sv && p[1] < R.h - sv && !under(p[0], p[1], 0)) return;
       const d = Math.hypot(p[0] - cx, p[1] - cy);
-      if (d < best) { best = d; to = p; }
+      if (d < best) { best = d; to = p; lot = a; }
     }
     if (!to) return;
     // from the middle toward it, to the last place on the screen that no panel covers
@@ -53435,7 +53441,7 @@ const ISO = (() => {
     g.rotate(a); g.strokeStyle = '#fffaf0'; g.lineWidth = 4; g.lineCap = 'round'; g.lineJoin = 'round';
     g.beginPath(); g.moveTo(-9, 0); g.lineTo(9, 0); g.moveTo(2, -7); g.lineTo(9, 0); g.lineTo(2, 7); g.stroke();
     g.restore();
-    R.stats.litAway = [Math.round(at[0] - sh), Math.round(at[1] - sv)];
+    R.stats.litAway = [Math.round(at[0] - sh), Math.round(at[1] - sv), lot[0] + def.w / 2, lot[1] + def.h / 2];
   }
   function reachBadge(R, x, y, st) {
     const g = R.ctx, col = st === 'in' ? '#2e9a91' : st === 'cut' ? '#e0a52e' : '#df684c';
@@ -60106,7 +60112,7 @@ const ISO = (() => {
       return r;
     };
   }
-  return { otPlan: (s) => (OTPLAN ? OTPLAN(s) : null), create, draw, toScreen, toTile, height, ground, lotGround, pick, pickAll, mem, trim, reset, still };
+  return { otPlan: (s) => (OTPLAN ? OTPLAN(s) : null), create, draw, toScreen, toTile, height, ground, lotGround, pick, pickAll, mem, trim, reset, still, along: pathAt };
 })();
 
 // ---- src/render/atom_art.js
@@ -75669,7 +75675,12 @@ function rcOverlay(R, s, ui, t, H) {
     const line = (path, col, w, dash) => {
       if (!path || path.length < 2) return;
       g.save(); g.lineCap = 'round'; g.lineJoin = 'round'; g.beginPath();
-      path.forEach((i, k) => { const p = P(i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5, 0); if (k) g.lineTo(p[0], p[1]); else g.moveTo(p[0], p[1]); });
+      // (along the street as it is drawn and driven, not from tile to tile: tom, 1 Jan 2027, saw it zigzag beside a curved road)
+      const step = typeof ISO.along === 'function' ? 0.25 : 1;
+      for (let k = 0; k <= path.length - 1 + 1e-6; k += step) {
+        const i = path[Math.round(k)], w = step < 1 ? ISO.along(path, Math.min(k, path.length - 1.001)) : [i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5], p = P(w[0], w[1], 0);
+        if (k) g.lineTo(p[0], p[1]); else g.moveTo(p[0], p[1]);
+      }
       g.strokeStyle = 'rgba(255,250,236,.85)'; g.lineWidth = w + 4; g.setLineDash(dash || []); g.stroke();
       g.strokeStyle = col; g.lineWidth = w; g.lineDashOffset = -t * 10; g.stroke(); g.restore();
     };
@@ -84343,7 +84354,7 @@ function calmBuildingCard(s, b) {
     if (st && !st.good) line = calmShort(st.text);
   }
   // the buttons, by what she would do there
-  const up = CALMC_UP.map(calmCardQ).find(Boolean), open = calmCardQ('#cardOpen'), move = calmCardQ('#cardMoveIt') || calmCardQ('#cardMove'), rm = calmCardQ('#cardRemove');
+  const up = CALMC_UP.map(calmCardQ).find(Boolean), open = calmCardQ('#cardOpen'), mi = calmCardQ('#cardMoveIt'), move = (mi && !/with the road/.test(mi.textContent) && mi) || calmCardQ('#cardMove') || mi, rm = calmCardQ('#cardRemove');
   // C2b: what fixes the line (a home that lacks bread: the harbour, "flour by ship"; a bakery with no flour: the same)
   let fix = null;
   try {
@@ -91438,7 +91449,7 @@ function slSaw(gh) {
 }
 function slShown(q) {
   const w = SL.seen;
-  return !!w && w.type === q.type && w.cost >= slDue(q) && Math.abs(w.x - q.x) < 2 && Math.abs(w.y - q.y) < 2 && performance.now() - w.t > (turnMouse() ? 30 : 250);
+  return !!w && w.type === q.type && w.cost >= slDue(q) && Math.abs(w.x - q.x) < 2 && Math.abs(w.y - q.y) < 2 && performance.now() - w.t > (turnMouse() ? 600 : 250);
 }
 function slAsk(q) { SL.ask = q; APP.ui.ghost = { type: q.type, x: q.x, y: q.y, why: '', held: false }; }
 
@@ -98110,6 +98121,430 @@ function oneView() { return !TUNE.detailsOn && !(typeof window !== 'undefined' &
   };
 }
 
+// ---- src/ui/quiet_ui.js
+// Less to read, and every mistake can be taken back (1 Jan 2027, `nova/clarity`). Tom, on a fruit grove's card: "too much reading".
+// Four reviewers played v64 apart from each other: two paid more than a button said, two lost the Undo.
+// - A works that loses money says in ONE sentence why, and whether to keep it (qkWhy), on both cards.
+// - More: an opened section shows its short rows; every explanation stands behind "Explain" (qkFold). Nothing is thrown away.
+//   Another building opens with its sections folded.
+// - Undo also after Move and Remove, for half a minute; the × of the move's words cancels it, and the build bar steps aside meanwhile.
+// Looks and hands only: nothing here is saved or changes a rule. Off: TUNE.quietOff.
+if (TUNE.quietOff === undefined) TUNE.quietOff = false;
+const QK = { row: 46, undo: 30000, last: 0 };
+
+// ---------- why it loses, in a sentence ----------
+function qkWhy(s, b) {
+  const d = defOf(b), L = b.last;
+  if (TUNE.quietOff || d.kind !== 'producer' || !d.jobs || b.open === false || b.wip || b.cs || b.build || !L || L.m !== s.month - 1 || !(L.n < -4)) return '';
+  const full = Math.round(d.rate || 0), made = Math.round(L.made || 0), sold = Math.round((L.wsN || 0) + (L.ship || 0) + (L.shop || 0)), unit = GOOD_UNIT[d.makes] || (GOODS[d.makes] ? GOODS[d.makes].name.toLowerCase() : 'loads');
+  let r = null, c = null, why;
+  try { r = c4WorksRoot(s, b); } catch (e) { r = null; }
+  try { c = closeNet(s, b); } catch (e) { c = null; }
+  if (b.workers < d.jobs) why = 'Only ' + b.workers + ' of ' + d.jobs + ' workers came';
+  else if (r && r.line) why = r.line;
+  else if (LOCAL_GOODS.includes(goodNeed(d.makes)) && sold < full * 0.85) why = 'Homes buy ' + sold + ' of the ' + full + ' ' + unit + ' it can make';
+  else if (made < full * 0.7) why = 'It made ' + made + ' of the ' + full + ' ' + unit + ' it can';
+  else why = 'Its wages cost more than it sells';
+  return why + '.' + (c && c.net < -4 ? ' Shut, it costs more.' : '');
+}
+{
+  const _bc = calmBuildingCard;
+  calmBuildingCard = function (s, b) {
+    const m = _bc.apply(this, arguments);
+    if (!m || defOf(b).kind !== 'producer') return m;
+    const w = qkWhy(s, b);
+    if (w && (!m.line || m.line.length < 8)) { m.line = w; m.ok = false; m.plain = true; }
+    return m;
+  };
+}
+{
+  // Remove stands under More, as do Shut where it would cost her more and Move beside the button that mends something
+  const _bc = calmBuildingCard;
+  calmBuildingCard = function (s, b) {
+    const m = _bc.apply(this, arguments);
+    if (TUNE.quietOff || !m || !m.btns || !pcOn() || !qkMay(b)) return m;
+    let c = null;
+    if (defOf(b).kind === 'producer' && b.open !== false) try { c = closeNet(s, b); } catch (e) { c = null; }
+    const fix = m.btns.some((x) => x && /fixb/.test(x.cls || ''));
+    m.btns = m.btns.filter((x) => x && !(x.sel === '#cardRemove' || (x.sel === '#cardOpen' && c && c.net < -4) || (fix && /^#cardMove/.test(x.sel || ''))));
+    return m;
+  };
+}
+
+// ---------- More: rows first, words on demand ----------
+function qkRowText(e) {
+  // (a remark in brackets is an explanation)
+  const v = e.lastElementChild;
+  if (!v || v.children.length || e.children.length !== 2) return '';
+  const t = v.textContent, k = t.replace(/\s*\([^()]*\)/g, '').split(/: |; /)[0].trim();
+  if (k === t || !k) return '';
+  v.textContent = k;
+  return e.firstElementChild.textContent + ': ' + t;
+}
+function qkFold(body, key) {
+  const more = [], seen = new Set();
+  for (const e of [...body.children]) {
+    const c = e.classList, t = e.textContent.trim();
+    if (c.contains('line') && !e.querySelector('button')) {
+      const a = e.firstElementChild ? e.firstElementChild.textContent : '';
+      // (two rows of one name: the second is a detail; "Workers 5 / 5" stands in the section's title already)
+      if (seen.has(a) || (key === 'work' && a === 'Workers' && /^\d+ \/ \d+$/.test(t.slice(7)))) { e.remove(); if (seen.has(a)) more.push(e); continue; }
+      seen.add(a);
+      if (t.length > QK.row) { const x = qkRowText(e); if (x) { const p = document.createElement('p'); p.className = 'note'; p.textContent = x; more.push(p); } else if (t.length > QK.row * 1.6) { e.remove(); more.push(e); } }
+      continue;
+    }
+    if (c.contains('wgseg')) { for (const q of e.querySelectorAll('button > span')) { const p = q.textContent.split(' · '); if (p.length > 2) { const n = document.createElement('p'); n.className = 'note'; n.textContent = q.parentNode.firstElementChild.textContent + ': ' + q.textContent; more.push(n); q.textContent = p.slice(0, 2).join(' · '); } } continue; }
+    if (e.tagName === 'TABLE' && c.contains('ledger')) { if (c.contains('worth')) { e.remove(); more.push(e); } else { c.add('qlast'); for (const r of [...e.querySelectorAll('tr')]) if (/^[–—-]$/.test(r.lastElementChild.textContent.trim())) r.remove(); } continue; }
+    if (c.contains('earn') || c.contains('wghead') || c.contains('hlv') || c.contains('ndg') || c.contains('ndl') || c.contains('pct') || c.contains('hold') || e.tagName === 'BUTTON' || e.tagName === 'DETAILS' || e.querySelector('button, details, canvas, img, input')) continue;
+    if (/^(P|DIV)$/.test(e.tagName) && t.length > QK.row) { e.remove(); more.push(e); }
+  }
+  if (!more.length) return;
+  // (nothing but words in it: they are what she opened it for)
+  if (![...body.children].some((e) => !e.classList.contains('earn'))) { for (const e of more) body.appendChild(e); return; }
+  const d = document.createElement('details'), sm = document.createElement('summary');
+  d.className = 'qkx'; d.dataset.s = 'x-' + key;
+  if (PCARD.open['x-' + key]) d.setAttribute('open', '');
+  sm.textContent = 'Explain';
+  d.appendChild(sm);
+  for (const e of more) d.appendChild(e);
+  body.appendChild(d);
+}
+{
+  const _cf = cardFoot;
+  cardFoot = function (html) {
+    const out = _cf.apply(this, arguments), s = APP.state, b = APP.ui.sel && s && bById(s, APP.ui.sel);
+    if (TUNE.quietOff || !b || !pcOn()) return out;
+    try {
+      const t = document.createElement('template');
+      t.innerHTML = out;
+      for (const d of t.content.querySelectorAll('details.pcs')) { const q = d.querySelector('.pcb'); if (q) qkFold(q, d.dataset.s); }
+      const w = qkWhy(s, b), num = w && t.content.querySelector('.num');
+      if (num) { const p = document.createElement('p'); p.className = 'qkw'; p.textContent = w; num.after(p); }
+      // what shutting does, in one number
+      const sh = t.content.querySelector('#cardOpen.shut:not(.sure)'), sm = sh && sh.querySelector('small');
+      if (sh && b.open) {
+        const m = /Shut down · ([−+])(\$[\d,]+) a month/.exec(sh.textContent);
+        if (sm) sm.remove();
+        if (m) sh.textContent = m[1] === '−' ? 'Shut down · costs you ' + m[2] + ' a month' : 'Shut down · saves ' + m[2] + ' a month';
+        else if (/saves \$0 /.test(sh.textContent)) sh.textContent = 'Shut down · saves nothing';
+      }
+      return t.innerHTML;
+    } catch (e) { return out; }
+  };
+  const _co = cardOpen;
+  cardOpen = function (id) {
+    if (!TUNE.quietOff && id !== QK.last) { QK.last = id; for (const k in PCARD.open) if (k !== 'needs') PCARD.open[k] = false; }
+    return _co.apply(this, arguments);
+  };
+}
+
+// ---------- Undo after Move and Remove ----------
+// What the move or the removal changed on the building and beside it, kept in hand for half a minute.
+function qkFree(s, b, w) {
+  const occ = occMap(s);
+  for (let y = w.y; y < w.y + w.h; y++) for (let x = w.x; x < w.x + w.w; x++) { const i = tileIdx(x, y), o = occ[i]; if ((o && o !== b.id) || s.road[i]) return false; }
+  return true;
+}
+// (the records other parts keep by the building's id, one and two levels deep)
+function qkRecs(s, id) {
+  const L = [], look = (o, d) => { for (const k in o) { const v = o[k]; if (!v || typeof v !== 'object' || Array.isArray(v) || ArrayBuffer.isView(v) || k[0] === '_') continue; if (v[id] !== undefined) L.push([v, id, v[id]]); if (d < 2) look(v, d + 1); } };
+  look(s, 0);
+  return L;
+}
+// (only what stands for itself: a harbor, a station, a power line's end take more with them than they can bring back)
+function qkMay(b) { const d = defOf(b); return !TUNE.quietOff && calmOn() && d && !b.wip && !b.cs && !b.ot && !b.qt && (b.type === 'casita' || d.kind === 'producer' || d.kind === 'deco' || ['market', 'chapel', 'school', 'clinic', 'park'].includes(b.type)); }
+{
+  const _ta = tapAt;
+  tapAt = function () {
+    const mv = moveOn(), s = APP.state, b = mv && bById(s, mv.id);
+    if (!b || !qkMay(b)) return _ta.apply(this, arguments);
+    const was = Object.assign({}, b), m0 = s.money, tr = s.terrain.slice(), r = _ta.apply(this, arguments);
+    if (b.x !== was.x || b.y !== was.y) {
+      const wood = []; for (let i = 0; i < tr.length; i++) if (tr[i] !== s.terrain[i]) wood.push(i);
+      const keep = {}; for (const k of ['x', 'y', 'w', 'h', 'f', 'ox', 'oy', 'sl', 'gw', 'fell', 'oldWorks']) keep[k] = was[k];
+      calmUndoSet({ kind: 'moved', id: b.id, was: keep, paid: m0 - s.money, wood });
+    }
+    return r;
+  };
+  const _ra = removeAt;
+  removeAt = function (s) {
+    const on = s === APP.state && QK.hand, b = on && bById(s, on), may = b && qkMay(b), at = may ? s.b.indexOf(b) : -1, recs = may ? qkRecs(s, b.id) : null, m0 = s.money, r = _ra.apply(this, arguments);
+    if (may && r && !r.why && !s.b.includes(b)) QK.gone = { kind: 'gone', id: 0, b, at, recs, back: s.money - m0 };
+    return r;
+  };
+  const _cc = cardConfirm;
+  cardConfirm = function (id, what, act) {
+    if (what !== 'remove' || TUNE.quietOff) return _cc.apply(this, arguments);
+    return _cc.call(this, id, what, () => {
+      QK.hand = id; QK.gone = null;
+      try { act(); } finally { QK.hand = 0; }
+      if (QK.gone) { calmUndoSet(QK.gone); QK.gone = null; }
+    });
+  };
+  const _ur = calmUndoRun;
+  calmUndoRun = function () {
+    const u = CALM.undo, s = APP.state;
+    if (!u || (u.kind !== 'moved' && u.kind !== 'gone')) return _ur.apply(this, arguments);
+    calmUndoSet(null);
+    const b = u.kind === 'gone' ? u.b : bById(s, u.id);
+    if (!b) return;
+    if (!qkFree(s, b, u.was || b)) { toastShow('Its old lot is taken now.'); return; }
+    if (u.kind === 'gone') {
+      if (s.money < u.back) { toastShow('Not enough money to take it back (' + money$(u.back) + ').'); return; }
+      s.b.splice(Math.min(u.at, s.b.length), 0, b);
+      for (const [o, k, v] of u.recs) if (o[k] === undefined) o[k] = v;
+      s.money -= u.back;
+    } else {
+      for (const c of s.carts) if ((c.dest === b.id && c.st === 'go') || c.home === b.id) cartAbort(s, c);
+      for (const k in u.was) if (u.was[k] === undefined) delete b[k]; else b[k] = u.was[k];
+      s.ver++;
+      for (const i of u.wood) if (s.terrain[i] === GRASS && !s.road[i] && !occMap(s)[i]) s.terrain[i] = FOREST;
+      if (u.wood.length) s.tver = (s.tver || 0) + 1;
+      s.money += u.paid;
+      if (APP.ui.sel === b.id) cardClose();
+    }
+    s.ver++;
+    try { audioCue(u.kind === 'gone' ? 'place' : 'remove'); } catch (e) { /* no sound */ }
+    hudUpdate(); guideRender();
+  };
+  const _us = calmUndoSet;
+  calmUndoSet = function (u) {
+    const r = _us.apply(this, arguments);
+    if (CALM.undo && !TUNE.quietOff) { clearTimeout(CALM.undoTimer); CALM.undoTimer = setTimeout(() => calmUndoSet(null), QK.undo); }
+    return r;
+  };
+}
+
+// ---------- while a building is being moved ----------
+{
+  const _gd = guideDismiss;
+  guideDismiss = function () { if (!TUNE.quietOff && moveOn()) { toolSet('look'); return; } return _gd.apply(this, arguments); };
+  const _hu = hudUpdate;
+  hudUpdate = function () { const r = _hu.apply(this, arguments); document.body.classList.toggle('qkoff', !!TUNE.quietOff); document.body.classList.toggle('qkmove', !TUNE.quietOff && calmOn() && !!moveOn()); return r; };
+  const _ts = toolSet;
+  toolSet = function () { const r = _ts.apply(this, arguments); document.body.classList.toggle('qkmove', !TUNE.quietOff && calmOn() && !!moveOn()); return r; };
+  const _ms = moveStart;
+  moveStart = function () { const r = _ms.apply(this, arguments); document.body.classList.toggle('qkmove', !TUNE.quietOff && calmOn() && !!moveOn()); return r; };
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    if ($('qkCss')) return r;
+    const st = document.createElement('style');
+    st.id = 'qkCss';
+    st.textContent = `
+body.calm #calmGoals button.fix.qk2 { background: var(--paper2); color: var(--ink); }
+#card .qkx { margin-top: 8px; } #card .qkx > summary { display: inline-flex; align-items: center; min-height: 40px; cursor: pointer; list-style: none; font-size: 14px; font-weight: 700; color: var(--ink2); text-decoration: underline dotted; text-underline-offset: 3px; -webkit-tap-highlight-color: transparent; }
+#card .qkx > summary::-webkit-details-marker { display: none; }
+#card .qkw { margin: 0 0 10px; font-size: 15px; font-weight: 700; line-height: 1.35; }
+#card .ledger.qlast tr > :nth-child(2):not(:last-child) { display: none; }
+#calmCard .pcst b span, #card .wghead span span, #card .wghead b span { display: inline; }
+body.calm:not(.qkoff) #calmCard .hbb.done, body.calm:not(.qkoff) #calmCard .lvcap, body.calm:not(.qkoff) #calmCard:has(.cl.plain) .hbb, body.calm:not(.qkoff) #calmCard .pcf ~ .cl { display: none; }
+body.calm.qkmove #bar, body.calm.qkmove #done { visibility: hidden; pointer-events: none; }
+`;
+    document.head.appendChild(st);
+    return r;
+  };
+}
+
+// ---------- the arrow at the edge ----------
+// (a reviewer tapped it: it looks like a button. It points to the nearest lit place; HER tap on it takes the view there.)
+{
+  const _ta = tapAt;
+  tapAt = function (x, y) {
+    const a = !TUNE.quietOff && BUILDINGS[APP.ui.tool] && APP.R && APP.R.stats && APP.R.stats.litAway;
+    if (a && Math.hypot(x - a[0], y - a[1]) < 30) { APP.ui.ghost = null; cameraFlyTo(a[2], a[3], APP.view.z); return; }
+    return _ta.apply(this, arguments);
+  };
+}
+
+// ---------- the story offers what has guests and a place ----------
+// (a hotel sold before any line brings visitors stood empty; the Cloud Pier was sold where no lot could hold it)
+function qkGuests(s) {
+  let n = 0;
+  try { for (const hb of portHarbours(s)) { const P = s.port && s.port[hb.id]; if (P) n += portLinesOf(P).filter((l) => PORT_OFFERS[l.k] && PORT_OFFERS[l.k].pax).length; } } catch (e) { return true; }
+  for (const k in s.air || {}) if (s.air[k] && s.air[k].routes) n += s.air[k].routes.length;
+  return n > 0 || s.b.some((b) => b.lastGuests > 0);
+}
+{
+  const _ys = yrStop;
+  yrStop = function (s, id) {
+    const r = _ys.apply(this, arguments);
+    if (TUNE.quietOff || !r || !r.open || r.on) return r;
+    if (id === 'hotel' && !qkGuests(s)) return Object.assign({}, r, { open: false, sub: 'no guests yet' });
+    if (id === 'cloudpier' && !awuPlace(s)) return Object.assign({}, r, { open: false, sub: 'no room yet' });
+    return r;
+  };
+  const _yh = yrStopHtml;
+  yrStopHtml = function (s, id) {
+    const h = _yh.apply(this, arguments);
+    if (TUNE.quietOff || (id !== 'hotel' && id !== 'cloudpier')) return h;
+    const w = { 'no guests yet': 'First a passenger line at the harbor or an air route: they bring the guests.', 'no room yet': 'It needs power and free ground beside a stop or a station.' }[yrStop(s, id).sub];
+    return w ? h.replace('</p>', ' ' + esc(w) + '</p>') : h;
+  };
+}
+
+// ---------- one red button on the goals panel ----------
+// (the reviewers disagreed: two praised a button for every problem, one lost the way among five red ones. Every button stays and
+// works; the first is red. TUNE.allRed: all of them.)
+if (TUNE.allRed === undefined) TUNE.allRed = false;
+{
+  const _cs = calmShare;
+  calmShare = function (G) { const v = _cs.apply(this, arguments); return !TUNE.quietOff && v > 0.99 && G.rows.some((r) => !r.ok && !r.keep) ? 0.99 : v; };
+  const _gh = calmGoalsHtml;
+  calmGoalsHtml = function () {
+    const h = _gh.apply(this, arguments);
+    if (TUNE.quietOff || TUNE.allRed || typeof h !== 'string') return h;
+    let n = 0;
+    const seen = new Set();
+    // (one thing, one button: "Cane field $1,500" stood there three times, for money, people and happiness)
+    return h.replace(/<button class="fix(?=[ "])([^"]*)"([^>]*)>[\s\S]*?<\/button>/g, (m, c, rest) => {
+      const k = (/data-fix="(tool:[a-z0-9_]+)/.exec(rest) || [])[1];
+      if (k && seen.has(k)) return '';
+      if (k) seen.add(k);
+      return /\bpoor\b/.test(c) || !n++ ? m : m.replace('class="fix' + c + '"', 'class="fix' + c + ' qk2"');
+    });
+  };
+  // the harbor stands: the tool leaves her hand (it went on asking for "a road along the coast" for a second one)
+  const _ta = tapAt;
+  tapAt = function () {
+    const s = APP.state, n = APP.ui.tool === 'harbor' ? s.b.length : -1, r = _ta.apply(this, arguments);
+    if (!TUNE.quietOff && n >= 0 && s.b.length > n && APP.ui.tool === 'harbor') { const u = CALM.undo; toolSet('look'); if (u && !CALM.undo) calmUndoSet(u); }
+    return r;
+  };
+}
+
+// ---- src/ui/whybuild.js
+// Every building says what it is for on THIS island, now (1 Jan 2027, `nova/clarity`). Tom, with the Builders' yard behind "+5 More":
+// "it is not good that I must open the plus to see others though they can be used already", and: "nothing tells me to build it, so what
+// is it for? If it is for something, let it be said somewhere. There is no logic in it."
+// 1. The row holds what has a use now. What is open but of no use yet stands pale behind "Later", with what it waits for in place of a
+//    price ("after tobacco"). Nobody is stopped: a tap on a pale one still takes it in hand (only stages and years shut a building).
+// 2. The bar's sentence carries this island's number (WHYB.now), else its general one (SHELF.say, ui/shelf_ui.js).
+// 3. What no other advice leads to (WHYB.lead) gets a row on the goals panel while it pays, one at a time, and only when the panel has room.
+// A new building of any part: whyBuild(id, { wait: (s, F) => 'after ...' or '', now: (s, F) => 'sentence with a number.' or '' }).
+// Looks and words only: nothing is saved, no rule changes. Off: TUNE.whyOff.
+if (TUNE.whyOff === undefined) TUNE.whyOff = false;
+const WHYB = { wait: {}, now: {}, lead: ['builders', 'lighthouse', 'power', 'university', 'opera'], pay: 48 };
+function whyBuild(id, o) { if (o.wait) WHYB.wait[id] = o.wait; if (o.now) WHYB.now[id] = o.now; }
+function whyOn() { return !TUNE.whyOff && shelfOn(); }
+// Homes that lack this at their next level (and could reach that level in this stage).
+function whyHomes(s, need) {
+  const c = simCache(s), k = s.month + '|' + s.ver;
+  if (c.whyK !== k) {
+    c.whyK = k; c.whyV = {};
+    for (const h of s.b) if (h.type === 'casita' && !h.build && !h.cs && h.res > 0 && LEVELS[(h.level || 1) + 1] && LEVELS[h.level + 1].stage <= s.stage) for (const n of homeMissing(s, h, h.level + 1)) c.whyV[n] = (c.whyV[n] || 0) + 1;
+  }
+  return c.whyV[need] || 0;
+}
+function whyShip(s) { return (s.lastReceipt && s.lastReceipt.exports) || 0; }
+// What a rent raised by `part` brings: on an island of the closed circle never more than the wages still allow.
+function whyRent(s, part, homes) {
+  const r = (s.lastReceipt && s.lastReceipt.rent) || 0;
+  let add = r * part * (homes === undefined ? 1 : homes);
+  if (typeof clOn === 'function' && clOn(s)) { const S = clSums(s); add = Math.min(add, Math.max(0, S.cap - S.asked)); }
+  return Math.round(add / 10) * 10;
+}
+function whyMoney(n) { return 'about +' + money$(Math.round(n / 10) * 10) + ' a month'; }
+// Dollars a month from a building no other advice names (0: none, or it stands already).
+function whyGain(s, id) {
+  const r = s.lastReceipt;
+  if (!r || s.b.some((b) => b.type === id || (id === 'builders' && defOf(b).gives === 'build'))) return 0;
+  if (id === 'lighthouse') return whyShip(s) * 0.1;
+  if (id === 'power') return whyShip(s) * PROJECT_FX.power.output;
+  if (id === 'university') return whyRent(s, PROJECT_FX.university.rent);
+  if (id === 'opera') return whyRent(s, TUNE.operaRent, 0.5);
+  // (a tenth of what she could spend from the month's plus)
+  if (id === 'builders') return Math.max(0, r.result) * BLDR.back;
+  return 0;
+}
+{
+  const homes = (n, what) => (n ? plural(n, 'home waits', 'homes wait') + ' for ' + what : '');
+  const serve = (id, need, what) => whyBuild(id, { now: (s) => { const n = whyHomes(s, need); return n ? homes(n, what) + ' to grow.' : (SHELF.say[id] || '') + ' No home waits for one now.'; } });
+  serve('chapel', 'church', 'a church'); serve('school', 'school', 'a school'); serve('clinic', 'clinic', 'a clinic'); serve('park', 'park', 'a park');
+  serve('bakery', 'bread', 'bread'); serve('butcher', 'meat', 'meat'); serve('roastery', 'coffee', 'coffee');
+  for (const t of ['garden', 'palms', 'fountain']) serve(t, 'deco', 'something green or pretty nearby');
+  whyBuild('builders', {
+    wait: (s) => (s.money < BUILDINGS.builders.cost && !((s.jobless || 0) >= 4) ? 'when you have $2,000' : ''),
+    now: (s) => { const n = Math.min(BUILDINGS.builders.jobs, s.jobless || 0), t = s.stage >= 3 ? 'school' : 'distillery'; return (n >= 2 ? 'Work for ' + (n < s.jobless ? n + ' of your ' + s.jobless : 'your ' + n) + ' without work, and no wages from you. ' : 'No wages from you. ') + 'You build twice as fast and get a tenth back: ' + money$(BUILDINGS[t].cost * BLDR.back) + ' on a ' + t + '.'; },
+  });
+  whyBuild('lighthouse', { wait: (s) => (whyShip(s) ? '' : 'after the first export'), now: (s) => 'The ship pays 10 % more: ' + whyMoney(whyShip(s) * 0.1) + '.' });
+  whyBuild('power', { now: (s) => 'Every workplace makes 10 % more' + (whyShip(s) ? ': ' + whyMoney(whyShip(s) * 0.1) + ' from the ship' : '') + ', and +3 happiness.' });
+  whyBuild('university', { now: (s) => { const g = whyRent(s, PROJECT_FX.university.rent); return '+5 happiness, and 5 % more rent' + (g ? ': ' + whyMoney(g) + '.' : ' once wages allow it. Today they do not.'); } });
+  whyBuild('opera', { now: (s) => (whyRent(s, TUNE.operaRent) ? 'Homes around it pay 10 % more rent.' : 'Homes around it pay 10 % more rent once wages allow it. Today they do not.') });
+  whyBuild('waterworks', { now: () => '+5 happiness, and the boats bring 2 more settlers a month.' });
+  whyBuild('hospital', { now: () => '+5 happiness, and half as many people leave.' });
+  whyBuild('hotel', { wait: (s) => (qkGuests(s) ? '' : 'after a passenger line'), now: () => 'Each guest spends ' + money$(H2.spend) + ' in the town; up to ' + H2.beds + ' a month.' });
+  whyBuild('cloudpier', { wait: (s) => (projectOn(s, 'power') ? '' : 'after power') });
+  whyBuild('wtower', { wait: (s, F) => (F.has.airfield ? '' : 'after an airfield') });
+  whyBuild('yachtclub', { wait: (s) => (yrHeldN(s, 'regatta') ? '' : 'after a regatta') });
+  whyBuild('guardhouse', { wait: (s, F) => (F.has.guardhouse || yrThreat(s) ? '' : 'when war nears') });
+  whyBuild('roadyard', { wait: (s, F) => (F.has.roadyard || depotNeed(s) ? '' : 'when roads wear'), now: (s) => { const n = depotNeed(s); return n ? plural(n.k, 'worn street tile', 'worn street tiles') + ' slow your carts. Its men mend them for good.' : ''; } });
+  for (const t of ['quay', 'contyard']) whyBuild(t, { wait: (s, F) => (F.has.harbor || F.has.quay ? '' : 'after a harbor') });
+  whyBuild('harbor', { now: (s) => (countHarbors(s) ? '' : 'The ship buys what you make, every month. Without it nothing is sold abroad.') });
+  whyBuild('market', { now: (s) => { let n = 0; for (const h of homesOccupied(s)) if (!homeHas(s, h, 'market')) n++; return n ? plural(n, 'home has', 'homes have') + ' no market in reach.' : ''; } });
+  // a works waits for the field it lives from; on the first two stages every step of the chain stands in the row
+  const RAW = { cigars: 'tobacco', sawmill: 'lumber', roastery: 'coffee', central: 'cane', butcher: 'cattle', steelworks: 'iron ore', armsworks: 'iron ore' };
+  for (const t in RAW) whyBuild(t, { wait: (s, F) => { const u = BUILDINGS[t] && BUILDINGS[t].uses; return !u || Object.keys(u).every((g) => F.made[g]) ? '' : 'after ' + RAW[t]; } });
+  whyBuild('cannery', { wait: (s, F) => ((F.has.fishing || 0) >= 2 ? '' : 'after more fish') });
+}
+function whyYet(s, id, F) {
+  if (TUNE.whyOff || !WHYB.wait[id] || F.ask.has(id) || APP.ui.tool === id) return '';
+  try { return WHYB.wait[id](s, F) || ''; } catch (e) { return ''; }
+}
+function whyNow(s, id) {
+  if (TUNE.whyOff) return '';
+  let t = '';
+  try { t = (WHYB.now[id] && WHYB.now[id](s, shelfFacts(s))) || ''; } catch (e) { t = ''; }
+  // (what makes goods says what its month would bring here; the same number as the tag of the tool in hand)
+  const d = BUILDINGS[id];
+  if (d && d.kind === 'producer' && d.stage <= s.stage && !(d.year > yearOf(s))) try {
+    const m = calmGhostTag(s, id, '').replace(/^ · /, '');
+    if (/^(about )?[+−-]\$/.test(m)) t = (t || SHELF.say[id] || '') + ' Here ' + m + '.';
+  } catch (e) { /* no forecast */ }
+  return t;
+}
+{
+  // (two lines on the home in the way: "tap it and you see", the lot is lit)
+  const _sl = shelfLacks;
+  shelfLacks = function () {
+    const t = _sl.apply(this, arguments), m = !TUNE.whyOff && /^This (.+?) blocks the road into the [\w-]+ fields: move it \((\$\d[\d,]*\d)/i.exec(t);
+    return m ? 'No room: move the ' + m[1] + ' in the way (' + m[2] + ') and it fits.' : t.replace(/\ba iron/, 'an iron');
+  };
+  const _ss = shelfSplit;
+  shelfSplit = function (s, tools) {
+    if (TUNE.whyOff || SHELF.short) return _ss.apply(this, arguments);
+    const F = shelfFacts(s), T = tools.map((t) => { const w = t.locked ? '' : whyYet(s, t.id, F); return w ? Object.assign({}, t, { locked: w, soft: true }) : t; });
+    // (pale ones after the open ones, Remove last)
+    const q = _ss.call(this, s, T.filter((t) => !t.soft && !t.locked && t.id !== 'remove').concat(T.filter((t) => t.soft), T.filter((t) => t.locked && !t.soft), T.filter((t) => t.id === 'remove')));
+    return q;
+  };
+  const _tap = barToolTap;
+  barToolTap = function (id, locked) {
+    return _tap.call(this, id, locked && whyOn() && whyYet(APP.state, id, shelfFacts(APP.state)) === locked ? '' : locked);
+  };
+  // the panel: one building that pays and that nothing else names
+  const _cr = calmRows;
+  calmRows = function (s) {
+    const G = _cr.apply(this, arguments);
+    if (TUNE.whyOff || !G || !G.rows || s !== APP.state || G.rows.length > 3 || s.money < 0 || c4Saving(s) || thNext(s)) return G;
+    const c = simCache(s), k = s.month + '|' + s.ver;
+    if (c.whyLK !== k) {
+      c.whyLK = k; c.whyL = null;
+      let best = 0;
+      for (const id of WHYB.lead) {
+        const d = BUILDINGS[id], g = d && d.stage <= s.stage && !(d.year > yearOf(s)) ? whyGain(s, id) : 0;
+        if (g < 20 || d.cost / g > WHYB.pay || s.money < d.cost * 2 || thHold(s, d.cost) || g / d.cost <= best || !c4Spot(s, id)) continue;
+        best = g / d.cost; c.whyL = { id, g };
+      }
+    }
+    if (c.whyL) {
+      const { id, g } = c.whyL, d = BUILDINGS[id];
+      G.rows.push({ k: 'why', icon: d.icon, name: d.name, n: '', of: '', ok: false, nobar: true, keep: true, line: id === 'builders' ? 'Twice as fast, a tenth of each price back' : 'Brings ' + whyMoney(g), fix: calmToolFix(id) });
+    }
+    return G;
+  };
+}
+
 // ---- src/ui/folk_ui.js
 // People and work on the calm screen (31 Dec 2026, sim/folk.js; docs/PEOPLE.md). Tom: "employment and unemployment are not
 // clear at all". The number of people was a number and nothing more; who works was shown only in Details.
@@ -98909,7 +99344,7 @@ function rfStroke(s, ui) {
 // ---- src/ui/shelf_ui.js
 // A shorter build bar (tom, 31 Dec 2026: "there are still many options I do not understand" on an island where he had
 // built no tram and no train). A Capital offered 61 buttons, up to 16 in one row, and an armed tool said nothing.
-// 1. A row shows what the island has a use for now: what stands on it already, what its homes ask for at their next level,
+// 1. (until 1 Jan 2027, see shelfCan) A row shows what the island has a use for now: what stands on it already, what its homes ask for at their next level,
 //    the next step of something it makes, the next big building, what the advice or a visitor asks for. The rest waits
 //    behind "More" at the end of the same row: nothing is gone, and any button of the game still arms any tool.
 // 2. The tool in her hand says in one sentence what it is good for (and what is missing); a mouse over a tool too.
@@ -99008,11 +99443,19 @@ shelfUse('guardhouse', (s, F) => !!F.has.guardhouse || !!yrThreat(s));
 shelfUse('roadyard', (s, F) => !!F.has.roadyard || s.stage >= 3);
 shelfUse('wtower', shelfHas('airfield'));
 
-// The row: [what to show, how many wait behind "More"].
+// (tom, 1 Jan 2027, with the Builders' yard behind "+5 More": "it is not good that I must open the plus to see others though they
+// can be used already". Everything open to her stands in the row at once; behind the plus only what opens later, or stands for good.
+// SHELF.short = true: the row of before, by what the island has a use for.)
+function shelfCan(s, id, F) {
+  if (F.ask.has(id) || APP.ui.tool === id) return true;
+  if (id === 'tpplan' || id === 'palace') return shelfWanted(s, id, F);
+  return !(PROJECTS.includes(id) && F.has[id]);
+}
+// The row: [what to show, how many wait behind the plus].
 function shelfSplit(s, tools) {
   const kinds = SHELF.kinds.slice(1), F = shelfFacts(s);
   const all = tools.filter((t) => !SHELF.out.includes(t.id) && !kinds.includes(t.id));
-  const row = all.filter((t) => t.id === 'remove' || (!t.locked && shelfWanted(s, t.id, F)));
+  const row = all.filter((t) => t.id === 'remove' || (!t.locked && (SHELF.short ? shelfWanted(s, t.id, F) : shelfCan(s, t.id, F))));
   return { all, row, more: all.length - row.length };
 }
 {
@@ -99035,7 +99478,7 @@ function shelfSplit(s, tools) {
     if (SHELF.more) {
       const open = SHELF.all === APP.ui.tab, b = document.createElement('button');
       b.className = 'shm'; b.setAttribute('aria-expanded', String(open));
-      b.innerHTML = '<b>' + (open ? '‹' : '+' + SHELF.more) + '</b><span>' + (open ? 'Less' : 'More') + '</span>';
+      b.innerHTML = '<b>' + (open ? '‹' : '+' + SHELF.more) + '</b><span>' + (open ? 'Less' : SHELF.short ? 'More' : 'Later') + '</span>';
       b.addEventListener('click', () => { SHELF.all = open ? '' : APP.ui.tab; barBuild(); const t = $('bar').querySelector('.tray'); if (t) t.scrollLeft = 0; });
       tray.insertBefore(b, tray.querySelector('.tool.remove'));
     }
@@ -99095,7 +99538,7 @@ function shelfLine() {
     const t = barToolsAll(s, barGroupOf(id)).find((q) => q.id === id), name = BUILDINGS[id] ? BUILDINGS[id].name : t ? t.name : '';
     let lack = shelfLacks(s, id);
     if (!lack && t && t.locked) lack = /^from \d/.test(t.locked) ? 'Opens in ' + t.locked.slice(5) + '.' : STAGES.some((q) => q.name === t.locked) ? 'Opens at ' + t.locked + '.' : calmCap(t.locked) + '.';
-    const say = kinds ? SHELF.say[on] : SHELF.say[id] || (BUILDINGS[id] && PROJECT_FX[BUILDINGS[id].gives] ? calmCap(PROJECT_FX[BUILDINGS[id].gives].text) + '.' : '');
+    const say = kinds ? SHELF.say[on] : whyNow(s, id) || SHELF.say[id] || (BUILDINGS[id] && PROJECT_FX[BUILDINGS[id].gives] ? calmCap(PROJECT_FX[BUILDINGS[id].gives].text) + '.' : '');
     h = '<p>' + (kinds ? '' : '<b>' + esc(name) + '</b> ') + esc(say || '') + (lack ? ' <i>' + esc(lack) + '</i>' : '') + '</p>';
     if (kinds) {
       const all = barToolsAll(s, 'roads');
