@@ -47196,6 +47196,111 @@ function prWhy(s) {
   return 'The town is angry: ' + unrestText(s) + '.';
 }
 
+// ---- src/sim/xpfix.js
+// "What pays to export": the button mends what the row names (1 Jan 2027, night). tom, December 1938, on the row "Cars" with
+// the button "Sawmill · $5,000": "you need a sawmill for cars?", and the row "Tins · Lacks workers" offered a second cannery,
+// which brings no workers. Now every row gets a note (one short sentence: what the good needs and what of it she has) and a
+// fix that answers its red line:
+//   none made yet      the first building of the chain that is missing, the deepest first (cars: planks and steel; steel: ore)
+//   lacks an input     the maker of the input that really runs short (not just the first one in the table)
+//   lacks workers      the works' own card when people without work cannot reach it or a wage would draw them, else homes
+//   on strike          the card of ways that end it (sim/protest.js)
+//   shut               the works' card, to open it
+//   waits for a ship   the harbor's card
+// Nothing is counted into the money; no table changed. Off: TUNE.xpFixOff.
+if (TUNE.xpFixOff === undefined) TUNE.xpFixOff = false;
+
+// What the island makes of a good a month beyond what its own works use (rates of open works).
+function xfSpare(s, g) {
+  let n = 0;
+  for (const b of s.b) {
+    const q = defOf(b);
+    if (q.kind !== 'producer' || b.open === false || b.wip || b.cs) continue;
+    if (q.makes === g) n += q.rate;
+    if (q.uses && q.uses[g]) n -= q.uses[g] * q.rate;
+  }
+  return n;
+}
+// The inputs of a works that the island itself makes: [{ g, t (its maker), need (a month), have (enough to spare now) }].
+function xfInputs(s, t) {
+  const d = BUILDINGS[t], out = [];
+  for (const u in (d && d.uses) || {}) {
+    if (GOODS[u] && GOODS[u].cost) continue;
+    const f = xpMaker(u);
+    if (!f) continue;
+    const need = d.uses[u] * d.rate;
+    out.push({ g: u, t: f, need, have: xfSpare(s, u) >= need * 0.75 });
+  }
+  return out;
+}
+// The first building to put up for one more works of type t: the deepest missing input first, t itself when all are there.
+function xfFirst(s, t, depth) {
+  for (const i of xfInputs(s, t)) {
+    if (i.have) continue;
+    const d = BUILDINGS[i.t];
+    if ((d.stage || 0) > s.stage || (d.year || 0) > yearOf(s)) continue;
+    return (depth || 0) < 3 ? xfFirst(s, i.t, (depth || 0) + 1) : i.t;
+  }
+  return t;
+}
+function xfNames(list) { return listAnd(list.map((i) => GOODS[i.g].name.toLowerCase())); }
+// Can one more of this building begin on her land: a lot for it, and for whatever it needs that she has not got.
+function xfCan(s, t, depth) {
+  if (!s.b.some((b) => b.type === t) && !c4Spot(s, t)) return false;
+  if ((depth || 0) > 2) return true;
+  return xfInputs(s, t).every((i) => i.have || xfCan(s, i.t, (depth || 0) + 1));
+}
+// A row's note and fix. fix: { label, tool } | { label, open: id } | { label, strike: id } | null (the sheet's own button).
+function xfRow(s, r) {
+  const ins = xfInputs(s, r.t), have = ins.filter((i) => i.have), left = ins.filter((i) => !i.have);
+  const works = s.b.filter((b) => b.type === r.t && !b.wip && !b.cs);
+  const open = (b, label) => ({ label, open: b.id });
+  const tool = (t) => ({ label: BUILDINGS[t].name + ' · ' + money$(BUILDINGS[t].cost), tool: t });
+  const needs = ins.length ? 'Needs ' + xfNames(ins) + '. ' : '';
+  const first = xfFirst(s, r.t);
+  // (an input the land has no place for: a steelworks without an iron seam; then nothing here can begin the chain)
+  const dead = left.find((i) => !xfCan(s, i.t));
+  const lead = left.find((i) => xfCan(s, i.t)), via = lead && first !== lead.t ? ' for the ' + GOODS[lead.g].name.toLowerCase() : '';
+  const chain = !ins.length ? '' : dead ? needs + 'No place for ' + GOODS[dead.g].name.toLowerCase() + ' on your land.' : needs + (left.length ? (have.length ? 'You have ' + xfNames(have) + '. ' : '') + 'First: ' + BUILDINGS[first].name.toLowerCase() + via + '.' : 'You have ' + (ins.length > 1 ? 'all of it' : 'it') + '.');
+  if (r.spare || (r.works && !s.exp[r.g])) return { note: '', fix: null };
+  if (!r.works) return dead ? { note: chain, fix: null, none: true } : { note: chain, fix: tool(first) };
+  const sb = works.find((x) => x.strike);
+  if (sb) return { note: '', fix: { label: 'End the strike', strike: sb.id }, why: 'on strike' };
+  const why = r.why || '';
+  if (why === 'on strike') { const b = works.find((x) => x.strike); return b ? { note: '', fix: { label: 'End the strike', strike: b.id } } : { note: '', fix: null }; }
+  if (why === 'shut') { const b = works.find((x) => x.open === false); return b ? { note: '', fix: open(b, 'Open it') } : { note: '', fix: null }; }
+  if (/^lacks workers/.test(why)) {
+    const d = BUILDINGS[r.t], b = works.filter((x) => x.open !== false && x.workers < d.jobs * 0.8).sort((a, c) => a.workers - c.workers)[0];
+    const own = b && typeof pdWhy === 'function' ? pdWhy(s, b) : '';
+    // (people without work who cannot reach it, a wage that would draw them, a feeder short of hands: its card says which and mends it)
+    if (b && (s.jobless > 0 || /higher wage here|feeds it|idle/.test(own))) return { note: own.split(/(?<=[.:]) /)[0].replace(/:$/, '.'), fix: open(b, 'Show the ' + d.name.toLowerCase()) };
+    return { note: 'Everybody has work. New homes bring more people.', fix: { label: 'Build homes · ' + money$(BUILDINGS.casita.cost), tool: 'casita' } };
+  }
+  if (/^lacks /.test(why)) {
+    const t = left.length ? xfFirst(s, r.t) : r.src || r.t;
+    return { note: '', fix: tool(t === r.t && r.src ? r.src : t), why: left.length ? 'lacks ' + xfNames(left) : why };
+  }
+  if (/wait for a ship$/.test(why)) { const hb = s.b.find((b) => defOf(b).kind === 'harbor' && !b.wip); return hb ? { note: 'The ship cannot take it all.', fix: open(hb, 'Show the harbor') } : { note: '', fix: null }; }
+  // it runs: one more works of it, its missing input first
+  return { note: left.length ? 'One more needs more ' + xfNames(left) + ' first.' : '', fix: tool(first) };
+}
+{
+  const _xp = exportPays;
+  exportPays = function (s) {
+    const q = _xp.apply(this, arguments);
+    if (TUNE.xpFixOff || !q || !q.rows) return q;
+    for (const r of q.rows) {
+      let x = null;
+      try { x = xfRow(s, r); } catch (e) { x = null; }
+      if (!x) continue;
+      r.note = x.note || ''; r.fix = x.fix || null; r.none = !!x.none;
+      if (x.why) r.why = x.why;
+      if (r.fix && r.fix.tool) r.step = r.fix.tool;
+    }
+    return q;
+  };
+}
+
 // ---- src/sim/gold.js
 // Gold reserves (1 Jan 2027, `nova/rent`). Tomáš, 1 Jan (from Slovak): "also gold reserves ... implement it, but
 // logically". From the Town on, an island of the closed circle (sim/closed.js) may keep a part of its money as gold in a
@@ -103028,9 +103133,9 @@ function xpHtml(s) {
   for (const r of q.rows) {
     const d = BUILDINGS[r.t], u = GOOD_UNIT[r.g] || GOODS[r.g].name.toLowerCase(), b = BUILDINGS[r.step];
     const now = r.works ? plural(r.ship, 'load', 'loads') + ' shipped last month' : 'none made yet';
-    h += '<div class="xpr"><div><b>' + esc(GOODS[r.g].name) + '</b><small>' + esc(money$(r.price) + ' a load · ' + now) + '</small>' + (r.why ? '<small class="n">' + esc(calmCap(r.why)) + '</small>' : '') + (efText(s, r) ? '<small>' + esc(efText(s, r)) + '</small>' : '') + '</div>' +
+    h += '<div class="xpr"><div><b>' + esc(GOODS[r.g].name) + '</b><small>' + esc(money$(r.price) + ' a load · ' + now) + '</small>' + (r.why ? '<small class="n">' + esc(calmCap(r.why)) + '</small>' : '') + (r.note ? '<small>' + esc(r.note) + '</small>' : '') + (efText(s, r) ? '<small>' + esc(efText(s, r)) + '</small>' : '') + '</div>' +
       '<div class="v' + (r.brings < q.wage ? ' n' : '') + '">' + money$(r.brings) + '<small>a worker</small></div>' +
-      (r.spare ? '<span></span></div>' : r.works && !s.exp[r.g] ? '<button data-xps="' + r.g + '">Sell to the ship</button></div>' : '<button data-xpt="' + r.step + '">' + esc(b.name + ' · ' + money$(b.cost)) + '</button></div>');
+      (r.spare || r.none ? '<span></span></div>' : r.works && !s.exp[r.g] ? '<button data-xps="' + r.g + '">Sell to the ship</button></div>' : r.fix && r.fix.open ? '<button data-xpo="' + r.fix.open + '">' + esc(r.fix.label) + '</button></div>' : r.fix && r.fix.strike ? '<button data-xpk="' + r.fix.strike + '">' + esc(r.fix.label) + '</button></div>' : '<button data-xpt="' + r.step + '">' + esc(b.name + ' · ' + money$(b.cost)) + '</button></div>');
   }
   if (q.nolot.length) h += '<p class="xpl">' + esc('No place for it on your land yet: ' + q.nolot.slice(0, 6).map((o) => GOODS[o.g].name.toLowerCase() + ' ' + money$(o.brings)).join(', ') + '.') + '</p>';
   if (q.later.length) h += '<p class="xpl">' + esc('Later: ' + q.later.slice(0, 5).map((o) => GOODS[o.g].name.toLowerCase() + ' ' + money$(o.brings) + ' a worker (' + o.when + ')').join(', ') + '.') + '</p>';
@@ -103044,6 +103149,10 @@ function xpOpen() {
   sheetOpen(xpHtml(s));
   $('sheet').scrollTop = 0;
   $('sheet').querySelectorAll('[data-xps]').forEach((b) => b.addEventListener('click', () => { deskApply(s, { exp: b.dataset.xps, on: true }); xpOpen(); }));
+  // (a row whose red line names a works or the harbor: its card, where the thing is mended)
+  const go = (id, strike) => { const b = bById(s, +id); sheetClose(); if (!b) return; toolSet('look'); cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2, null, b.id); cardOpen(b.id); if (strike && typeof prOpen === 'function') prOpen({ strike: b.id }, window.innerWidth / 2, window.innerHeight / 2 - 60); };
+  $('sheet').querySelectorAll('[data-xpo]').forEach((b) => b.addEventListener('click', () => go(b.dataset.xpo, false)));
+  $('sheet').querySelectorAll('[data-xpk]').forEach((b) => b.addEventListener('click', () => go(b.dataset.xpk, true)));
   $('sheet').querySelectorAll('[data-xpt]').forEach((b) => b.addEventListener('click', () => { sheetClose(); toolSet(b.dataset.xpt); }));
 }
 {
