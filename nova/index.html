@@ -4123,9 +4123,11 @@ const GUIDE_PROBLEMS = [
   { key: 'red', check(s) {
     if (s.money >= 0) return null;
     // Below zero nothing can be bought: the levers are closing a workshop (never a market or a food building) and rent.
-    if (typeof clOn === 'function' && clOn(s) && clLeaves(s) < 1) {
+    if (typeof clOn === 'function' && clOn(s) && (clLeaves(s) < 1 || !TUNE.rentWayOff)) {
       const f = typeof thChain === 'function' ? thChain(s) : null, loan = typeof bankOffer === 'function' ? bankOffer(s) : 0;
-      return { text: 'You are ' + money$(s.money) + ' in the red. Rent will not mend it: the homes already pay all that the wages allow. Money comes from the ship' + (f ? ': ' + f.line + (loan ? ' (the bank lends for it)' : '') + '.' : ': make more of what it buys.'), btn: 'Desk', act: { desk: 1 } };
+      const R = typeof rwOffer === 'function' ? rwOffer(s) : null;
+      if (R) return { text: 'You are ' + money$(s.money) + ' in the red. ' + R.line + '. Set it back to fair at the desk; money comes from the ship.', btn: 'Desk', act: { desk: 1 } };
+      return { text: 'You are ' + money$(s.money) + ' in the red. Rent will not mend it: ' + (clLeaves(s) < 1 ? 'the homes already pay all that the wages allow' : 'a high one keeps settlers away') + '. Money comes from the ship' + (f ? ': ' + f.line + (loan ? ' (the bank lends for it)' : '') + '.' : ': make more of what it buys.'), btn: 'Desk', act: { desk: 1 } };
     }
     const c = biggestCost(s, 'closable');
     if (!c) return { text: 'You are ' + money$(s.money) + ' in the red. Raise the rent at the desk for a few months; homes pay it on payday.', btn: 'Desk', act: { desk: 1 } };
@@ -46539,6 +46541,40 @@ function bankTake(s) {
   };
 }
 
+// ---- src/sim/rentway.js
+// The rent is no way out of the red (1 Jan 2027). Tom's island in September 1914: minus $2,047, rent high, a protest, 47 % happy, so no
+// settlers came; and the game had told a poor island to raise it. On an island of the closed circle (sim/closed.js) the homes pay at
+// most what the wages allow, so a high rent brings little, while it halves the boats and feeds the protest. Now, in the red with the
+// rent high and the town unhappy, the first step named is the free one: the rent back to fair. And a broken jetty no longer stands in
+// front of the bank's loan for the ship's next works. The rent table is unchanged. State: none. Off: TUNE.rentWayOff.
+if (TUNE.rentWayOff === undefined) TUNE.rentWayOff = false;
+
+// What the high rent brings a month over the fair one, in dollars.
+function rwBrings(s) {
+  const S = clSums(s), m = LEVERS.rent.high.mult / LEVERS.rent.fair.mult;
+  return Math.round(Math.min(S.asked, S.cap) - Math.min(S.asked / m, S.cap));
+}
+function rwOffer(s) {
+  if (TUNE.rentWayOff || TUNE.thriftOff || typeof clOn !== 'function' || !clOn(s) || s.lev.rent !== 'high') return null;
+  if (!(s.money < 0 || thMean(s)) || !(s.happy < 50 || (s.unrest && s.unrest.n >= 2))) return null;
+  const n = rwBrings(s);
+  return { k: 'rent', gain: 0, cost: 0, brings: n, line: 'The high rent brings ' + (n > 0 ? 'only ' + money$(n) + ' a month more' : 'nothing more') + (s.happy < 50 ? ' and keeps settlers away' : ' and feeds a protest'), label: 'Rent to fair' };
+}
+// Loads for the ship that did not get away: held at the harbor or in the yards of their makers.
+function rwWaits(s) { return !!huNow(s) || portHarbours(s).some((hb) => hb.full) || s.b.some((b) => b.blocked === 'yard' && EXPORTABLE.includes(defOf(b).makes)); }
+function rwTake(s) { return leverSet(s, 'rent', 'fair'); }
+{
+  const _tn = thNext;
+  thNext = function (s) { return rwOffer(s) || _tn.apply(this, arguments); };
+  // While no load waits at the harbor a broken jetty costs nothing yet: the loan for the ship's next works goes before its repair,
+  // whose row hid the Borrow button. Where loads do wait, the repair stays first.
+  const _tp = thPort;
+  thPort = function (s) {
+    const P = _tp.apply(this, arguments);
+    return P && !TUNE.rentWayOff && typeof bankOffer === 'function' && bankOffer(s) && !rwWaits(s) ? null : P;
+  };
+}
+
 // ---- src/sim/gold.js
 // Gold reserves (1 Jan 2027, `nova/rent`). Tomáš, 1 Jan (from Slovak): "also gold reserves ... implement it, but
 // logically". From the Town on, an island of the closed circle (sim/closed.js) may keep a part of its money as gold in a
@@ -70198,7 +70234,7 @@ function todoNow(s) {
   if (s.money < 0) {
     let c = null;
     try { c = biggestCost(s, 'closable'); } catch (e) { c = null; }
-    out.push({ key: 'red', bad: true, n: money$(s.money), label: 'in the red', why: typeof clOn === 'function' && clOn(s) && clLeaves(s) < 1 ? 'rent will not mend it: ship more' : 'raise the rent at the desk' + (c ? ', or shut the ' + defOf(c.b).name.toLowerCase() + ' (' + money$(c.n) + ' a month)' : ''),
+    out.push({ key: 'red', bad: true, n: money$(s.money), label: 'in the red', why: typeof clOn === 'function' && clOn(s) && (clLeaves(s) < 1 || !TUNE.rentWayOff) ? typeof rwOffer === 'function' && rwOffer(s) ? 'set the rent back to fair, then ship more' : 'rent will not mend it: ship more' : 'raise the rent at the desk' + (c ? ', or shut the ' + defOf(c.b).name.toLowerCase() + ' (' + money$(c.n) + ' a month)' : ''),
       desk: true, show: c ? todoShowOf(c.b) : null, loop: 'The treasury is in the red: ' + money$(s.money) });
   }
   if (s.waiting) {
@@ -83712,7 +83748,7 @@ function calmRender() {
   const on = calmOn(), s = APP.state;
   if (!on || !s) { ['calmTray', 'calmGoals', 'calmUndo', 'calmLine'].forEach((id) => $(id) && $(id).classList.remove('show')); return; }
   // (the rows are worked out again when the island changed: a build, a month, a payday, the stage)
-  const rk = [s.ver, s.month, s.stage, s.money, s.res, s.palace, s.b.length, s.jobless].join('|');
+  const rk = [s.ver, s.month, s.stage, s.money, s.res, s.palace, s.b.length, s.jobless, s.lev.rent, s.lev.wages].join('|');
   if (CALM.rowsK !== rk) { CALM.rowsK = rk; CALM.rows = calmRows(s); }
   const G = CALM.rows;
   const pop = popCount(s);
@@ -101733,6 +101769,27 @@ function thFixOf(s) {
     const H = huNow(s);
     if (H) h = '<p class="mwnote"><b>' + esc('The harbor is too small: ') + '</b>' + esc(H.n + ' loads worth ' + money$(H.worth) + ' wait for a ship.') + '</p>' + h;
     return h;
+  };
+}
+
+// ---- src/ui/rentway_ui.js
+// The Money row's free step "Rent to fair" (sim/rentway.js).
+{
+  const _ff = thFixOf;
+  thFixOf = function (s) {
+    const q = _ff.apply(this, arguments);
+    if (q && q.o.k === 'rent') q.fix = { key: 'th:rent', label: q.o.label, sub: 'Free', poor: false, cost: 0 };
+    return q;
+  };
+  const _fx = calmFix;
+  calmFix = function (key) {
+    const s = APP.state;
+    if (s && key === 'th:rent') {
+      if (rwTake(s)) toastShow('The rent is fair again. The protest goes home within two months.');
+      hudUpdate(); calmRender();
+      return;
+    }
+    return _fx.apply(this, arguments);
   };
 }
 
