@@ -47302,6 +47302,99 @@ function xfRow(s, r) {
   };
 }
 
+// ---- src/sim/homeloan.js
+// Homes on the bank's money (1 Jan 2027, night; tom's island, May 1943: minus $67,835, 880 people, 288 jobs free, every home full,
+// tents by the pier). Below zero nothing can be built, so no home; without homes nobody comes; without hands the works stand
+// empty and the minus grows: no way out. Now, while settlers wait for a roof (or every bed is taken) and jobs stand free, the
+// bank pays for homes: HL.n at a time (homes ready to move up first, else new ones on the lots nearest the town), their price (felling and groundwork with it)
+// added to the loan with the bank's tenth on top (sim/bankloan.js: paid back out of half of every good month). It lends so
+// while the debt for homes is under HL.cap. A home's four people bring two pairs of hands to works that wait for them.
+// State: state.bank (as the export loan) and state.bank.hm (dollars lent for homes). Off: TUNE.homeLoanOff.
+if (TUNE.homeLoanOff === undefined) TUNE.homeLoanOff = false;
+const HL = { n: 10, free: 8, cap: 120000, near: 1.5, far: 5 };
+
+// The offer now: { up (1: homes that move up), n, cost, ids | lots, free (jobs), wait } or null.
+// Homes ready to move up come first: four more people on the same lot, no land, no trees (tom's island: 117 of them).
+function hlOffer(s) {
+  if (TUNE.homeLoanOff || TUNE.bankOff || !s || typeof folkWork !== 'function') return null;
+  const w = folkWork(s);
+  if (w.open < HL.free || w.seek > 0) return null;
+  if (!(s.waiting > 0) && freeBeds(s) > 0) return null;
+  if (s.bank && (s.bank.hm || 0) >= HL.cap) return null;
+  // (a home under scaffolding already is on its way: count its hands before lending for more)
+  const coming = s.b.filter((b) => b.type === 'casita' && (b.build > 0 || b.wip)).length;
+  const want = Math.min(HL.n, Math.ceil(w.open / 2) - coming);
+  if (want <= 0) return null;
+  const d = BUILDINGS.casita;
+  // (a step up is taken while it costs about what a new home does: both give four more people)
+  let ready = [];
+  try { ready = c4UpFeed(s, homesReady(s).slice().sort((a, b) => upgradeCost(a.level) - upgradeCost(b.level) || a.id - b.id)).list; } catch (e) { ready = []; }
+  const asUp = (list) => ({ up: 1, n: list.length, cost: list.reduce((a, h) => a + upgradeCost(h.level), 0), ids: list.map((h) => h.id), free: w.open, wait: s.waiting || 0 });
+  const cheap = ready.filter((h) => upgradeCost(h.level) <= d.cost * HL.near).slice(0, want);
+  if (cheap.length) return s.money >= upgradeCost(cheap[0].level) ? null : asUp(cheap);
+  if (s.money >= d.cost) return null;
+  let lots = [];
+  // (tom's rule: where a building stands is the player's choice, so the bank picks no lots; TUNE.homeLoanLots = true would)
+  if (TUNE.homeLoanLots) try { lots = hlLots(s, want); } catch (e) { lots = []; }
+  if (lots.length) return { up: 0, n: lots.length, cost: lots.length * d.cost, lots, free: w.open, wait: s.waiting || 0 };
+  // (no lot left: dearer steps up, still within reason)
+  const dear = ready.filter((h) => upgradeCost(h.level) <= d.cost * HL.far && upgradeCost(h.level) > s.money).slice(0, want);
+  return dear.length ? asUp(dear) : null;
+}
+// Lots for homes, those nearest the homes that stand first (no two on one tile).
+function hlLots(s, n) {
+  const homes = s.b.filter((b) => b.type === 'casita');
+  let cx = 0, cy = 0;
+  for (const h of homes) { cx += h.x; cy += h.y; }
+  if (homes.length) { cx /= homes.length; cy /= homes.length; }
+  const all = fitAnchors(s, 'casita').slice().sort((a, b) => Math.hypot(a[0] - cx, a[1] - cy) - Math.hypot(b[0] - cx, b[1] - cy));
+  const out = [], used = new Set();
+  for (const a of all) { const k = a[0] + ',' + a[1]; if (used.has(k)) continue; used.add(k); out.push(a); if (out.length >= n) break; }
+  return out;
+}
+// The treasury is lent the price for the moment of the purchase, whatever it turns out to be: what f spent.
+function hlPaid(s, f) {
+  const was = s.money, big = 1e7;
+  s.money = big;
+  let r = null;
+  try { r = f(); } catch (e) { r = null; }
+  const spent = big - s.money;
+  s.money = was;
+  return { r, spent };
+}
+// Do it: { up, n, cost (what the bank paid), ids }.
+function hlTake(s) {
+  const o = hlOffer(s), ids = [];
+  if (!o) return { n: 0, cost: 0, ids };
+  let spent = 0;
+  if (o.up) for (const id of o.ids) {
+    const h = bById(s, id);
+    if (!h) continue;
+    const q = hlPaid(s, () => homeUpgrade(s, h));
+    if (q.r && q.r.ok) { ids.push(id); spent += q.spent; }
+  } else for (const a of o.lots) {
+    const q = hlPaid(s, () => placeBuilding(s, 'casita', a[0], a[1]));
+    spent += q.spent;
+    if (q.r && q.r.ok && q.r.b) ids.push(q.r.b.id);
+  }
+  if (!ids.length) return { n: 0, cost: 0, ids };
+  const B = s.bank && s.bank.left > 0 ? s.bank : { lent: 0, left: 0, n: 0, hm: (s.bank && s.bank.hm) || 0 };
+  s.bank = { m: s.month, lent: B.lent + spent, left: B.left + Math.round(spent * (1 + BANK.fee)), n: B.n || 0, hm: (B.hm || 0) + spent };
+  s.debtN = 0; s.ver++;
+  simLog(s, 'The bank paid ' + money$(spent) + (o.up ? ' to move ' + plural(ids.length, 'home', 'homes') + ' up' : ' for ' + plural(ids.length, 'home', 'homes')) + ': every home is full and ' + o.free + ' jobs stand free. Half of each good month pays it back.');
+  return { up: o.up, n: ids.length, cost: spent, ids };
+}
+function hlLabel(o) { return (o.up ? 'Upgrade ' : 'Build ') + plural(o.n, 'home', 'homes') + ' on credit'; }
+{
+  // the step stands first on the Money row while it holds (sim/thrift.js thNext)
+  const _tn = thNext;
+  thNext = function (s) {
+    const o = hlOffer(s);
+    if (o) return { k: 'homes', gain: 0, cost: 0, n: o.n, pay: o.cost, line: (o.wait ? 'Settlers wait for a roof' : 'Every home is full') + ' and ' + o.free + ' jobs stand free', label: hlLabel(o) };
+    return _tn.apply(this, arguments);
+  };
+}
+
 // ---- src/sim/gold.js
 // Gold reserves (1 Jan 2027, `nova/rent`). Tomáš, 1 Jan (from Slovak): "also gold reserves ... implement it, but
 // logically". From the Town on, an island of the closed circle (sim/closed.js) may keep a part of its money as gold in a
@@ -103672,6 +103765,47 @@ function prHitAt(sx, sy) {
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && PRUI.open) prClose(); });
   prCss();
   window.addEventListener('resize', () => { if (PRUI.open) prPlace(); });
+}
+
+// ---- src/ui/homeloan_ui.js
+// The Money row's step "Build 10 homes on credit" (sim/homeloan.js): one tap, the bank pays; the view stays where it is.
+{
+  const _ff = thFixOf;
+  thFixOf = function (s) {
+    const q = _ff.apply(this, arguments);
+    if (q && q.o.k === 'homes') q.fix = { key: 'th:homes', label: q.o.label + ' · ' + money$(q.o.pay), sub: 'Paid back from good months', poor: false, cost: 0 };
+    return q;
+  };
+  const _fx = calmFix;
+  calmFix = function (key) {
+    const s = APP.state;
+    if (s && key === 'th:homes') {
+      const r = hlTake(s);
+      if (r.n) {
+        const b = bById(s, r.ids[0]);
+        if (b) { toolSet('look'); floaterAdd(b.x + 0.5, b.y + 0.5, plural(r.n, 'home', 'homes') + (r.up ? ' up' : ''), '#2e8b3e', false, b.id); }
+        try { audioCue('place'); } catch (e) { /* no sound */ }
+        toastShow('The bank paid ' + money$(r.cost) + (r.up ? ' to move ' + plural(r.n, 'home', 'homes') + ' up' : ' for ' + plural(r.n, 'home', 'homes')) + '. The next boats fill them.');
+      } else toastShow('No home can be built or moved up now.');
+      hudUpdate(); calmRender();
+      return;
+    }
+    return _fx.apply(this, arguments);
+  };
+  // the people card and the People row: the same step in place of a button that cannot be paid
+  const hlFix = (s) => { const o = hlOffer(s); return o ? { key: 'th:homes', label: hlLabel(o) + ' · ' + money$(o.cost), sub: 'Paid back from good months', poor: false, cost: 0 } : null; };
+  const _fs = folkSay;
+  folkSay = function (s) {
+    const r = _fs.apply(this, arguments);
+    if (r && !r.ok && (!r.fix || r.fix.poor || /^sel:|^tool:casita|^upn$/.test(r.fix.key || ''))) { const f = hlFix(s); if (f) r.fix = f; }
+    return r;
+  };
+  const _cp = calmPeopleRow;
+  calmPeopleRow = function (s) {
+    const r = _cp.apply(this, arguments);
+    if (r && !r.ok && (!r.fix || r.fix.poor)) { const f = hlFix(s); if (f) r.fix = f; }
+    return r;
+  };
 }
 
 // ---- src/ui/homebook_ui.js
