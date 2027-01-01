@@ -48126,6 +48126,85 @@ function fellLot(state, type, x, y, w, h) {
   };
 }
 
+// ---- src/sim/noroad.js
+// Build now, join later (1 Jan 2027, nova/noroad). Tom: "let me build something even without a road, and then I have to
+// join it." What her hand builds on free ground with no road near stands and waits: b.nr. It is put up as any other (a
+// site, sim/builders.js), then it stays as a site that is not handed over: no staff, no wages, no upkeep, no service, no
+// harbour, no stage's building, nobody moves in. The tick a road touches it (a home: comes within FOOT.far tiles) it is
+// handed over and starts by itself. Nothing ever lays that road for her.
+// b.nr: 1 still being built, 2 built and held (b.cs kept on its last tick; a home's b.build too, so nobody moves in).
+// Only her hand may do it (nrBy + the one lot she points at, state._nr.at): planners, advice, the developer and the scripted
+// islands ask canPlace as before and see lots by a road alone. A building that LOSES its road later goes on as before.
+// Not for grand projects (their months of work and their yard are their own). Switch: TUNE.noRoadOff (what waits goes on waiting).
+if (TUNE.noRoadOff === undefined) TUNE.noRoadOff = false;
+const NR = { hold: 1000, re: /^(Needs a road next to it|Too far from a road)/ };
+function nrOn() { return !TUNE.noRoadOff; }
+function nrMay(type) { const d = BUILDINGS[type]; return nrOn() && !!d && needsRoad(d) && !d.project && type !== 'residence'; }
+function nrBy(state, fn) {
+  if (!state || !nrOn() || state._nr) return fn();
+  Object.defineProperty(state, '_nr', { value: { at: null }, configurable: true, enumerable: false, writable: true });
+  try { return fn(); } finally { delete state._nr; }
+}
+function nrAt(state, type, x, y) { const a = state._nr && state._nr.at; return !!a && a.type === type && a.x === x && a.y === y; }
+// Whether the building could stand there and wait ('' by a road too; the ground a dead end runs on into stays free).
+function nrLot(state, type, x, y) {
+  if (!nrMay(type) || canPlace(state, type, x, y, { free: true, noRoad: true }) !== '') return false;
+  return type !== 'casita' || TUNE.footOff || !footKept(state).has(tileIdx(x, y));
+}
+// It waits: the mark, and no road yet (a road laid while the game is paused ends the waiting in the picture at once).
+function nrWaits(state, b) { return !!(b && b.nr) && !bEntrances(state, b).length; }
+function nrList(state) { const L = state.b.filter((b) => b.nr); return L.length ? L.filter((b) => !bEntrances(state, b).length) : L; }
+function nrHold(state, b) {
+  b.nr = 2; b.cs = b.cs || { t: 1, n: 1 }; b.cs.t = 1;
+  if (b.type === 'casita') b.build = NR.hold;
+  state.ver++;
+}
+// Each tick: what a road has reached starts; the rest is held.
+function nrTick(state) {
+  for (const b of state.b.filter((o) => o.nr)) {
+    if (!bEntrances(state, b).length) { if (b.nr === 2 && b.type === 'casita') b.build = NR.hold; continue; }
+    const held = b.nr === 2;
+    delete b.nr; state.ver++;
+    if (held) { bldDone(state, b); simEvent(state, { kind: 'nrJoin', id: b.id }); }
+  }
+}
+{
+  const _cp = canPlace;
+  canPlace = function (state, type, x, y, opts) {
+    const r = _cp.apply(this, arguments);
+    if (!r || !state._nr || !nrAt(state, type, x, y) || !NR.re.test(r) || !nrMay(type)) return r;
+    return _cp.call(this, state, type, x, y, Object.assign({}, opts, { noRoad: true }));
+  };
+  const _pb = placeBuilding;
+  placeBuilding = function (state, type, x, y) {
+    const loose = nrAt(state, type, x, y), r = _pb.apply(this, arguments);
+    if (loose && r && r.ok && r.b && !bEntrances(state, r.b).length) { if (r.b.cs) { r.b.nr = 1; state.ver++; } else nrHold(state, r.b); jobsAssign(state); }
+    return r;
+  };
+  const _bd = bldDone;
+  bldDone = function (s, b) {
+    if (!b.nr || bEntrances(s, b).length) { delete b.nr; return _bd.apply(this, arguments); }
+    if (b.nr !== 2) { nrHold(s, b); jobsAssign(s); }
+  };
+  const _st = simTick;
+  simTick = function (state) { nrTick(state); return _st.apply(this, arguments); };
+  // no hands and no crew on a building that only waits; its beds are no beds for the boat
+  const _bs = bldSites;
+  bldSites = function (s) { const L = _bs.apply(this, arguments); return L.some((q) => q.b.nr === 2) ? L.filter((q) => q.b.nr !== 2) : L; };
+  const _bb = bldBeds;
+  bldBeds = function (s) { let n = _bb.apply(this, arguments); if (n) for (const h of s.b) if (h.nr && h.cs && h.type === 'casita') n -= LEVELS[h.level].people; return n; };
+  const _bn = bNumber;
+  bNumber = function (state, b) { const x = _bn.apply(this, arguments); if (b && b.nr && x.upkeep) { x.n += x.upkeep; x.upkeep = 0; } return x; };
+  // what waits makes nothing and ships nothing: the advice counts it as not there (and offers its road, ui/noroad_ui.js)
+  const _gm = goodMakers;
+  goodMakers = function () { const L = _gm.apply(this, arguments); return L.some((b) => b.nr) ? L.filter((b) => !b.nr) : L; };
+  const _ch = countHarbors;
+  countHarbors = function (s) { const n = _ch.apply(this, arguments); return n ? n - s.b.filter((b) => b.nr && defOf(b).kind === 'harbor').length : n; };
+  // (no ship calls there either)
+  const _ph = portHarbours;
+  portHarbours = function () { const L = _ph.apply(this, arguments); return L.some((b) => b.nr) ? L.filter((b) => !b.nr) : L; };
+}
+
 // ---- src/render/icons.js
 // Icons: SVG path data on a 24 x 24 grid, used both by the DOM (inline SVG) and the canvas (Path2D).
 
@@ -54127,15 +54206,17 @@ const ISO = (() => {
     const g = R.ctx;
     if (sp.valid) {
       let c = R.spaceC;
-      const ck = sp.valid.key + relTag(R);
+      const lo = sp.loose, ck = sp.valid.key + (lo ? '|nr' : '') + relTag(R);
       if (!c || c.key !== ck) {
         const T = sp.valid.tiles, cells = relPath();
         for (let i = 0; i < T.length; i++) if (T[i]) cells.rect(i % MAP_W + 0.1, ((i / MAP_W) | 0) + 0.1, 0.8, 0.8);
-        c = R.spaceC = { key: ck, lit: runsPath((i) => T[i]), dim: runsPath((i) => !T[i] && s.region[i] <= s.stage), cells };
+        c = R.spaceC = { key: ck, lit: runsPath((i) => T[i]), dim: runsPath((i) => !T[i] && !(lo && lo.tiles[i]) && s.region[i] <= s.stage), loose: lo ? runsPath((i) => lo.tiles[i]) : null, cells };
       }
       tileXf(R);
       // (up to the drawn coast: whole tiles left a saw's edge on the beach)
       g.save(); if (R.geo && R.geo.coast) g.clip(R.geo.coast, 'evenodd'); g.fillStyle = 'rgba(52,36,24,.30)'; g.fill(c.dim); g.restore();
+      // (sim/noroad.js: free ground with no road: neither dimmed nor lit as a lot by a road is, a thin wash between the two)
+      if (c.loose) { g.fillStyle = 'rgba(52,36,24,.13)'; g.fill(c.loose); }
       g.fillStyle = 'rgba(255,248,222,' + (0.2 + 0.08 * Math.sin(t * 3)).toFixed(3) + ')'; g.fill(c.lit);
       g.strokeStyle = 'rgba(255,255,255,.55)'; g.lineWidth = 0.035; g.stroke(c.cells);
     }
@@ -54161,7 +54242,7 @@ const ISO = (() => {
   // cannot stand, the nearest lit spot pulses for a moment (ui.calmPulse, ui/calmgoals.js), with no words.
   function spaceNight(R, s, ui, t) {
     const calm = typeof calmOn === 'function' && calmOn(), sp = ui.space, c = R.spaceC, g = R.ctx;
-    if (!calm || !sp || !sp.valid || !c || c.key !== sp.valid.key + relTag(R)) return;
+    if (!calm || !sp || !sp.valid || !c || c.key !== sp.valid.key + (sp.loose ? '|nr' : '') + relTag(R)) return;
     // (lots in the wood, which the building's own price clears: the trees hid their light, the panel said "Build homes ·
     // $1,200" and no lot was to be seen; they are lit over the trees)
     if (BUILDINGS[ui.tool]) {
@@ -54931,7 +55012,7 @@ const ISO = (() => {
     if (paid || mid) {
       let money = 0;
       for (const b of s.b) {
-        const def = defOf(b); if (def.kind !== 'harbor') continue;
+        const def = defOf(b); if (def.kind !== 'harbor' || b.nr) continue;
         const prev = R.hbPrev[b.id] || {}, steam = def.ships > 1 && steamOn(s, b);
         if (mid && !steam) continue;
         const goods = Object.keys(prev).filter((g) => Math.floor(prev[g] || 0) > 0).sort();
@@ -54994,7 +55075,7 @@ const ISO = (() => {
     if (!R.depSeen) R.depSeen = {};
     const seen = {};
     for (const b of s.b) {
-      const def = defOf(b); if (def.kind !== 'harbor') continue;
+      const def = defOf(b); if (def.kind !== 'harbor' || b.nr) continue;
       seen[b.id] = 1;
       const on = steamOn(s, b), d0 = b.deps && b.deps[0], key = d0 ? d0.m + (d0.mid ? 'm' : '') + ':' + d0.n : '';
       let h = R.hs[b.id];
@@ -55068,7 +55149,7 @@ const ISO = (() => {
     }
     const now = performance.now();
     for (const b of s.b) {
-      if (defOf(b).kind !== 'harbor') continue;
+      if (defOf(b).kind !== 'harbor' || b.nr) continue;
       const p = hsPos(R, s, b, now); if (!p) continue;
       const along = Math.abs(Math.cos(p.hd)) > 0.7;
       out.push({ k: 'ship', kind: defOf(b).ships > 1 ? 'steam' : 'schooner', x: p.x, y: p.y, hd: p.hd, a: p.a, b, box: along ? [p.x - 1.8, p.y - 0.45, p.x + 1.8, p.y + 0.45] : [p.x - 0.45, p.y - 1.8, p.x + 0.45, p.y + 1.8] });
@@ -57014,7 +57095,7 @@ const ISO = (() => {
           const a0 = (b.open === false ? 0.6 : 1) * xa;
           slDraw(R, s, b, a0 < 1 ? a0 : undefined);
           sprDraw(R, bSprite(R, s, b), p[0], p[1], a0 < 1 ? a0 : undefined);
-          if (b.build && !(b.qt && b.qt.site) && !(typeof bldArtIs === 'function' && bldArtIs(b))) sprDraw(R, tuRun(ob.tu, () => sprite(R, 'scaf|' + (b.level || 1), [1, 1], 2.4, () => paintScaffold(b.level || 1))), p[0], p[1], xa < 1 ? xa : undefined);
+          if (b.build && b.nr !== 2 && !(b.qt && b.qt.site) && !(typeof bldArtIs === 'function' && bldArtIs(b))) sprDraw(R, tuRun(ob.tu, () => sprite(R, 'scaf|' + (b.level || 1), [1, 1], 2.4, () => paintScaffold(b.level || 1))), p[0], p[1], xa < 1 ? xa : undefined);
           // the office tower rises with its own crane on top; the low scaffolding is for its bare lot only
           if (b.wip && !b.great && !((b.type === 'wtower' || b.type === 'cloudpier') && projectDone(b) >= 1 / 6)) sprDraw(R, sprite(R, 'pscaf|' + vw + 'x' + vh, [vw, vh], 2.8, () => paintProjectScaffold(vw, vh)), p[0], p[1], xa < 1 ? xa : undefined);
           for (const [good, n, lx, ly] of pileSpots(s, b, R.rot)) { const lq = tuPt(ob.tu, lx, ly), q = slP(R, ob, lq[0], lq[1], 0); sprDraw(R, pileSprite(R, good, Math.min(12, n)), q[0], q[1], xa < 1 ? xa : undefined); }
@@ -57280,6 +57361,13 @@ const ISO = (() => {
       if (ob.k !== 'b' || !onScreen(R, ob.X0, ob.Y0, ob.X1, ob.Y1)) continue;
       const b = ob.b;
       let m = ui.money || ui.folk ? null : bubbleOf(s, b, R.hw);
+      // (one that waits for its road has its one sign, before the homes' wants fill the budget: ui/noroad_ui.js)
+      if (CALMD && b.nr && !ui.money && !ui.folk && nrWaits(s, b)) {
+        const p = P(fgX(b) + b.w / 2, fgY(b) + b.h / 2, bubbleZ(b));
+        uiDraw(R, bubbleSprite(R, 'road', true, undefined, sc * 0.92), p[0], p[1] - 4 + Math.sin(t * 2.2 + b.id) * 1.5);
+        R.bubbles.push({ x: p[0], y: p[1] - 4 - 16 * sc, id: b.id, home: false, works: 'noroad', need: '', warn: true });
+        continue;
+      }
       if (CALMD && m) {
         if (b.type !== 'casita' || !m.warn || R.bubbles.length >= CALM_BUBBLES) m = null;
         else { const ck = Math.floor(b.x / TUNE.bubbleCell) + ',' + Math.floor(b.y / TUNE.bubbleCell); if (calmCells[ck]) m = null; else calmCells[ck] = 1; }
@@ -57877,8 +57965,11 @@ const ISO = (() => {
       const apart = !gh.why && !pl && needsRoad(def) && typeof c4Apart === 'function' && c4Apart(s, { x: gh.x, y: gh.y, w: def.w, h: def.h });
       // (what she pays stays in sight, the groundwork with it)
       if (apart) { const q = '$' + (mvb ? moveCost(mvb) : def.cost).toLocaleString('en-US'); tag = (typeof slWords === 'function' ? slWords(q, gh) : q) + ' · street does not reach the town'; }
+      // (no promise of a month's money for what will wait)
+      const loose = !mvb && typeof nrGhost === 'function' && nrGhost(gh);
+      if (loose) tag = (typeof slWords === 'function' ? slWords('$' + def.cost.toLocaleString('en-US'), gh) : '$' + def.cost) + ' · waits for a road';
       if ((!gh.why || poor) && uiDraw(R, labelSprite(R, tag, !poor && !apart), p[0], p[1] - 14) && typeof slSaw === 'function') slSaw(gh);
-      R.stats.ghostPoor = poor ? 1 : 0; R.stats.ghostTag = tag;
+      R.stats.ghostNr = loose ? 1 : 0; R.stats.ghostPoor = poor ? 1 : 0; R.stats.ghostTag = tag;
       return;
     }
     if (uiDraw(R, labelSprite(R, text, !gh.why), p[0], p[1] - 14) && !gh.why && typeof slSaw === 'function') slSaw(gh);
@@ -65875,7 +65966,7 @@ const BLDA_WOOD = '#b5824c', BLDA_STEEL = '#8f9ca1', BLDA_EARTH = '#b98f5e', BLD
 // how high the walls stand at each step (0 pegs, 1 trenches, 2..4 walls, 5 the roof is on, 6 the scaffold is off)
 const BLDA_RISE = [0, 0, 0.36, 0.7, 1, 1, 1];
 
-function bldArtIs(b) { return !!(b && b.cs) && typeof bldOn === 'function' && bldOn(); }
+function bldArtIs(b) { return !!(b && b.cs && b.nr !== 2) && typeof bldOn === 'function' && bldOn(); }
 function bldArtP(b) { return Math.max(0, Math.min(1, 1 - b.cs.t / b.cs.n)); }
 function bldArtStepOf(p) { return p < 0.1 ? 0 : p < 0.24 ? 1 : p < 0.42 ? 2 : p < 0.6 ? 3 : p < 0.79 ? 4 : p < 0.93 ? 5 : 6; }
 function bldArtEra(s) { const y = yearOf(s); return y < BLDA.hoist ? 0 : y < BLDA.steel ? 1 : 2; }
@@ -91973,6 +92064,54 @@ function rrGhost(s, p) {
   return (rrGhost.v = srBuild(s, road, sr));
 }
 
+// ---- src/ui/noroad_snap.js
+// Her hand and the lots without a road (sim/noroad.js): which lot a finger means. Innermost of the later snaps (the small
+// squares, the slope, the trees price the lot chosen here).
+// - A lot by a road near the finger is hers as before. The free ground is meant when the finger is off that lot by more
+//   than NRU.off tiles (less than half a small lot, so each can be meant) or the lot would slip by more than NRU.slip.
+// - Nothing is chosen where the land itself refuses, and a place kept for something else keeps its own word.
+const NRU = { off: 0.35, slip: 1 };
+// The free ground where the building in hand could stand and wait: as spotsFor, without the lots by a road; null: none.
+function nrLoose(s, type) {
+  if (!nrMay(type) || APP.ui.move) return null;
+  const road = spotsFor(s, type), all = spotsFor(s, type, { noRoad: true });
+  if (!all.n) return null;
+  if (all.nrOf === road && all.nrR) return all.nrR.n ? all.nrR : null;
+  const tiles = new Uint8Array(all.tiles.length), kept = type === 'casita' && !TUNE.footOff ? footKept(s) : null;
+  let n = 0;
+  for (let i = 0; i < tiles.length; i++) if (all.tiles[i] && !road.tiles[i] && !(kept && kept.has(i))) { tiles[i] = 1; n++; }
+  all.nrOf = road; all.nrR = { key: all.key, tiles, n };
+  return n ? all.nrR : null;
+}
+{
+  // (the lot in hand is for the tap and the ghost alone: the lists of lots never see it)
+  const _sf = spotsFor;
+  spotsFor = function (s) { const n = s && s._nr, at = n && n.at; if (!at) return _sf.apply(this, arguments); n.at = null; try { return _sf.apply(this, arguments); } finally { n.at = at; } };
+  const _sn = snapFoot;
+  snapFoot = function (type, sx, sy) {
+    const s = APP.state;
+    if (s && s._nr) s._nr.at = null;
+    const f = _sn.apply(this, arguments);
+    if (!s || !s._nr || !f || APP.ui.move || !nrMay(type) || /^(Kept|A garden of)/.test(f.why || '')) return f;
+    const d = turnFoot(type, turnArmF(type)), t = screenToTile(APP.R, APP.view, sx, sy), edge = (x, y) => Math.max(x - t.x, 0, t.x - (x + d.w), y - t.y, t.y - (y + d.h));
+    const cx = Math.round(t.x - d.w / 2), cy = Math.round(t.y - d.h / 2);
+    if ((!f.why || /money/i.test(f.why)) && edge(f.x, f.y) <= NRU.off && Math.max(Math.abs(f.x - cx), Math.abs(f.y - cy)) <= NRU.slip) return f;
+    const best = turnUi(s, type, () => {
+      let b = null;
+      for (let y = cy - 1; y <= cy + 1; y++) for (let x = cx - 1; x <= cx + 1; x++) {
+        const e = edge(x, y), q = Math.hypot(x + d.w / 2 - t.x, y + d.h / 2 - t.y);
+        if (e <= 0.3 && (!b || q < b.q) && inMap(x, y) && nrLot(s, type, x, y)) b = { x, y, q };
+      }
+      return b;
+    });
+    if (!best) return f;
+    s._nr.at = { type, x: best.x, y: best.y };
+    if (typeof CALMP !== 'undefined') CALMP.at = null;
+    const c = BUILDINGS[type].cost;
+    return { x: best.x, y: best.y, why: s.money < c ? 'Not enough money (' + money$(c) + ')' : '', nr: 1 };
+  };
+}
+
 // ---- src/ui/finegrid_ui.js
 // The fine grid under her finger (sim/finegrid.js has the rules): a curvy road keeps to the way the finger went, not to
 // the middles of the tiles; a building stands on the small squares nearest to the finger that make sense there.
@@ -104283,6 +104422,105 @@ const EARLY_SAY = { storm: 'Families from Puerto Rico, after the great storm', c
   // whoever still asks for the axe gets the road, which goes through the wood
   const _ts = toolSet;
   toolSet = function (tool) { if (tool === 'clear' && fellOn()) { const a = [...arguments]; a[0] = 'road'; return _ts.apply(this, a); } return _ts.apply(this, arguments); };
+}
+
+// ---- src/ui/noroad_ui.js
+// What she sees of a building that waits for its road (sim/noroad.js): one sign over it, one sentence on its card, one row
+// in the goals panel, and the free ground lit softly beside the lots by a road.
+const NRU_ICON = 'road';
+function nrName(b) { return b.type === 'casita' ? 'home' : (defOf(b).short || defOf(b).name).toLowerCase(); }
+function nrLine(b) { return b.type === 'casita' ? 'No road yet. People move in once one is within ' + FOOT.far + ' tiles' : 'No road yet. It starts when one touches it'; }
+// (the ghost: whether the lot it shows would have to wait)
+function nrGhost(gh) { const a = APP.ui.nrAt; return !!a && !!gh && a.type === gh.type && a.x === gh.x && a.y === gh.y; }
+// "the market", "the market and 2 homes"
+function nrWho(L) {
+  const H = L.filter((b) => b.type === 'casita').length, W = L.filter((b) => b.type !== 'casita'), out = W.slice(0, H ? 1 : 2).map((b) => 'the ' + nrName(b));
+  const more = W.length - out.length;
+  if (more) out.push(more + ' more');
+  if (H) out.push(H === 1 ? (W.length ? 'a home' : 'one home') : H + ' homes');
+  return calmCap(listAnd(out));
+}
+function nrRoadBtn() { return { tool: 'road', at: null, label: 'Road', cls: 'fixb' }; }
+{
+  // one scope for a tap and for the ghost
+  const hand = (fn) => function () { return nrBy(APP.state, () => fn.apply(this, arguments)); };
+  const _sn = snapFoot;
+  snapFoot = hand(function () { const f = _sn.apply(this, arguments), s = APP.state; APP.ui.nrAt = s && s._nr && s._nr.at; return f; });
+  const _ta = tapAt; tapAt = hand(_ta);
+
+  // the two kinds of lots
+  const _su = spaceUpdate;
+  spaceUpdate = function () {
+    const r = _su.apply(this, arguments), s = APP.state, ui = APP.ui;
+    if (s && ui.space && BUILDINGS[ui.tool]) { ui.space.loose = nrLoose(s, ui.tool); if (ui.space.loose) ui.space.key += '|nr'; }
+    return r;
+  };
+  const _nl = handsNoLot;
+  handsNoLot = function (s, tool) {
+    const L = _nl.apply(this, arguments);
+    return L && L.btn === 'road' && nrLoose(s, tool) ? { text: 'No lot by a road yet: lay one first, or build and join it later', btn: 'road' } : L;
+  };
+
+  // the sign and its words (waits: iso.js has drawn its sign already)
+  const _wb = calmWorksBubble;
+  calmWorksBubble = function (s, b) {
+    if (nrWaits(s, b)) return { icon: NRU_ICON, why: 'noroad', line: nrLine(b), fix: nrRoadBtn(), waits: 1 };
+    return road(s, _wb.apply(this, arguments));
+  };
+  // (an advice to build what already stands and waits: its road instead)
+  const waiting = (s, t) => nrList(s).find((b) => b.type === t);
+  const road = (s, W) => {
+    const b = W && W.fix && W.fix.tool && waiting(s, W.fix.tool);
+    return b ? Object.assign({}, W, { line: 'The ' + nrName(b) + ' waits for a road', fix: nrRoadBtn() }) : W;
+  };
+
+  // the card
+  const _bs = bStatus;
+  bStatus = function (s, b) { return nrWaits(s, b) && b.nr === 2 ? { text: nrLine(b) + '.' } : _bs.apply(this, arguments); };
+  const _ch = cardHtml;
+  cardHtml = function (s, b) {
+    if (b.nr !== 2) return _ch.apply(this, arguments);
+    const def = defOf(b), cf = APP.ui.confirm && APP.ui.confirm.id === b.id && APP.ui.confirm.what === 'remove';
+    return '<button class="x" id="cardX" aria-label="Close">' + iconSvg('close') + '</button><h3>' + iconSvg(def.icon) + esc(def.name) + '</h3><p class="note">' + esc(nrLine(b)) + '. Until then it costs nothing.</p>' +
+      '<div class="btns"><button class="danger' + (cf ? ' sure' : '') + '" id="cardRemove">' + (cf ? 'Tap again to remove · +' : 'Remove · +') + money$(Math.floor(def.cost * TUNE.refund)) + '</button></div>';
+  };
+  const _cb = calmBuildingCard;
+  calmBuildingCard = function (s, b) {
+    const m = _cb.apply(this, arguments);
+    if (!m || !b.nr || !nrWaits(s, b)) return m;
+    const rm = calmCardQ('#cardRemove');
+    if (b.nr === 2) return Object.assign(m, { name: defOf(b).name, nums: [], line: nrLine(b), ok: false, plain: false, pcq: null, btns: [nrRoadBtn(), calmCardBtn(rm, 'remove')].filter(Boolean) });
+    m.line = String(m.line || '').split(' · ').slice(0, 2).join(' · ') + ' · no road yet';
+    m.btns = [nrRoadBtn(), calmCardBtn(rm, 'remove')].filter(Boolean);
+    return m;
+  };
+
+  // the goals panel: what waits, so that it is not forgotten; a row that says "build a harbor" while one waits names its road
+  const _cr = calmRows;
+  calmRows = function (s) {
+    const G = _cr.apply(this, arguments), L = nrList(s);
+    if (!G || !G.rows || !L.length) return G;
+    for (const r of G.rows) {
+      const t = r.fix && calmFixTool(r.fix), b = t && !r.ok && waiting(s, t);
+      if (b && t !== 'casita') { r.line = 'The ' + nrName(b) + ' waits for a road'; r.fix = { key: 'tool:road', label: 'Road', sub: '', poor: false, cost: 0 }; }
+    }
+    G.rows.unshift({ k: 'noroad', icon: NRU_ICON, name: 'Waiting for a road', n: L.length, of: '', frac: 0, ok: false, nobar: true, keep: !!G.next, line: nrWho(L) + (L.length === 1 ? ' stands idle' : ' stand idle'), fix: { key: 'tool:road', label: 'Road', sub: '', poor: false, cost: 0 } });
+    return G;
+  };
+  const _lr = calmLandmarkRow;
+  calmLandmarkRow = function (s, lm) {
+    const r = _lr.apply(this, arguments), b = r && !r.ok && lm.b && waiting(s, lm.b);
+    if (b && b.nr === 2) { r.n = 'built'; r.nobar = true; r.line = 'It waits for a road'; r.fix = { key: 'tool:road', label: 'Road', sub: '', poor: false, cost: 0 }; }
+    return r;
+  };
+
+  // the day its road comes
+  const _eh = eventsHandle;
+  eventsHandle = function () {
+    const s = APP.state;
+    for (const e of (s && s.ev) || []) if (e.kind === 'nrJoin') { const b = bById(s, e.id); if (b) floaterAdd(b.x + b.w / 2, b.y + b.h / 2, b.type === 'casita' ? 'Open to settlers' : 'Open', '#2e8b3e', false, b.id); }
+    return _eh.apply(this, arguments);
+  };
 }
 
 // ---- pad/pad.js
