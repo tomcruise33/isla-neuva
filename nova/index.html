@@ -45055,6 +45055,8 @@ function pdFed(s, b) {
     if (made > 0 && used > 0) k = Math.min(k, made * PAYDRAW.feed / used);
   }
   k = Math.ceil(d.jobs * k);
+  // (where hands are short: what it has shown it can keep busy, sim/handsfirst.js)
+  if (typeof hfOn === 'function' && hfOn(s) && !(s.jobless > 0)) return Math.min(d.jobs, k, b.hfc || d.jobs);
   // and what it really made last month: hands that stood idle for want of cane, or beside a full yard, call for no more. (Without this a
   // distillery 30 tiles from its field took four hands from a grove and made not a barrel more, 4.75 a month, for $48 less.) Each good month opens room for a few.
   const one = pdMakes(s, b, 1), L = b.last;
@@ -45273,6 +45275,181 @@ function shFill(s) {
     const r = _ja.apply(this, arguments);
     if (!TUNE.servHandsOff && typeof clOn === 'function' && clOn(s)) shFill(s);
     return r;
+  };
+}
+
+// ---- src/sim/handsfirst.js
+// Who gets the hands when they are short (1 Jan 2027). Tom's steelworks, the best export of the island, stood at 1 of 10 on a high wage while 288
+// places were free: a works filled in the order it was built, and the best ones are built last. And its mine, as short as the steelworks itself,
+// fed it so little that the rule of sim/paydraw.js called for no second hand.
+// The order now, on an island of the closed circle with nobody without work and places free:
+// 1. food, shops, services and the harbor keep what they have (sim/economy.js, servreach.js); so do the makers of what the homes buy, for that much;
+//    The bakers, butchers and their ranches (b.group food, but not the first food) do not wait their turn by age: what the homes want comes first;
+// 2. the works with the higher wage;
+// 3. at the same wage, the works that brings most per worker (the number of the export sheet, sim/exportpays.js), and with each one the field or
+//    mine that feeds it, hand by hand. No more hands than it can be fed and its yard can take; nobody is emptied: one worker stays everywhere.
+// With people to spare nothing changes, to the dollar. State: b.last.w, the hands of the last month; b.hfc and b.hfm, the hands it can keep busy and the month that last changed. Off: TUNE.handsFirstOff.
+const HFIRST = { calm: 0.06, idle: 0.2, wait: 4, feed: 0.9 };
+if (TUNE.handsFirstOff === undefined) TUNE.handsFirstOff = false;
+
+function hfIs(b) { const d = defOf(b); return d.kind === 'producer' && !!d.jobs && !!d.makes && pdOpen(b) && !b.strike && !foodBuilding(b); }
+function hfOn(s) { return !TUNE.handsFirstOff && !TUNE.rideOff && typeof clOn === 'function' && clOn(s); }
+// What a hand makes here in a month at full work, on this field's own soil (sim/soil.js).
+function hfOne(s, b) { return pdMakes(s, b, 1) * (SOIL_CROP[b.type] && soilOn() ? soilOfB(s, b).y : 1); }
+// What a worker brings at a works the ship buys from (0: it makes for the island).
+function hfBrings(s, b) {
+  const g = defOf(b).makes;
+  if (!GOODS[g] || !(GOODS[g].price > 0) || !s.exp[g]) return 0;
+  const c = simCache(s), key = s.month + ':' + g;
+  if (!c.hfV) c.hfV = {};
+  if (c.hfV[key] === undefined) { const x = xpChain(s, g); c.hfV[key] = x ? Math.max(0, x.brings) : 0; }
+  return c.hfV[key];
+}
+// The pool: the works, each with its wage's rank and worth; a field or mine stands with the best works it feeds.
+function hfPool(s) {
+  const L = s.b.filter(hfIs).map((b) => ({ b, d: defOf(b), rank: WG_RANK[wageOf(s, b)], val: hfBrings(s, b), one: hfOne(s, b), w: b.workers, feeds: null }));
+  const own = L.map((o) => [o.rank, o.val]);
+  const users = s.b.filter((b) => defOf(b).uses && pdOpen(b));
+  L.forEach((o) => {
+    o.kept = users.some((b) => defOf(b).uses[o.d.makes] && !hfIs(b));   // a ranch for the butcher: the homes' food, left as it is
+    L.forEach((q, j) => { if ((q.d.uses || {})[o.d.makes] && (!o.feeds || own[j][0] > own[L.indexOf(o.feeds)][0] || own[j][0] === own[L.indexOf(o.feeds)][0] && own[j][1] > o.feeds.val)) o.feeds = q; });
+  });
+  return L;
+}
+function hfSort(a, b) { return b.rank - a.rank || b.val - a.val || a.b.id - b.b.id; }
+// How long it stood last month for want of input or beside a full yard (b.last.stopI, stopY: sim/why.js), 0 to 1.
+function hfStood(o) { const q = o.b.last; return q ? Math.min(1, ((q.stopI || 0) + (q.stopY || 0)) / TUNE.ticksPerMonth) : 0; }
+// The hands a works can keep busy (b.hfc; all its places until it shows otherwise), learned from the months gone by, a step at a time so that people do not
+// run to and fro: down where hands stood idle, up where all were busy. A works whose field or mine was the one short of hands learns nothing, and a
+// field learns nothing itself: it gets what its works needs (a far one shows in the works, which waits for it).
+function hfLearn(s, L) {
+  for (const o of L) {
+    const q = o.b.last, J = o.d.jobs, step = Math.max(1, Math.round(J / 10));
+    if (o.feeds && !o.val || !q || q.m !== s.month - 1 || q.stopI === undefined || !q.w || o.b.hfm === q.m) continue;
+    const c = o.b.hfc || J, x = hfStood(o);
+    if (o.b.hfm === undefined) o.b.hfm = q.m;
+    if (x <= HFIRST.calm) { if (q.w >= c && c < J) { o.b.hfc = Math.min(J, c + step); o.b.hfm = q.m; } continue; }
+    // (new hands in a mine are felt at the works only when their ore has come down the road)
+    if (x <= HFIRST.idle || q.m - o.b.hfm < HFIRST.wait || hfStarved(o, L)) continue;
+    o.b.hfc = Math.max(1, Math.min(c, q.w) - step); o.b.hfm = q.m;
+  }
+}
+function hfStarved(o, L) {
+  for (const g in o.d.uses || {}) {
+    let made = 0, used = 0, full = 0, hands = 0, jobs = 0;
+    for (const f of L) if (f.d.makes === g && f.b.last) { const w = f.b.last.w || 0; made += f.b.last.made || 0; hands += w; jobs += f.d.jobs; full += w * hfStood(f); }
+    for (const u of L) if ((u.d.uses || {})[g] && u.b.last) used += u.d.uses[g] * u.one * (u.b.last.w || 0);
+    if (hands < jobs && made < used * (1 - HFIRST.calm) && full < hands * HFIRST.idle) return true;
+  }
+  return false;
+}
+// What the homes want of a good in a month.
+function hfWant(s, g) { return homesOccupied(s).reduce((t, h) => t + (homeWants(s, h).includes(g) ? eatRate(h, g) * h.res / LEVELS[h.level].people : 0), 0); }
+// The hands that make what the homes buy of each good (rum, cigars, coffee), at last month's pace and with some to spare: works id -> hands.
+function hfHomes(s, L) {
+  const out = {};
+  for (const g of NEED_GOODS) {
+    const M = L.filter((o) => o.d.makes === g);
+    if (!M.length) continue;
+    let need = PAYDRAW.food * hfWant(s, g);
+    for (const o of M) {
+      const q = o.b.last, y = o.one * (q && q.w ? Math.max(0.3, 1 - hfStood(o)) : 1), k = y > 0 ? Math.min(o.w, Math.ceil(need / y)) : 0;
+      out[o.b.id] = k; need = Math.max(0, need - k * y);
+    }
+  }
+  return out;
+}
+// Bakers and butchers, and the ranch that feeds them: never fewer hands than they have, and more, before any other works, while the homes want more
+// than they make. Hands beside an empty flour bin make no bread: those that stood most of the month for want of input wait.
+function hfTable(s) {
+  return s.b.filter((b) => { const d = defOf(b); return d.kind === 'producer' && !!d.jobs && !!d.makes && !d.food && foodBuilding(b) && pdOpen(b) && !b.strike; })
+    .map((b) => ({ b, d: defOf(b), rank: 1, val: 0, one: hfOne(s, b), w: b.workers, n: b.workers, cap: defOf(b).jobs, top: -1, feeds: null }));
+}
+function hfTableFill(s, T, fill) {
+  for (const g of NEED_GOODS) {
+    const M = T.filter((o) => o.d.makes === g);
+    if (!M.length) continue;
+    let need = PAYDRAW.food * hfWant(s, g);
+    for (const o of M) {
+      const q = o.b.last, dry = q && q.w && (q.stopI || 0) > TUNE.ticksPerMonth / 2;
+      if (!dry && o.one > 0) fill(o, Math.min(o.d.jobs, Math.ceil(need / o.one)));
+      need = Math.max(0, need - o.n * o.one * (dry ? 1 - q.stopI / TUNE.ticksPerMonth : 1));
+    }
+  }
+}
+function hfFar(a, o) { return Math.abs(a.b.x - o.b.x) + Math.abs(a.b.y - o.b.y); }
+function hfFill(s) {
+  if (!hfOn(s) || s.jobless > 0) return;
+  const L = hfPool(s).filter((o) => !o.kept), T = hfTable(s), all = L.concat(T);
+  if (!all.some((o) => o.w < o.d.jobs) || !L.some((o) => o.w > 1)) return;
+  hfLearn(s, L);
+  const P = resPrefix(s), nets = rideNets(s), sup = {}, dem = {};
+  let hands = 0;
+  for (const o of L) {
+    o.cap = Math.min(o.d.jobs, o.b.hfc || o.d.jobs); o.top = -1;
+    o.n = Math.min(o.w, 1); hands += o.w - o.n;
+    sup[o.d.makes] = (sup[o.d.makes] || 0) + o.n * o.one;
+  }
+  for (const o of T) sup[o.d.makes] = (sup[o.d.makes] || 0) + o.n * o.one;
+  for (const o of all) for (const g in o.d.uses || {}) if (sup[g] !== undefined) dem[g] = (dem[g] || 0) + o.n * o.one * o.d.uses[g];
+  const reach = (o) => (o.top < 0 ? (o.top = Math.min(o.d.jobs, Math.max(o.w, rideFoot(s, o.b, P), rideHands(s, o.b, nets)))) : o.top);
+  const put = (o) => { o.n++; hands--; sup[o.d.makes] += o.one; for (const g in o.d.uses || {}) if (sup[g] !== undefined) dem[g] += o.one * o.d.uses[g]; };
+  const order = L.slice().sort(hfSort);
+  const fill = (o, top) => {
+    while (hands > 0 && o.n < top && o.n < reach(o)) {
+      const g = Object.keys(o.d.uses || {}).find((k) => sup[k] !== undefined && sup[k] * HFIRST.feed < dem[k] + o.one * o.d.uses[k]);
+      if (!g) { put(o); continue; }
+      const f = (T.includes(o) ? T : order).filter((q) => q.d.makes === g && q.n < q.cap && q.n < reach(q)).sort((a, b) => hfFar(a, o) - hfFar(b, o) || a.b.id - b.b.id)[0];
+      if (!f) break;
+      put(f);
+    }
+  };
+  hfTableFill(s, T, fill);
+  const homes = hfHomes(s, L);
+  for (const o of L) if (homes[o.b.id]) fill(o, homes[o.b.id]);
+  for (const o of order) if (!(o.feeds && !o.val && o.rank <= o.feeds.rank)) fill(o, o.cap);
+  // hands nobody can use better stay where they were
+  for (const o of L) while (hands > 0 && o.n < o.w) put(o);
+  for (const o of order) while (hands > 0 && o.n < reach(o)) put(o);
+  for (const o of all) o.b.workers = o.n;
+}
+{
+  const _ja = jobsAssign;
+  jobsAssign = function (s) { const r = _ja.apply(this, arguments); hfFill(s); return r; };
+  const _mk = monthKeep;
+  monthKeep = function (s, b) { const r = _mk.apply(this, arguments); if (b.last && hfOn(s) && defOf(b).kind === 'producer') b.last.w = b.workers; return r; };
+}
+// How many hands works behind this one in the line could give it (each keeps one); 0 where the rule does not act.
+function hfBehind(s, b) {
+  if (!hfOn(s)) return 0;
+  const L = hfPool(s).filter((o) => !o.kept), T = hfTable(s).some((o) => o.b === b), me = L.find((o) => o.b === b);
+  if (!T && !me) return 0;
+  return L.reduce((t, o) => t + (o.b !== b && (T || hfSort(me, o) < 0) ? Math.max(0, o.w - 1) : 0), 0);
+}
+// The works that stands first in the line before this one ('' when none does).
+function hfAhead(s, b) { const t = hfWhy(s, b), m = / Ahead of it: food and services, then (the [^($,.]+?) \(/.exec(t); return m ? m[1] : ''; }
+// Who is ahead of this works, in one sentence ('' where hands are not short).
+function hfWhy(s, b) {
+  if (!hfOn(s) || s.jobless > 0 || !hfIs(b) || b.workers >= defOf(b).jobs) return '';
+  const L = hfPool(s), o = L.find((q) => q.b === b), me = o.feeds || o, name = (q) => q.d.name.toLowerCase();
+  if (o.kept) return '';
+  // (its field or mine is full and feeds no more hands than these)
+  for (const g in o.d.uses || {}) {
+    const F = L.filter((q) => q.d.makes === g), U = L.filter((q) => (q.d.uses || {})[g]);
+    if (F.length && F.every((q) => q.b.workers >= q.d.jobs) && F.reduce((t, q) => t + q.w * q.one, 0) * HFIRST.feed < U.reduce((t, q) => t + q.w * q.one * q.d.uses[g], 0) + o.one * o.d.uses[g])
+      return 'Its ' + name(F[0]) + ' is full and feeds no more hands than these. One more, or a larger one, helps.';
+  }
+  const seen = {}, up = L.filter((q) => q !== me && q.b.workers > 1 && hfSort(q, me) < 0 && !(q.feeds && !q.val) && q.b.type !== me.b.type && !seen[q.b.type] && (seen[q.b.type] = 1)).sort(hfSort);
+  const pay = up.filter((q) => q.rank > me.rank), rich = up.filter((q) => q.rank === me.rank);
+  const ahead = pay.slice(0, 1).map((q) => 'the ' + name(q) + ' (a higher wage)').concat(rich.slice(0, 2).map((q) => 'the ' + name(q) + ' ($' + q.val + ' a worker)'));
+  return 'Too few people: ' + s.workforce + ' workers for ' + s.jobs + ' jobs. Ahead of it: food and services' + (ahead.length ? ', then ' + listAnd(ahead) : '') + '. ' +
+    (o.feeds ? 'It fills with the ' + name(me) + ' it feeds.' : (o.val ? 'This one brings $' + o.val + '. ' : 'It makes for the island only. ') + (o.rank < 2 ? 'A higher wage here puts it first.' : 'New homes bring more.'));
+}
+{
+  const _w = pdWhy;
+  pdWhy = function (s, b) {
+    const t = _w.apply(this, arguments);
+    return /^Everybody on the island has work|^More hands would stand idle: the .* has only/.test(t) ? hfWhy(s, b) || t : t;
   };
 }
 
@@ -48455,6 +48632,141 @@ function nrTick(state) {
   // (no ship calls there either)
   const _ph = portHarbours;
   portHarbours = function () { const L = _ph.apply(this, arguments); return L.some((b) => b.nr) ? L.filter((b) => !b.nr) : L; };
+}
+
+// ---- src/sim/makerloan.js
+// The missing maker on the bank's money (2 Jan 2027, night; tom's island, September 1949: minus $35,486, 176 jobs free,
+// "Every home is full: the next level eats more bread than the island makes. Bakery $2,500, in about 15 paydays", and
+// below zero it could not be pressed: the loan for homes stopped at the bread, and nothing lent for the bakery).
+// While the loan for homes (sim/homeloan.js) is held back only by a good the island makes too little of, or by full
+// markets, the bank pays for the one building that lifts it: the maker of the good, or first what that maker lacks
+// itself. The player chooses the lot, as always; the price (felling and groundwork with it) joins state.bank with the
+// bank's tenth on top, under the same limit as the homes (hlJudge). Then the homes move up on credit again.
+// A free way is named before the loan where it is true: a maker of that good that stands shut.
+// A maker that can be rebuilt a level up (the steam bakery) comes before a new one: hands fill food works in the order
+// they were built, so the oldest bakery's new places fill at once, while a new bakery stands last in the line (measured
+// on like-872.json, 0 without work: the steam bakery 6 of 6 and 25 bread a month, a new bakery 1 of 3 and 4 bread).
+// (Bread sent to the ship is no way here: the rule counts what the island makes against what the homes eat.)
+// Off: TUNE.makerLoanOff.
+if (TUNE.makerLoanOff === undefined) TUNE.makerLoanOff = false;
+// What stands between the ready homes and their next level: { g, tool, cost, first (the good the maker itself lacks) }
+// or { g, open: id } (a shut maker: free) or null.
+function mlNeed(s) {
+  if (TUNE.makerLoanOff || !s || s._mlBusy) return null;
+  const k = s.ver + ':' + s.month + ':' + Math.floor(s.money) + ':' + s.b.length;
+  if (s._ml && s._ml.k === k) return s._ml.v;
+  let v = null;
+  s._mlBusy = 1;
+  try { v = mlFind(s); } catch (e) { v = null; }
+  s._mlBusy = 0;
+  s._ml = { k, v };
+  return v;
+}
+function mlFind(s) {
+  const q = hlLack(s);
+  if (!q || (q.k !== 'good' && q.k !== 'market')) return null;
+  const can = (t) => !!t && !!BUILDINGS[t] && BUILDINGS[t].stage <= s.stage;
+  if (q.k === 'market') return can('market') ? { g: '', tool: 'market', cost: BUILDINGS.market.cost, first: '' } : null;
+  const g = q.g, shut = s.b.find((b) => defOf(b).makes === g && b.open === false);
+  if (shut) return { g, open: shut.id };
+  // (one being rebuilt already: its bread is on the way)
+  const wip = s.b.find((b) => defOf(b).makes === g && b.wup);
+  if (wip) return { g, wait: wip.id, name: wkLvName(wip.type, wip.wup.lv), months: Math.max(1, Math.ceil(wip.wup.t / TUNE.ticksPerMonth)) };
+  for (const b of s.b.filter((b) => defOf(b).makes === g && b.open && b.workers >= defOf(b).jobs).sort((a, b) => a.id - b.id)) {
+    let q = null;
+    try { q = wkNext(b) ? wkUpInfo(s, b) : null; } catch (e) { q = null; }
+    if (q && (!q.why || /^Not enough money/.test(q.why))) return { g, up: b.id, cost: q.price, name: q.name };
+  }
+  let tool = makerOf(g), first = '';
+  // (what the maker itself lacks comes first: two steps down at most; flour comes by ship)
+  for (let i = 0; i < 2 && can(tool); i++) {
+    const d = BUILDINGS[tool];
+    let lack = '';
+    for (const u of Object.keys(d.uses || {})) {
+      if (u === 'flour' || !makerOf(u)) continue;
+      let used = 0;
+      for (const b of s.b) { const e = defOf(b); if (b.open && e.uses && e.uses[u]) used += e.uses[u] * e.rate; }
+      if (goodSupply(s, u) - used < d.uses[u] * d.rate) { lack = u; break; }
+    }
+    if (!lack) break;
+    first = lack; tool = makerOf(lack);
+  }
+  return can(tool) ? { g, tool, cost: BUILDINGS[tool].cost, first } : null;
+}
+// The bank's offer now: { tool, g, cost, first } while the treasury cannot pay it and the bank is owed less than its limit.
+function mlOffer(s) {
+  const n = mlNeed(s);
+  if (!n || !(n.tool || n.up) || TUNE.homeLoanOff || TUNE.bankOff || s.money >= n.cost) return null;
+  const J = hlJudge(s);
+  if (s.bank && (s.bank.left || 0) + n.cost > J.cap) return null;
+  return n;
+}
+function mlLabel(o) { return (o.up ? o.name : BUILDINGS[o.tool].name) + ' on credit'; }
+function mlOwe(state, spent) {
+  const B = state.bank && state.bank.left > 0 ? state.bank : { lent: 0, left: 0, n: 0, hm: (state.bank && state.bank.hm) || 0 };
+  state.bank = { m: state.month, lent: B.lent + spent, left: B.left + Math.round(spent * (1 + BANK.fee)), n: B.n || 0, hm: (B.hm || 0) + spent };
+  state.debtN = 0; state.ver++; state._ml = null;
+}
+// The rebuilding a level up: from the treasury when it can pay, else on the bank's money. { ok, cost, credit, name }
+function mlUp(s) {
+  const n = mlNeed(s), b = n && n.up ? bById(s, n.up) : null;
+  if (!b) return { ok: false };
+  if (s.money >= n.cost) { const r = wkUpgrade(s, b); s._ml = null; return { ok: !!(r && r.ok), cost: n.cost, credit: 0, name: n.name, id: b.id }; }
+  if (!mlOffer(s)) return { ok: false };
+  const q = hlPaid(s, () => wkUpgrade(s, b));
+  if (!q.r || !q.r.ok) return { ok: false };
+  mlOwe(s, q.spent);
+  simLog(s, 'The bank paid ' + money$(q.spent) + ' to rebuild the ' + defOf(b).name.toLowerCase() + ' as a ' + n.name.toLowerCase() + ': the homes wait for ' + GOODS[n.g].name.toLowerCase() + ' to move up. Half of each good month pays it back.');
+  return { ok: true, cost: q.spent, credit: q.spent, name: n.name, id: b.id };
+}
+{
+  // the lot may be chosen though the treasury is empty: the bank pays at the press
+  const _cp = canPlace;
+  canPlace = function (state, type, x, y, opts) {
+    const o = opts && opts.free ? null : mlOffer(state);
+    if (!o || !o.tool || o.tool !== type) return _cp.apply(this, arguments);
+    const was = state.money;
+    state.money = 1e7;
+    try { return _cp.apply(this, arguments); } finally { state.money = was; }
+  };
+  const _pb = placeBuilding;
+  placeBuilding = function (state, type, x, y) {
+    const o = mlOffer(state);
+    if (!o || o.tool !== type) return _pb.apply(this, arguments);
+    const q = hlPaid(state, () => _pb.call(this, state, type, x, y)), r = q.r;
+    if (!r || !r.ok) return r || { ok: false, why: 'Cannot be built here' };
+    mlOwe(state, q.spent);
+    r.credit = q.spent;
+    simLog(state, 'The bank paid ' + money$(q.spent) + ' for the ' + BUILDINGS[type].name.toLowerCase() + ': the homes wait for ' + (o.g ? GOODS[o.g].name.toLowerCase() : 'a market') + ' to move up. Half of each good month pays it back.');
+    return r;
+  };
+}
+{
+  // a works takes its hands before every works built after it, and a food works before all that are not food (jobsAssign):
+  // the sheet said "3 of its 6 jobs would stay empty" of a bakery that filled 6 of 6 the month it stood
+  const _wh = wkHands;
+  wkHands = function (state, b, jobs) {
+    const r = _wh.apply(this, arguments);
+    if (TUNE.makerLoanOff || !r || !r.short) return r;
+    const food = !!defOf(b).food;
+    let behind = 0;
+    for (const o of state.b) { const d = defOf(o); if (o !== b && d.jobs && o.open && (food ? !d.food || o.id > b.id : !d.food && o.id > b.id)) behind += Math.max(0, (o.workers || 0) - 1); }
+    // (sim/handsfirst.js, once it is in, knows its own line: bakers before every export works)
+    const hb = typeof hfBehind === 'function' ? hfBehind(state, b) : 0;
+    const can = Math.min(r.cap, jobs, r.can + (hb || behind));
+    return Object.assign({}, r, { can, short: Math.max(0, jobs - can) });
+  };
+}
+{
+  // one forecast a month for a building not yet built: the shelf said "+$20/month" on the bakery's button and "about -$20 a
+  // month" in the sentence above it, each counted at its own moment of the month
+  const _cm = c4Month;
+  c4Month = function (s, t) {
+    if (TUNE.makerLoanOff || !s) return _cm.apply(this, arguments);
+    const k = s.month + ':' + s.b.length, M = s._c4mm && s._c4mm.k === k ? s._c4mm : (s._c4mm = { k, v: {} });
+    if (!(t in M.v)) M.v[t] = _cm.apply(this, arguments);
+    return M.v[t];
+  };
 }
 
 // ---- src/render/icons.js
@@ -59942,6 +60254,35 @@ const ISO = (() => {
     }
   }
   { const _co = comOverlay; comOverlay = function (R, s, ui, t) { const r = _co.apply(this, arguments); try { bmOverlay(R, s, ui, t); } catch (e) { /* no plans drawn */ } return r; }; }
+  // All of one kind (ui/samekind_ui.js): a ring round each, its workers under its lowest corner (above the roof it would sit among the bubbles)
+  function kndOverlay(R, s, t) {
+    const K = typeof kndNow === 'function' ? kndNow(s) : null, D = [];
+    R.stats.knd = 0;
+    if (!K) return;
+    const k = 0.5 + 0.5 * Math.sin(t * 2.6);
+    for (const b of K.list) {
+      const c = [[0, 0], [b.w, 0], [0, b.h], [b.w, b.h]].map((q) => P(b.x + q[0], b.y + q[1], 0)), x = (Math.min(...c.map((q) => q[0])) + Math.max(...c.map((q) => q[0]))) / 2, y = Math.max(...c.map((q) => q[1]));
+      if (x < -80 || x > R.w + 80 || y < -40 || y > R.h + 120) continue;
+      if (b.id !== K.sel) { lotDiamond(R, s, b, 0.14, null, 'rgba(255,250,236,.95)', 7); lotDiamond(R, s, b, 0.14, 'rgba(46,154,145,' + (0.2 + 0.18 * k).toFixed(3) + ')', '#1f7f78', 3.5); }
+      const g = kndTag(b);
+      if (g) D.push([moneyTagSprite(R, g.text, g.tone, false), x, y]);
+      R.stats.knd++;
+    }
+    for (const [sp, x, y] of D) uiDraw(R, sp, x, y + 12);
+  }
+  { const _co = comOverlay; comOverlay = function (R, s, ui, t) { const r = _co.apply(this, arguments); try { kndOverlay(R, s, t); } catch (e) { /* no rings */ } return r; }; }
+  // What Undo would take back (ui/undosay_ui.js): a dashed ring, and where a moved building would return to
+  function unsOverlay(R, t) {
+    const M = typeof unsMarks === 'function' ? unsMarks() : null;
+    R.stats.uns = M ? M.at.length : 0;
+    if (!M) return;
+    const k = 0.5 + 0.5 * Math.sin(t * 4);
+    for (const [L, c] of [[M.at, '#c4553f'], [M.was, '#1f7f78']]) for (const o of L) {
+      diamond(R, o.x - 0.05, o.y - 0.05, o.x + o.w + 0.05, o.y + o.h + 0.05, M.strong ? 'rgba(232,109,80,' + (0.25 + 0.25 * k).toFixed(3) + ')' : null, 'rgba(255,250,236,.9)', M.strong ? 7 : 4);
+      diamond(R, o.x - 0.05, o.y - 0.05, o.x + o.w + 0.05, o.y + o.h + 0.05, null, c, M.strong ? 3.5 : 2, [7, 5]);
+    }
+  }
+  { const _co = comOverlay; comOverlay = function (R, s, ui, t) { const r = _co.apply(this, arguments); try { unsOverlay(R, t); } catch (e) { /* no ring */ } return r; }; }
 
   // ---- 2. the streets show it ----
   // the ground: a road tile's step is part of what the ground shows (its chunk is painted again when it changes; the
@@ -100531,6 +100872,201 @@ function shkSet(s, g, on) {
   };
 }
 
+// ---- src/ui/samekind_ui.js
+// All buildings of one kind (2 Jan 2027, `nova/samekind`). Tom: "it would help to have all the bakeries I have marked": bread was short, and the
+// bakeries had to be found one by one among the homes. While a building's card is open, or a building is in hand from the shelf, every
+// standing one of that kind is ringed on the map with its workers under it (red: it is short of them; "Shut", "Being built"). The card says
+// "1 of 4 bakeries", with Next (the next one, its card open) and Show all (the view that holds them all).
+// Looks only: nothing is saved, no rule changes. Homes are not marked. Off: TUNE.sameKindOff. Drawn by kndOverlay in render/iso.js.
+if (TUNE.sameKindOff === undefined) TUNE.sameKindOff = false;
+function kndPlural(name) {
+  const n = name.toLowerCase().replace(/^the /, '');
+  return /(works|baths|arches|offices|gardens|pans|stairs)$/.test(n) ? n : /[^aeiou]y$/.test(n) ? n.slice(0, -1) + 'ies' : /(s|sh|ch|x)$/.test(n) ? n + 'es' : /^world |^the /.test(n) ? n : n + 's';
+}
+function kndName(type) { return BUILDINGS[type] ? BUILDINGS[type].name : ''; }
+// Every standing one of a kind, in the order they were built.
+function kndList(s, type) {
+  const name = kndName(type);
+  return !name || type === 'casita' || defOf({ type }).kind === 'fixed' ? [] : s.b.filter((b) => b.type === type || kndName(b.type) === name).sort((a, c) => a.id - c.id);
+}
+// What is marked now: { list, sel } or null.
+function kndNow(s) {
+  if (TUNE.sameKindOff || !s || !calmOn() || APP.ui.money || APP.ui.layer) return null;
+  const tool = APP.ui.tool, b = tool === 'look' && APP.ui.sel ? bById(s, APP.ui.sel) : null, type = b ? b.type : BUILDINGS[tool] ? tool : '';
+  if (APP.ui.move) return null;
+  // (on a narrow screen the card lies over the map: Show all puts it away and the rings stay until the next tap)
+  if (!type && tool === 'look' && KNDK.type) return { list: kndList(s, KNDK.type), sel: 0 };
+  if (!type) return null;
+  const list = kndList(s, type);
+  return list.length > (b ? 1 : 0) ? { list, sel: b ? b.id : 0 } : null;
+}
+function kndTag(b) {
+  const d = defOf(b);
+  if (b.wip || b.cs) return { text: 'Being built', tone: 'k' };
+  if (b.open === false) return { text: 'Shut', tone: 'r' };
+  if (!d.jobs) return null;
+  const w = Math.min(b.workers || 0, d.jobs);
+  return { text: w + ' of ' + d.jobs, tone: w >= d.jobs ? 'g' : w < d.jobs / 2 ? 'r' : 'a' };
+}
+// The view that holds them all in the free part of the screen.
+function kndShowAll(list) {
+  const R = APP.R, v = APP.view, P = list.map((b) => tileToScreen(R, v, b.x + b.w / 2, b.y + b.h / 2));
+  const x0 = Math.min(...P.map((p) => p.x)), x1 = Math.max(...P.map((p) => p.x)), y0 = Math.min(...P.map((p) => p.y)), y1 = Math.max(...P.map((p) => p.y));
+  const aim = flyAim(), m = 170, fw = 2 * Math.min(aim.x, window.innerWidth - aim.x) - m, fh = 2 * Math.min(aim.y, window.innerHeight - aim.y) - m;
+  const c = screenToTile(R, v, (x0 + x1) / 2, (y0 + y1) / 2), z = Math.min(flyZoom(), v.z * Math.min(fw / Math.max(60, x1 - x0), fh / Math.max(60, y1 - y0)));
+  cameraFlyTo(c.x, c.y, Math.max(KND_Z, z));
+}
+const KND_Z = 9, KNDK = { type: '' };
+{
+  const _h = calmCardHtml;
+  calmCardHtml = function () {
+    const h = _h.apply(this, arguments), s = APP.state, b = APP.ui.sel && s && bById(s, APP.ui.sel), K = b && kndNow(s);
+    if (!K || typeof h !== 'string') return h;
+    try {
+      const t = document.createElement('template');
+      t.innerHTML = h;
+      const at = t.content.querySelector('h3');
+      if (!at) return h;
+      at.insertAdjacentHTML('afterend', '<div class="knd"><span>' + (K.list.findIndex((q) => q.id === b.id) + 1) + ' of ' + K.list.length + ' ' + esc(kndPlural(kndName(b.type))) + '</span><button data-knd="all">Show all</button><button data-knd="next">Next</button></div>');
+      return t.innerHTML;
+    } catch (e) { return h; }
+  };
+  const _ta = tapAt;
+  tapAt = function () { KNDK.type = ''; return _ta.apply(this, arguments); };
+  const _ts = toolSet;
+  toolSet = function () { KNDK.type = ''; return _ts.apply(this, arguments); };
+  const _cop = cardOpen;
+  cardOpen = function () { KNDK.type = ''; return _cop.apply(this, arguments); };
+  // (from the shelf: some of them stand off the screen)
+  const _sl = shelfLine;
+  shelfLine = function () {
+    const r = _sl.apply(this, arguments), el = $('shl'), K = kndNow(APP.state), p = el && el.querySelector('p');
+    if (!p) return r;
+    const was = el.querySelector('[data-knd]'), tool = APP.ui.tool, say = K && !K.sel && (!SHELF.hover || SHELF.hover === tool) ? 'Show ' + (K.list.length === 1 ? 'the one you have' : 'my ' + K.list.length + ' ' + kndPlural(kndName(tool))) : '';
+    if ((was ? was.textContent : '') === say) return r;
+    if (was) was.remove();
+    if (say) p.insertAdjacentHTML('beforeend', ' <button data-knd="all">' + esc(say) + '</button>');
+    barHeight();
+    return r;
+  };
+  document.addEventListener('click', (e) => {
+    const q = e.target.closest && e.target.closest('#calmCard [data-knd], #shl [data-knd]'), K = q && kndNow(APP.state);
+    if (!K) return;
+    e.stopPropagation();
+    if (q.dataset.knd === 'all') {
+      if (innerWidth <= 900 && q.closest('#calmCard')) { const type = K.list[0].type; cardClose(); calmCardSync(true); KNDK.type = type; }
+      kndShowAll(K.list);
+      return;
+    }
+    const b = K.list[(K.list.findIndex((o) => o.id === K.sel) + 1) % K.list.length];
+    cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2, null, b.id);
+  }, true);
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    if ($('kndCss')) return r;
+    const st = document.createElement('style');
+    st.id = 'kndCss';
+    st.textContent = `#shl [data-knd] { min-height: 40px; margin: -10px 0; padding: 0 6px; font: inherit; font-weight: 800; color: var(--teal2); background: none; border: 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+#calmCard .knd { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; } #calmCard .knd span { flex: 1; font-size: 13.5px; font-weight: 700; color: var(--ink2); }
+#calmCard .knd button { min-height: 40px; padding: 0 11px; font: inherit; font-size: 13.5px; font-weight: 800; color: var(--ink); background: var(--paper2); border: 0; border-radius: 12px; box-shadow: inset 0 0 0 1.5px rgba(58, 42, 31, .45); cursor: pointer; white-space: nowrap; }`;
+    document.head.appendChild(st);
+    return r;
+  };
+}
+
+// ---- src/ui/undosay_ui.js
+// Undo says what it undoes (2 Jan 2027, `nova/samekind`). Tom: "sometimes one presses Undo and does not know what".
+// The button names it and its money before the press ("Undo bakery · +$2,500"); while it is named the place is ringed on the map, strongly
+// under the finger or the mouse. Once it has shrunk to its arrow the first tap only opens it again, the second undoes. After the press one
+// line says what went back and how much money moved, and the view goes there if the place is off the screen.
+// Words, rings and the view only: what Undo does is as before. Upgrades have no Undo. Off: TUNE.undoSayOff. Rings: unsOverlay in render/iso.js.
+if (TUNE.undoSayOff === undefined) TUNE.undoSayOff = false;
+const UNS = { point: false, open: 8000, say: '' };
+function unsOn() { return !TUNE.undoSayOff && !!APP.state && calmOn(); }
+function unsBox(o) { return { x: o.x, y: o.y, w: o.w || 1, h: o.h || 1 }; }
+function unsTile(i) { return { x: i % MAP_W, y: (i / MAP_W) | 0, w: 1, h: 1 }; }
+// What the Undo at hand is about: { verb, name, money (what comes back, below zero: what it costs), at: [boxes], was: [boxes] } or null.
+function unsWhat(u) {
+  const s = APP.state;
+  if (!u || !s) return null;
+  const nm = (b) => defOf(b).name.replace(/^The /, '').replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase()), back = (ids) => ids.reduce((a, id) => a + ((s._bldBk || {})[id] || 0), 0);
+  if (u.kind === 'b' || u.kind === 'moved') {
+    const b = bById(s, u.id);
+    if (!b) return null;
+    return u.kind === 'b' ? { verb: 'Undo', name: nm(b), money: (u.paid || 0) - back([u.id]), at: [unsBox(b)], was: [] } : { verb: 'Undo move ·', name: nm(b), money: u.paid || 0, at: [unsBox(b)], was: [unsBox(u.was)] };
+  }
+  if (u.kind === 'paint') { const L = u.ids.map((id) => bById(s, id)).filter(Boolean); return { verb: 'Undo', name: plural(L.length, 'home', 'homes'), money: (u.paid || 0) - back(u.ids), at: L.map(unsBox), was: [] }; }
+  if (u.kind === 'gone') return { verb: 'Put back', name: nm(u.b), money: -(u.back || 0), at: [unsBox(u.b)], was: [] };
+  const r = u.u || APP.ui.undo;
+  if (u.kind !== 'road' || !r) return null;
+  const w = String(r.what || ''), ch = (a, b) => (a || b || []).filter((i) => !(b || []).includes(i)).concat((b || []).filter((i) => !(a || []).includes(i)));
+  let T = (r.tiles || []).map((t) => t[0]);
+  if (r.tram) T = T.concat(ch(r.tram, r.after && r.after.tram || s.tram));
+  if (r.rail) T = T.concat(ch(r.rail, r.after && r.after.rail || s.rail));
+  const at = r.at ? [{ x: r.at[0] - 0.5, y: r.at[1] - 0.5, w: 1, h: 1 }] : [...new Set(T)].map(unsTile), put = /^Put the (.+) back$/.exec(w);
+  return { verb: put ? 'Put back' : 'Undo', name: put ? put[1] : w.replace(/^Undo ?(the )?/, '') || (r.otlane ? 'the lane’s new width' : r.lanes ? 'the lanes taken away' : 'the last step'), money: r.money || 0, at, was: [] };
+}
+function unsMoney(n) { n = Math.round(n); return n ? (n > 0 ? '+' : '−') + money$(Math.abs(n)) : ''; }
+function unsLabel() {
+  const el = $('calmUndo'), sp = el && el.querySelector('span'), q = unsOn() ? unsWhat(CALM.undo) : null;
+  if (!sp) return;
+  const t = q ? q.verb + ' ' + q.name + (Math.round(q.money) ? ' · ' + unsMoney(q.money) : '') : 'Undo';
+  if (sp.textContent !== t) { sp.textContent = t; el.title = t; el.setAttribute('aria-label', t); calmPlace(true); }
+}
+// The rings: { at, was, strong } while the button is named.
+function unsMarks() {
+  const el = $('calmUndo');
+  if (!unsOn() || !CALM.undo || !el || !el.classList.contains('show') || (el.classList.contains('late') && !UNS.point)) return null;
+  const q = unsWhat(CALM.undo);
+  return q && { at: q.at.slice(0, 60), was: q.was, strong: UNS.point };
+}
+// The line after the press. (the calm screen drops every toast: this one, and why an Undo did not work, it lets through)
+function unsSay(text) { UNS.say = text; if (!APP.toasts.some((t) => t.text === text)) toastShow(text, { logged: true }); }
+// (only a place wholly off the screen moves the view: a press never shifts the map under lots she can see)
+function unsSeen(x, y) {
+  const p = tileToScreen(APP.R, APP.view, x, y);
+  return p.x >= 0 && p.x <= innerWidth && p.y >= 0 && p.y <= innerHeight;
+}
+{
+  const _us = calmUndoSet;
+  calmUndoSet = function () { const r = _us.apply(this, arguments); UNS.point = false; unsLabel(); return r; };
+  const _hu = hudUpdate;
+  hudUpdate = function () { const r = _hu.apply(this, arguments); if (CALM.undo) unsLabel(); return r; };
+  const _un = calmUndoRun;
+  calmUndoRun = function () {
+    const el = $('calmUndo'), s = APP.state, u = CALM.undo;
+    if (!unsOn() || !u) return _un.apply(this, arguments);
+    if (el.classList.contains('late')) {
+      // (only an arrow: first it says what it is)
+      el.classList.remove('late'); UNS.point = true; unsLabel(); calmPlace(true);
+      clearTimeout(UL.timer);
+      UL.timer = setTimeout(() => { UNS.point = false; el.classList.add('late'); calmPlace(true); }, UNS.open);
+      return;
+    }
+    const q = unsWhat(u), m0 = s.money, b = u.kind === 'moved' ? bById(s, u.id) : null, r = _un.apply(this, arguments);
+    if (!q) return r;
+    const done = u.kind === 'b' ? !bById(s, u.id) : u.kind === 'paint' ? !u.ids.every((id) => bById(s, id)) : u.kind === 'gone' ? s.b.includes(u.b) : u.kind === 'moved' ? b && b.x === u.was.x && b.y === u.was.y : true;
+    if (!done) { unsSay(APP.toasts.length ? APP.toasts[APP.toasts.length - 1].text : 'That can’t be undone any more.'); return r; }
+    const n = calmCap(q.name.replace(/^the /, '')), m = unsMoney(s.money - m0), many = u.kind === 'paint' && u.ids.length > 1;
+    unsSay((u.kind === 'moved' ? n + ' back in its old place' : q.verb === 'Put back' ? n + ' put back' : n + ' undone') + (m ? ': ' + m + '.' : '.'));
+    const L = u.kind === 'moved' ? q.was : q.at, c = L[(L.length / 2) | 0];
+    if (c && !unsSeen(c.x + c.w / 2, c.y + c.h / 2)) cameraFlyTo(c.x + c.w / 2, c.y + c.h / 2, APP.view.z);
+    return r;
+  };
+  const _tk = calmToastKeep;
+  calmToastKeep = function (n) { return (!!n && !!UNS.say && n.text === UNS.say) || _tk.apply(this, arguments); };
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments), el = $('calmUndo');
+    if (!el || el.dataset.uns) return r;
+    el.dataset.uns = '1';
+    el.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') UNS.point = true; });
+    el.addEventListener('pointerleave', () => { UNS.point = false; });
+    return r;
+  };
+}
+
 // ---- src/ui/plain_over.js
 // Plain words everywhere else (1 Jan 2027, `nova/whylead2`): sheets, the goals panel, notices, visitors, lists. The cards are plain_ui.js.
 // The same rule as on a card: one short sentence of everyday words, no brackets, no rule told unless she must decide.
@@ -100790,10 +101326,148 @@ function poSeen(list) {
   };
 }
 
+// ---- src/ui/desklook_ui.js
+// Rent and wages, drawn as one calm window (2 Jan 2027, `nova/rentlook`). Tom on v64.21: "that is not so pretty". Red sentences
+// stretched the choices into tall empty blocks, four across over three across, two kinds of boxes, $20.13, bad news in green.
+// Now: the family's month as one bar; rent and wages on one grid of low even buttons, a name and a figure each; a small placard on a
+// choice that brings a protest. Pointing at a choice moves the bar and says in one line what it does; a choice that would newly
+// bring a protest asks for a second press. What the last change did stands under More.
+// Looks and words only: the buttons are the desk's own, every figure comes from deskPreviews, livingOf and grWarn. Off: TUNE.deskLookOff.
+if (TUNE.deskLookOff === undefined) TUNE.deskLookOff = false;
+const DKL = { arm: '', show: '' };
+const DKL_SIGN = '<svg class="dkls" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 1.5h12v8H9v5H7v-5H2z"/><path d="M8 3.2v2.9M8 7.3v.9" stroke="#fff7ea" stroke-width="1.5" stroke-linecap="round"/></svg>';
+function dklOn() { return !TUNE.deskLookOff && typeof oneView === 'function' && oneView(); }
+function dklWhat(id) { const o = {}; if (id) { const [k, v] = id.split(':'); o[k] = v; } return o; }
+function dklMoney(n) { n = Math.round(n); return (n < 0 ? '−' : '') + money$(Math.abs(n)); }
+function dklLivings(s) { return ['rent', 'wages'].flatMap((k) => leverSteps(k, s).map((v) => livingOf(s, dklWhat(k + ':' + v)))); }
+// The bar: rent, food, what is left; a notch where the left part must reach.
+function dklFamily(s, id) {
+  const L = livingOf(s, dklWhat(id)), top = Math.max(...dklLivings(s).map((q) => Math.max(q.earn, q.rent + q.food))), w = (n) => (100 * Math.max(0, n) / top).toFixed(1) + '%', sh = $('sheet');
+  const box = sh && sh.querySelector('.dklf');
+  if (!box) return;
+  box.classList.toggle('bad', !L.ok);
+  for (const [k, n] of [['r', L.rent], ['f', L.food], ['k', L.keeps]]) { box.querySelector('.dklb .' + k).style.width = w(n); box.querySelector('.dklg .' + k + ' b').textContent = dklMoney(n); }
+  box.querySelector('.dklb .n').style.left = w(L.rent + L.food + L.need);
+  box.querySelector('.dkle').textContent = 'Wages ' + money$(L.earn);
+  const now = box.dataset.now || '';
+  let t = L.ok ? 'They need ' + money$(L.need) + ' left. They have it.' : now || 'They need ' + money$(L.need) + ' left. People protest and leave.';
+  if (id) {
+    const c = deskChanges(s).find((q) => q.id === id), p = c && deskPreviews(s, [c], deskRunsNow())[id], h = p && !p.wait ? p.happy : 0;
+    t = !L.ok ? 'They need ' + money$(L.need) + ' left, so they protest.' + (DKL.arm === id ? ' Press again to choose it.' : '') : 'They have enough' + (h ? ', and are ' + (h > 0 ? 'happier' : 'less happy') + ': ' + (h > 0 ? '+' : '−') + Math.abs(h) + ' %.' : '.');
+  }
+  const e = box.querySelector('.dklt');
+  if (e.textContent !== t) e.textContent = t;
+}
+// The figures, as the runs come in.
+function dklFigures(s) {
+  const sh = $('sheet'), by = {};
+  if (!sh || !sh.querySelector('.dklr')) return;
+  for (const c of deskChanges(s)) by[c.id] = c;
+  for (const b of sh.querySelectorAll('.dklr [data-lever]')) {
+    const id = b.dataset.lever + ':' + b.dataset.v, e = b.querySelector('.dkln'), p = by[id] && !b.disabled && !b.classList.contains('on') ? deskPreviews(s, [by[id]], deskRunsNow())[id] : null;
+    const n = p && !p.wait ? Math.round(p.money) : 0, t = b.classList.contains('on') ? 'now' : b.disabled ? 'by law: no' : !p || p.wait ? '…' : n ? (n > 0 ? '+' : '') + dklMoney(n) : 'the same';
+    if (e.textContent !== t) e.textContent = t;
+  }
+}
+function dklDraw() {
+  const s = APP.state, sh = $('sheet'), h2 = sh.querySelector('h2'), segs = ['rent', 'wages'].map((k) => { const b = sh.querySelector('[data-lever=' + k + ']'); return b && b.closest('.seg'); }), more = $('dkMore');
+  if (!s || !h2 || !segs[0] || !segs[1] || !more) return;
+  sh.classList.add('dkl');
+  const gr = sh.querySelector('.grnow'), liv = sh.querySelector('.liv');
+  const now = gr ? (/(Next month|In \d+ months) they protest/.exec(gr.textContent) || [''])[0] : '';
+  for (const e of [gr, liv]) if (e) e.hidden = true;
+  h2.insertAdjacentHTML('afterend', '<div class="dklh">Rent and wages</div><section class="dklf" data-now="' + esc(now ? 'They have too little left. ' + now + '.' : '') + '"><div class="dklg top"><b>A family’s month</b><span class="dkle"></span></div><div class="dklb"><i class="r"></i><i class="f"></i><i class="k"></i><i class="n"></i></div>' +
+    '<div class="dklg"><span class="r">Rent <b></b></span><span class="f">Food <b></b></span><span class="k">Left <b></b></span></div><p class="dklt" aria-live="polite"></p></section>');
+  for (const seg of segs) {
+    const k = seg.querySelector('[data-lever]').dataset.lever, hd = seg.previousElementSibling, rk = typeof richK === 'function' ? richK(s) : 1;
+    const pay = k === 'rent' ? LEVELS[1].rent / LEVELS[1].people * rk * LEVERS.rent[s.lev.rent].mult : wageNow(s) * LEVERS.wages[s.lev.wages].mult;
+    hd.className = 'dklq'; hd.innerHTML = '<b>' + (k === 'rent' ? 'Rent' : 'Wages') + '</b><span>' + money$(Math.round(pay)) + (k === 'rent' ? ' a person' : ' a worker') + '</span>';
+    seg.classList.add('dklr');
+    for (const b of seg.children) {
+      const id = k + ':' + b.dataset.v;
+      b.insertAdjacentHTML('beforeend', '<span class="dkln"></span>');
+      if (!livingOf(s, dklWhat(id)).ok && !b.disabled && !b.classList.contains('on')) { b.insertAdjacentHTML('beforeend', DKL_SIGN); b.setAttribute('aria-label', b.querySelector('b').textContent + ': people protest'); }
+      if (b.dataset.v === 'high') b.classList.add('last');
+    }
+  }
+  const law = typeof polLaw === 'function' && s.pol && s.pol.fx && s.pol.fx.law && segs.some((g) => g.querySelector(':disabled')) ? ' One is against the law until ' + dateLabel(s.pol.fx.law.till) + '.' : '';
+  segs[1].insertAdjacentHTML('afterend', '<p class="dklc">' + (segs.some((g) => g.querySelector('.dkls')) ? '<span>' + DKL_SIGN + 'they protest</span>' : '') + 'What each changes in your month.' + esc(law) + '</p>');
+  // what the last change did: under More
+  const last = [...sh.querySelectorAll('p.after')].reverse(), fx = liv && liv.querySelector('.lf');
+  for (const e of last) { e.classList.add('dk'); more.insertAdjacentElement('afterend', e); }
+  more.textContent = more.getAttribute('aria-expanded') === 'true' ? 'Less' : 'More: trades, prices, your last change';
+  dklFigures(s); dklFamily(s, DKL.arm);
+}
+{
+  const _do = deskOpen;
+  deskOpen = function () {
+    $('sheet').classList.remove('dkl');
+    DKL.arm = ''; DKL.show = '';
+    const r = _do.apply(this, arguments);
+    if (dklOn()) try { dklDraw(); } catch (e) { $('sheet').classList.remove('dkl'); }
+    return r;
+  };
+  const _so = sheetOpen;
+  sheetOpen = function () { $('sheet').classList.remove('dkl'); return _so.apply(this, arguments); };
+  const _rf = deskRunFill;
+  deskRunFill = function () { const r = _rf.apply(this, arguments); if ($('sheet').classList.contains('dkl')) { dklFigures(APP.state); dklFamily(APP.state, DKL.show || DKL.arm); } return r; };
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments), sh = $('sheet');
+    if (!sh || sh.dataset.dkl) return r;
+    sh.dataset.dkl = '1';
+    const at = (e) => { const b = e.target.closest && e.target.closest('#sheet.dkl .dklr [data-lever]'); return b && !b.classList.contains('on') ? b.dataset.lever + ':' + b.dataset.v : ''; };
+    const show = (id) => { if (!sh.classList.contains('dkl') || DKL.show === id) return; DKL.show = id; dklFamily(APP.state, id || DKL.arm); };
+    sh.addEventListener('pointerover', (e) => { if (e.pointerType === 'mouse') show(at(e)); });
+    sh.addEventListener('pointerleave', () => show(''));
+    sh.addEventListener('focusin', (e) => show(at(e)));
+    sh.addEventListener('focusout', () => show(''));
+    // (a choice that newly brings a protest: the first press says it, the second chooses)
+    sh.addEventListener('click', (e) => {
+      const id = at(e), m = e.target.closest && e.target.closest('#dkMore');
+      if (m && sh.classList.contains('dkl')) setTimeout(() => { m.textContent = m.getAttribute('aria-expanded') === 'true' ? 'Less' : 'More: trades, prices, your last change'; }, 0);
+      if (!id || !e.isTrusted || DKL.arm === id) return;
+      const s = APP.state, L = livingOf(s, dklWhat(id));
+      if (L.ok || !livingOf(s).ok) return;
+      e.stopPropagation(); e.preventDefault();
+      DKL.arm = id;
+      for (const b of sh.querySelectorAll('.dklr .arm')) b.classList.remove('arm');
+      e.target.closest('button').classList.add('arm');
+      dklFamily(s, id);
+    }, true);
+    const st = document.createElement('style');
+    st.textContent = `#sheet.dkl { padding: 20px 22px 20px; }
+#sheet.dkl h2 { font: 800 12px/1.2 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: var(--ink2); margin: 0 48px 2px 0; }
+#sheet .dklh { font: italic 700 26px/1.15 var(--serif); margin: 0 48px 14px 0; }
+#sheet .dklf { padding: 0 0 14px; border-bottom: 2px dotted rgba(58, 42, 31, .22); }
+#sheet .dklg { display: flex; gap: 18px; align-items: baseline; font-size: 14px; color: var(--ink2); } #sheet .dklg b { color: var(--ink); font-variant-numeric: tabular-nums; }
+#sheet .dklg.top { justify-content: space-between; font-size: 15px; } #sheet .dklg.top b { font-size: 16px; } #sheet .dklg .k { margin-left: auto; }
+#sheet .dklg:not(.top) span::before { content: ''; display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; background: #cf9a63; } #sheet .dklg .f::before { background: #a8ad62 !important; } #sheet .dklg .k::before { background: var(--teal) !important; }
+#sheet .dklb { position: relative; display: flex; height: 18px; margin: 8px 0 8px; border-radius: 9px; overflow: hidden; background: rgba(58, 42, 31, .09); } #sheet .dklb i { display: block; height: 100%; transition: width .25s, left .25s; }
+#sheet .dklb .r { background: #cf9a63; } #sheet .dklb .f { background: #a8ad62; } #sheet .dklb .k { background: var(--teal); } #sheet .dklb .n { position: absolute; top: 0; width: 3px; margin-left: -1px; background: var(--ink); }
+#sheet .dklf.bad .dklb .k { background: var(--coral); } #sheet .dklf.bad .dklg .k::before { background: var(--coral) !important; }
+#sheet .dklt { margin: 8px 0 0; min-height: 20px; font-size: 14.5px; } #sheet .dklf.bad .dklt { color: var(--red); font-weight: 700; }
+#sheet.dkl .dklq { display: flex; align-items: baseline; gap: 8px; margin: 16px 0 7px; font-size: 16px; } #sheet .dklq span { color: var(--ink2); font-weight: 500; font-size: 14px; }
+#sheet.dkl .seg.dklr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 4px; border-radius: 15px; background: rgba(58, 42, 31, .08); }
+#sheet.dkl .dklr button { position: relative; height: 54px; min-height: 54px; padding: 0 4px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; text-align: center; border-radius: 11px; background: transparent; box-shadow: none; border: 0; }
+#sheet.dkl .dklr button.last { grid-column: 4; }
+#sheet.dkl .dklr button b { font-size: 15px; } #sheet.dkl .dklr button > span:not(.dkln), #sheet.dkl .dklr button > em, #sheet.dkl .dklr + .porest { display: none; }
+#sheet.dkl .dklr .dkln { display: block; font-size: 13.5px; color: var(--ink2); font-variant-numeric: tabular-nums; }
+#sheet.dkl .dklr button:not(.on):not(:disabled):hover, #sheet.dkl .dklr button:focus-visible { background: rgba(255, 250, 236, .8); } #sheet.dkl .dklr button.arm { background: #fffaf0; box-shadow: inset 0 0 0 2px var(--coral); }
+#sheet.dkl .dklr button.on { background: var(--teal2); color: #fff7ea; } #sheet.dkl .dklr .on .dkln { color: #e9f3ea; } #sheet.dkl .dklr button:disabled { opacity: .5; }
+#sheet .dkls { position: absolute; top: 5px; right: 6px; width: 15px; height: 15px; fill: var(--coral); } #sheet .on .dkls { fill: #ffd9c9; }
+#sheet .dklc { margin: 8px 0 0; font-size: 13px; color: var(--ink2); text-align: right; } #sheet .dklc span { float: left; } #sheet .dklc .dkls { position: static; vertical-align: -3px; margin-right: 5px; }
+#sheet.dkl p.after { background: none; border: 0; padding: 0; margin: 12px 0 0; color: var(--ink2); font-weight: 500; }
+@media (max-width: 480px) { #sheet.dkl { padding: 16px 14px; } #sheet.dkl .dklr button { padding: 0 1px; } #sheet.dkl .dklr .dkln { font-size: 13px; } }`;
+    document.head.appendChild(st);
+    return r;
+  };
+}
+
 // ---- src/ui/folk_ui.js
 // People and work on the calm screen (31 Dec 2026, sim/folk.js; docs/PEOPLE.md). Tom: "employment and unemployment are not
 // clear at all". The number of people was a number and nothing more; who works was shown only in Details.
-// - The top bar: under the people, in a few words, only when it matters: "96 without work" or "40 jobs free".
+// - The top bar: beside the people, always: "96 without work", "40 jobs free" or "all at work".
 // - A tap on the people: who works, who looks for work, who is a child or old; the free jobs; who came and left last month
 //   and why the next boat brings what it brings; one button, the thing that helps.
 // - A market, a school, a clinic, a church, a park in the hand: the price tag says how many homes get their first one
@@ -100802,10 +101476,13 @@ function poSeen(list) {
 let FOLK_WAYS = [], FOLK_NEXT = null;
 function folkBadge(s) {
   const w = folkWork(s);
-  if (!folkOn() || w.pop < FOLK.from) return null;
-  if (w.share > FOLK.seen) return { cls: 'neg', text: w.seek.toLocaleString('en-US') + ' without work' + (['', '', ' · theft', ' · protest'][welTrouble(s).stage]) };
-  if (w.open >= 10 && w.open > w.hands * 0.1) return { cls: 'job', text: w.open.toLocaleString('en-US') + ' jobs free' };
-  return null;
+  if (!folkOn() || !w.pop) return null;
+  // (it stood there only above a fifth without work, or a tenth of the places free: on tom's island of 1,692 people up to 169 had none and nothing
+  // said so. Now one short word always: a number when more than a hundredth are idle or wanted, else that all is well.)
+  const near = Math.max(1, Math.round(w.hands * 0.01)), num = (v) => v.toLocaleString('en-US');
+  if (w.seek > near) return { cls: w.share > FOLK.seen ? 'neg' : 'idle', text: num(w.seek) + ' without work' + (w.share > FOLK.seen ? ['', '', ' · theft', ' · protest'][welTrouble(s).stage] : '') };
+  if (w.open > near) return { cls: 'job', text: num(w.open) + ' jobs free' };
+  return { cls: 'all', text: 'all at work' };
 }
 function folkBar() {
   const s = APP.state, el = $('sPop');
@@ -100895,7 +101572,7 @@ function folkPopHtml(s) {
   const rd = rideAll(s);
   const say = folkSay(s), q = welOn() ? welTrouble(s) : { stage: 0 }, town = q.stage || (s.fk && ((s.fk.pw && s.fk.h) || s.fk.inv > 0)), badge = folkBadge(s), open = FOLK_MORE === null ? !!(badge && badge.cls === 'neg') : FOLK_MORE;
   const f = say.fix, few = f && /^tool:/.test(f.key) && welOn() && !(s.fk && s.fk.pw) && q.stage >= 2 && welWorks(s).n > 3 * ((BUILDINGS[calmFixTool({ key: f.key })] || {}).jobs || 0);
-  let h = '<b>' + n(w.pop) + ' people</b><p class="fksay' + (say.ok ? ' ok' : '') + '">' + esc(say.t) + '</p>';
+  let h = '<b>' + n(w.pop) + ' people</b><div class="fktwo"><span><b>' + n(w.seek) + '</b> without work</span><span><b>' + n(w.open) + '</b> ' + (w.open === 1 ? 'job' : 'jobs') + ' free</span></div><p class="fksay' + (say.ok ? ' ok' : '') + '">' + esc(say.t) + '</p>';
   if (town) h += few ? welHtml(s).replace('class="fkgo wl"', 'class="fkgo"') : welHtml(s);
   else if (say.pay) h += welHtml(s).replace('class="fkgo wl', 'class="fkgo');
   if (f && !(say.pay && !town)) h += '<button class="fkgo' + (few ? ' wl' : '') + (f.poor ? ' poor' : '') + '" data-key="' + esc(f.key) + '">' + esc(f.label) + (f.sub ? '<small>' + esc(f.sub) + '</small>' : '') + '</button>';
@@ -100960,7 +101637,8 @@ function folkPop() {
   css.textContent = [
     'body.calm #sPop { cursor: pointer; }',
     '#sPop .fkb { font-style: normal; font-size: 12px; font-weight: 700; margin-left: 6px; white-space: nowrap; }',
-    '#sPop .fkb.neg { color: #b2412c; } #sPop .fkb.job { color: #1f6f68; }',
+    '#sPop .fkb.neg { color: #b2412c; } #sPop .fkb.job, #sPop .fkb.all { color: #1f6f68; } #sPop .fkb.idle { color: #8a4b12; }',
+    '#pop .fktwo { display: flex; flex-wrap: wrap; gap: 2px 18px; margin: 4px 0 2px; font-size: 15px; } #pop .fktwo b { font-size: 19px; }',
     '#pop .fkbar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: #dccfae; margin: 8px 0 6px; border: 1.5px solid var(--ink); }',
     '#pop .fkbar i.w, #pop .fkd.w { background: #2f7a45; } #pop .fkbar i.s, #pop .fkd.s { background: #c4553f; } #pop .fkd.r { background: #dccfae; } #pop .fkd.j { background: none; }',
     '#pop .fkd { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 8px; }',
@@ -101213,7 +101891,9 @@ function folkPop() {
   bStatus = function (s, b) {
     const r = _bs.apply(this, arguments);
     if (!r || r.good || !/^Short of workers/.test(r.text || '')) return r;
-    const t = pdWhy(s, b);
+    const t = pdWhy(s, b), first = typeof hfAhead === 'function' ? hfAhead(s, b) : '';
+    // (the card's one line: who goes first when hands are short, sim/handsfirst.js)
+    if (first) return Object.assign({}, r, { text: 'Short of workers, ' + first.replace(/^the /, '') + ' first. ' + t });
     return t ? Object.assign({}, r, { text: 'Short of workers (' + b.workers + '/' + defOf(b).jobs + '). ' + t }) : r;
   };
 }
@@ -104576,6 +105256,77 @@ if (typeof document !== 'undefined') {
   document.head.appendChild(st);
 }
 
+// ---- src/ui/minecard_ui.js
+// A maker's card says what is true now (2 Jan 2027, night; tom, July 1949, an iron mine: "Makes a month 24 iron ore" above
+// "Loads made 14"; a month that adds up to minus $262 above "Shut down · saves $0 a month"; "Goes to a steelworks, an arms
+// works or a harbor" with the arms works standing shut).
+// 1. "Makes a month": last month's loads first, then the full rate and what holds it back (hands, a thin vein, a full yard,
+//    its raw good).
+// 2. A works whose goods go to the island's workshops says what they became there ("As steel · 12 loads · $1,320"), and
+//    its shut-down button names the workshop that would stop ("Shut down · the steelworks stops"), not "saves $0".
+// 3. "Goes to" names the works that take its goods now.
+// Off: TUNE.mineCardOff.
+if (TUNE.mineCardOff === undefined) TUNE.mineCardOff = false;
+// The open works that use what b makes, the busiest first.
+function mcFeeds(s, b) {
+  const g = defOf(b).makes;
+  return g ? s.b.filter((o) => o.open && !o.wip && defOf(o).uses && defOf(o).uses[g]).sort((a, c) => (c.workers || 0) - (a.workers || 0) || a.id - c.id) : [];
+}
+// What last month's loads to the workshops became: { n, t (the workshop), good, worth } or null.
+function mcWorth(s, b) {
+  const L = b.last, f = mcFeeds(s, b)[0];
+  if (!L || !(L.shop > 0) || !f) return null;
+  const d = defOf(f), g = defOf(b).makes, out = GOODS[d.makes];
+  if (!out || !(out.price > 0)) return null;
+  return { n: Math.round(L.shop), t: f, good: out.name.toLowerCase(), worth: Math.round(L.shop / d.uses[g] * out.price) };
+}
+// Why it made less than its rate last month, in a few words ('' when it made about all).
+function mcShort(s, b) {
+  const d = defOf(b), L = b.last;
+  if (!L || L.made === undefined || L.made >= d.rate * 0.9) return '';
+  if ((b.workers || 0) < d.jobs) return d.rate + ' with all ' + d.jobs + ' workers';
+  try { const n = exDepOf(s, b), e = n ? exLeft(s, n) : null; if (e && e.part < 0.25) return 'the vein is thin'; } catch (e) { /* no deposit */ }
+  if ((L.stopY || 0) > (L.stopI || 0) && L.stopY > 10) return d.rate + ' when carts empty its yard';
+  if ((L.stopI || 0) > 10) return d.rate + ' with enough raw goods';
+  return d.rate + ' at full work';
+}
+function mcGoes(s, b) {
+  const g = defOf(b).makes, names = [];
+  for (const o of mcFeeds(s, b)) { const n = 'the ' + defOf(o).name.toLowerCase(); if (!names.includes(n)) names.push(n); }
+  let ship = false;
+  try { ship = countHarbors(s) > 0 && GOODS[g].price > 0 && !(s.exp && s.exp[g] === 'keep'); } catch (e) { ship = false; }
+  if (ship) names.push('the ship');
+  return names.length ? names.join(', ') : '';
+}
+{
+  const _ch = cardHtml;
+  cardHtml = function (s, b) {
+    let h = _ch.apply(this, arguments);
+    if (TUNE.mineCardOff || !b || !h) return h;
+    try {
+      const d = defOf(b);
+      if (!d || d.kind !== 'producer') return h;
+      const why = mcShort(s, b);
+      if (why) h = h.replace(/(<div class="line"><span>Makes a month<\/span><span>)\d+( [^<]*<\/span><\/div>)/, (m, a, c) => a + Math.round(b.last.made) + c.replace('</span></div>', ' · ' + esc(why) + '</span></div>'));
+      const goes = GOODS[d.makes] && mcFeeds(s, b).length ? mcGoes(s, b) : '';
+      if (goes) h = h.replace(/(<div class="line"><span>Goes to<\/span><span>)[^<]*(<\/span><\/div>)/, (m, a, c) => a + esc(goes) + c);
+      const w = mcWorth(s, b);
+      if (w) h = h.replace(/(<div class="line"><span>Goes to<\/span><span>[^<]*<\/span><\/div>)/, (m) => m + '<div class="line"><span>' + esc('As ' + w.good) + '</span><span>' + esc(plural(w.n, 'load', 'loads') + ' · ' + money$(w.worth)) + '</span></div>');
+    } catch (e) { /* the card as it was */ }
+    return h;
+  };
+  const _cb = cardButtons;
+  cardButtons = function (s, b) {
+    let h = _cb.apply(this, arguments);
+    if (TUNE.mineCardOff || !b || !h) return h;
+    try {
+      const w = defOf(b).kind === 'producer' ? mcWorth(s, b) : null;
+      if (w) h = h.replace(/(<button class="shut[^"]*" id="cardOpen"[^>]*>)Shut down · [^]*?(<\/button>)/, (m, a, c) => a + esc('Shut down · the ' + defOf(w.t).name.toLowerCase() + ' stops') + c);
+    } catch (e) { /* the buttons as they were */ }
+    return h;
+  };
+}
+
 // ---- src/ui/newver_ui.js
 // The version on the screen and a way to the newest one (2 Jan 2027, night). tom plays the installed app on a Mac, pressed
 // Ctrl+R (on a Mac the key is Cmd+R) and still played the old version. Now the "..." tray says which version this is, and when
@@ -104583,7 +105334,7 @@ if (typeof document !== 'undefined') {
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.21';
+const GAME_V = '64.22';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
@@ -105560,6 +106311,81 @@ function nrRoadBtn() { return { tool: 'road', at: null, label: 'Road', cls: 'fix
     const s = APP.state;
     for (const e of (s && s.ev) || []) if (e.kind === 'nrJoin') { const b = bById(s, e.id); if (b) floaterAdd(b.x + b.w / 2, b.y + b.h / 2, b.type === 'casita' ? 'Open to settlers' : 'Open', '#2e8b3e', false, b.id); }
     return _eh.apply(this, arguments);
+  };
+}
+
+// ---- src/ui/makerloan_ui.js
+// The maker the homes wait for, on the bank's money (sim/makerloan.js): the people card and the People row offer it as a
+// button that can be pressed below zero; the shelf stops showing its price as out of reach; a toast says who paid.
+{
+  const mlFix = (s) => {
+    const n = mlNeed(s);
+    if (!n) return null;
+    if (n.open) { const b = bById(s, n.open); return b ? { key: 'sel:' + n.open, label: 'Open the shut ' + defOf(b).name.toLowerCase(), sub: 'Costs nothing', poor: false, cost: 0 } : null; }
+    if (n.wait) return { wait: 1 };
+    if (n.up) return s.money >= n.cost ? { key: 'ml:up', label: n.name + ' · ' + money$(n.cost), sub: 'Its new places fill first', poor: false, cost: 0 }
+      : mlOffer(s) ? { key: 'ml:up', label: n.name + ' on credit · ' + money$(n.cost), sub: 'Paid back from good months', poor: false, cost: 0 } : null;
+    const o = mlOffer(s);
+    return o ? { key: 'tool:' + o.tool, label: mlLabel(o) + ' · ' + money$(o.cost), sub: 'Paid back from good months', poor: false, cost: 0 } : null;
+  };
+  const mlText = (s) => { const n = mlNeed(s); if (n && n.wait) return 'The ' + n.name.toLowerCase() + ' stands in ' + plural(n.months, 'month', 'months'); return n && n.first && n.g ? 'More ' + GOODS[n.g].name.toLowerCase() + ' needs ' + GOODS[n.first].name.toLowerCase() + ' first' : ''; };
+  const _fs = folkSay;
+  folkSay = function (s) {
+    const r = _fs.apply(this, arguments), f = r && !r.ok ? mlFix(s) : null;
+    if (f) { r.fix = f.wait ? null : f; const t = mlText(s); if (t) r.t = 'Every home is full. ' + t + '.'; }
+    return r;
+  };
+  const _cp = calmPeopleRow;
+  calmPeopleRow = function (s) {
+    const r = _cp.apply(this, arguments), f = r && !r.ok ? mlFix(s) : null;
+    if (f) { r.fix = f.wait ? null : f; const t = mlText(s); if (t) r.line = t; }
+    return r;
+  };
+  const _fx = calmFix;
+  calmFix = function (key) {
+    const s = APP.state;
+    if (s && key === 'ml:up') {
+      const r = mlUp(s);
+      if (r.ok) {
+        const b = bById(s, r.id);
+        if (b) floaterAdd(b.x + 0.5, b.y + 0.5, r.name, '#2e8b3e', false, b.id);
+        try { audioCue('place'); } catch (e) { /* no sound */ }
+        toastShow((r.credit ? 'The bank paid ' + money$(r.credit) + ' for the ' : 'The bakery is being rebuilt as a ').replace('The bakery is being rebuilt as a ', 'Being built: the ') + r.name.toLowerCase() + '. The old one works on meanwhile.');
+      } else toastShow('It cannot be rebuilt now.');
+      hudUpdate(); calmRender();
+      return;
+    }
+    return _fx.apply(this, arguments);
+  };
+  const _bp = barPoor;
+  barPoor = function () {
+    const r = _bp.apply(this, arguments), s = APP.state, o = s ? mlOffer(s) : null;
+    if (o && o.tool) { const b = $('bar').querySelector('.tool[data-tool="' + o.tool + '"]'); if (b && !b.classList.contains('nospot')) b.classList.remove('poor'); }
+    return r;
+  };
+  // the hand's lot: every check of the purse on the way (the lot, the trees, the slope, no road yet) sees the bank's money
+  const _sn = snapFoot;
+  snapFoot = function (type) {
+    const s = APP.state, o = s ? mlOffer(s) : null;
+    if (!o || o.tool !== type) return _sn.apply(this, arguments);
+    const was = s.money;
+    s.money = 1e7;
+    try { return _sn.apply(this, arguments); } finally { s.money = was; }
+  };
+  const _pb = placeBuilding;
+  placeBuilding = function (state, type) {
+    const r = _pb.apply(this, arguments);
+    if (r && r.ok && r.credit && state === APP.state) try { toastShow('The bank paid ' + money$(r.credit) + ' for the ' + BUILDINGS[type].name.toLowerCase() + '. The homes can move up now.'); } catch (e) { /* no toast */ }
+    return r;
+  };
+  // the shelf's sentence for that maker counts the same homes as the people card (it said "2 homes need bread" beside
+  // "110 homes are ready")
+  const _wn = whyNow;
+  whyNow = function (s, id) {
+    const r = _wn.apply(this, arguments), n = s ? mlNeed(s) : null;
+    if (!n || !n.g || id !== makerOf(n.g) || n.wait) return r;
+    const here = (/ (Here [^.]*\.)$/.exec(r || '') || ['', ''])[1], k = homesReady(s).length, g = GOODS[n.g].name.toLowerCase();
+    return (k === 1 ? '1 home needs' : k + ' homes need') + ' more ' + g + ' to get bigger.' + (n.up ? ' The ' + n.name.toLowerCase() + ' fills first.' : here ? ' ' + here : '');
   };
 }
 
