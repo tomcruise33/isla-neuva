@@ -4347,20 +4347,29 @@ function guideStageHint(state) {
 function deskApply(state, change) {
   // M4: through leverSet, so the desk can name the change's effect afterwards (and higher wages end a strike)
   if (change.lever) leverSet(state, change.lever, change.value);
+  else state._pvShort = 1;
   if (change.exp) state.exp[change.exp] = !!change.on;
   if (change.close !== undefined) { const b = bById(state, change.close); if (b) b.open = !change.shut; }
 }
 
 // Run a copy to the end of this month and through one more; the second payday is the "a month" figure.
 // M4: also the settlers the two boats bring (and those who wait at the pier) and the people who leave.
+// 2 Jan 2027 (tom: "Wages High" said -$4,170 in November and +$7,024 in March): one payday of a copy differs from the
+// same payday of another copy by thousands, because a ship lands in one month here and in the next there (like-872.json,
+// closed circle on, wages high against fair, month by month: -3,587, +621, -2,998, +2,568, -2,933, +1,461; the mean of
+// six is -811 and of twelve -787). So the island as it is and every rent or wage choice are played DESK_PV.n months and
+// compared by the mean payday (`avg`); the other choices keep the second payday. Off: TUNE.deskMeanOff.
+const DESK_PV = { n: 6 };
 function previewRun(s) {
-  let came = 0, left = 0;
-  for (let k = 0; k < 2; k++) {
+  let came = 0, left = 0, sum = 0, second = 0;
+  const n = s._pvShort || TUNE.deskMeanOff ? 2 : DESK_PV.n;
+  for (let k = 0; k < n; k++) {
     simRunMonths(s, 1);
-    const mv = s.lastMoves || {};
-    came += (mv.came || 0) + (mv.waiting || 0); left += (mv.left || 0) + (mv.rentLeft || 0);
+    sum += s.lastReceipt.result;
+    if (k === 1) second = s.lastReceipt.result;
+    if (k < 2) { const mv = s.lastMoves || {}; came += (mv.came || 0) + (mv.waiting || 0); left += (mv.left || 0) + (mv.rentLeft || 0); }
   }
-  return { result: s.lastReceipt.result, happy: s.happy, came, left };
+  return { result: second, avg: n > 2 ? sum / n : undefined, happy: s.happy, came, left };
 }
 
 // M4: a rent choice also names the boats (the rule: up to N settlers, now M) and who leaves a month; the money and
@@ -4391,7 +4400,8 @@ function deskPreviews(state, changes, runs) {
       out[c.id] = { wait: true, boat, text: 'counting…' + (known === 'no change' ? '' : ' · ' + known) };
       continue;
     }
-    const money = r.result - base.result, happy = r.happy - base.happy, came = r.came - base.came, left = r.left - base.left;
+    const mean = c.change.lever && r.avg !== undefined && base.avg !== undefined;
+    const money = mean ? r.avg - base.avg : r.result - base.result, happy = r.happy - base.happy, came = r.came - base.came, left = r.left - base.left;
     out[c.id] = { money, happy, came, left, boat, text: previewText(money, happy, came, left, boat) };
   }
   return out;
@@ -101368,6 +101378,12 @@ function dklFigures(s) {
     const n = p && !p.wait ? Math.round(p.money) : 0, t = b.classList.contains('on') ? 'now' : b.disabled ? 'by law: no' : !p || p.wait ? '…' : n ? (n > 0 ? '+' : '') + dklMoney(n) : 'the same';
     if (e.textContent !== t) e.textContent = t;
   }
+  // (the closed circle, sim/closed.js: a rent above Fair comes back out of the wages the island pays; said only where the figures say so)
+  const z = sh.querySelector('.dklz');
+  if (!z) return;
+  const of = (v) => { if (s.lev.rent === v) return 0; const c = by['rent:' + v], p = c && deskPreviews(s, [c], deskRunsNow())[c.id]; return p && !p.wait ? p.money : NaN; };
+  const gain = Math.max(...leverSteps('rent', s).filter((v) => v !== 'low' && v !== 'fair').map((v) => of(v) - of('fair'))), m = moneySources(s), rent = m ? m.income.reduce((a, o) => a + (o.key === 'rent' ? o.n : 0), 0) : 0;
+  z.textContent = gain < 0.02 * rent ? 'Higher rent brings you almost nothing. Lower rent makes people happier.' : '';
 }
 function dklDraw() {
   const s = APP.state, sh = $('sheet'), h2 = sh.querySelector('h2'), segs = ['rent', 'wages'].map((k) => { const b = sh.querySelector('[data-lever=' + k + ']'); return b && b.closest('.seg'); }), more = $('dkMore');
@@ -101390,6 +101406,7 @@ function dklDraw() {
       if (b.dataset.v === 'high') b.classList.add('last');
     }
   }
+  if (typeof clOn === 'function' && clOn(s)) segs[0].insertAdjacentHTML('afterend', '<p class="dklc dklz"></p>');
   const law = typeof polLaw === 'function' && s.pol && s.pol.fx && s.pol.fx.law && segs.some((g) => g.querySelector(':disabled')) ? ' One is against the law until ' + dateLabel(s.pol.fx.law.till) + '.' : '';
   segs[1].insertAdjacentHTML('afterend', '<p class="dklc">' + (segs.some((g) => g.querySelector('.dkls')) ? '<span>' + DKL_SIGN + 'they protest</span>' : '') + 'What each changes in your month.' + esc(law) + '</p>');
   // what the last change did: under More
@@ -101456,7 +101473,7 @@ function dklDraw() {
 #sheet.dkl .dklr button:not(.on):not(:disabled):hover, #sheet.dkl .dklr button:focus-visible { background: rgba(255, 250, 236, .8); } #sheet.dkl .dklr button.arm { background: #fffaf0; box-shadow: inset 0 0 0 2px var(--coral); }
 #sheet.dkl .dklr button.on { background: var(--teal2); color: #fff7ea; } #sheet.dkl .dklr .on .dkln { color: #e9f3ea; } #sheet.dkl .dklr button:disabled { opacity: .5; }
 #sheet .dkls { position: absolute; top: 5px; right: 6px; width: 15px; height: 15px; fill: var(--coral); } #sheet .on .dkls { fill: #ffd9c9; }
-#sheet .dklc { margin: 8px 0 0; font-size: 13px; color: var(--ink2); text-align: right; } #sheet .dklc span { float: left; } #sheet .dklc .dkls { position: static; vertical-align: -3px; margin-right: 5px; }
+#sheet .dklc { margin: 8px 0 0; font-size: 13px; color: var(--ink2); text-align: right; } #sheet .dklz { text-align: left; min-height: 18px; } #sheet .dklc span { float: left; } #sheet .dklc .dkls { position: static; vertical-align: -3px; margin-right: 5px; }
 #sheet.dkl p.after { background: none; border: 0; padding: 0; margin: 12px 0 0; color: var(--ink2); font-weight: 500; }
 @media (max-width: 480px) { #sheet.dkl { padding: 16px 14px; } #sheet.dkl .dklr button { padding: 0 1px; } #sheet.dkl .dklr .dkln { font-size: 13px; } }`;
     document.head.appendChild(st);
@@ -105334,7 +105351,7 @@ function mcGoes(s, b) {
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.22';
+const GAME_V = '64.23';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
