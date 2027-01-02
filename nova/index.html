@@ -23875,7 +23875,7 @@ function nlStep(s) {
 // - A district can be bought only when it can be reached: it touches land that is already open, or its shore lies
 //   within CH.span sea tiles of open land in a straight line (a bridge's length).
 // - The sea bridge: the road tool may cross at most CH.span sea tiles in one straight run from land to land when one
-//   end is an opened district of the new land. A bridge tile costs CH.spanCost; a bridge is laid whole or not at all.
+//   end is an opened district of the new land (on the home coast: sim/shorebridge.js). A bridge tile costs CH.spanCost; a bridge is laid whole or not at all.
 //   Its tiles stay sea (boats pass under); state.world.span[i] = 1 marks them.
 // State (saved): state.world = { open: { id: month }, sv: { id: the month its survey is done }, span: { tile: 1 } }.
 // Money: the survey, the charter and the bridge are purchases (one wallet, paid at the tap), nothing runs monthly.
@@ -23969,9 +23969,11 @@ function chKnown(state) {
 function chSpanAt(state, i) { return !!(state.world && state.world.span && state.world.span[i]); }
 // The sea tiles of a stroke that may carry a bridge: each lies on a straight run of at most CH.span sea tiles of the
 // stroke, between two land tiles a road can stand on (or stands on), one of them in an opened district of the new land.
-function chSpanTiles(state, tiles) {
-  const out = new Set();
-  if (!chOn(state) || !state.world) return out;
+function chSpanTiles(state, tiles, wide) {
+  const out = new Set(), home = wide && sbOn(state);
+  if (!chOn(state)) return out;
+  if (!wide) for (const r of sbRuns(state, tiles)) if (r.ok) for (let k = r.a; k <= r.b; k++) out.add(tiles[k]);
+  if (!state.world && !home) return out;
   const set = new Set(tiles), T = state.terrain;
   const end = (x, y) => { if (!inMap(x, y)) return 0; const i = tileIdx(x, y); if (T[i] === SEA) return 0; return state.road[i] || canRoad(state, x, y) === '' ? (state.region[i] >= WORLD.r0 ? 2 : 1) : 0; };
   for (const i of tiles) {
@@ -23983,7 +23985,7 @@ function chSpanTiles(state, tiles) {
       while (inMap(x + dx * a, y + dy * a) && T[tileIdx(x + dx * a, y + dy * a)] === SEA && (set.has(tileIdx(x + dx * a, y + dy * a)) || chSpanAt(state, tileIdx(x + dx * a, y + dy * a)))) { run.push(tileIdx(x + dx * a, y + dy * a)); a++; }
       while (inMap(x - dx * b, y - dy * b) && T[tileIdx(x - dx * b, y - dy * b)] === SEA && (set.has(tileIdx(x - dx * b, y - dy * b)) || chSpanAt(state, tileIdx(x - dx * b, y - dy * b)))) { run.push(tileIdx(x - dx * b, y - dy * b)); b++; }
       const e1 = end(x + dx * a, y + dy * a), e2 = end(x - dx * b, y - dy * b);
-      if (run.length <= CH.span && e1 && e2 && (e1 === 2 || e2 === 2) && !run.some((j) => occMap(state)[j])) { for (const j of run) out.add(j); break; }
+      if (run.length <= CH.span && e1 && e2 && (home || e1 === 2 || e2 === 2) && !run.some((j) => occMap(state)[j])) { for (const j of run) out.add(j); break; }
     }
   }
   return out;
@@ -23991,8 +23993,8 @@ function chSpanTiles(state, tiles) {
 
 // Can the sea tile (x, y) carry a bridge at all: a straight run of at most CH.span sea tiles through it, land a road can
 // stand on at both ends, one of them in new land she holds. The finger asks this while it draws (ui/roads_ui.js).
-function chSpanOk(state, x, y) {
-  if (!chOn(state) || !state.world || !inMap(x, y) || state.terrain[tileIdx(x, y)] !== SEA) return false;
+function chSpanOk(state, x, y, home) {
+  if (!chOn(state) || (!state.world && !home) || !inMap(x, y) || state.terrain[tileIdx(x, y)] !== SEA) return false;
   const T = state.terrain, occ = occMap(state);
   const walk = (dx, dy) => {
     let k = 1;
@@ -24005,7 +24007,7 @@ function chSpanOk(state, x, y) {
   if (occ[tileIdx(x, y)]) return false;
   for (const [dx, dy] of [[1, 0], [0, 1]]) {
     const a = walk(dx, dy), b = a && walk(-dx, -dy);
-    if (a && b && a.k + b.k - 1 <= CH.span && (a.r || b.r)) return true;
+    if (a && b && a.k + b.k - 1 <= CH.span && (home || a.r || b.r)) return true;
   }
   return false;
 }
@@ -24038,12 +24040,12 @@ function chApart(state, id) {
   roadPlan = function (state, tiles, kind) {
     const p = _rp.apply(this, arguments);
     if (!p.bad.length || !p.bad.some((b) => state.terrain[b.i] === SEA)) return p;
-    const ok = chSpanTiles(state, kind === 3 ? avenueWiden(tiles) : tiles);
-    if (!ok.size) return p;
+    const ok = p.kind === 3 ? chSpanTiles(state, avenueWiden(tiles), true) : chSpanTiles(state, tiles);
+    if (!ok.size) { if (!TUNE.shoreOff) for (const b of p.bad) if (state.terrain[b.i] === SEA) b.why = sbPlanWhy(state, tiles, b.i); return p; }
     p.sea = [];
     p.bad = p.bad.filter((b) => { if (!ok.has(b.i)) return true; p.add.push(b.i); p.sea.push(b.i); return false; });
     // (a bridge whose other sea tiles are missing from the stroke is not a bridge yet)
-    for (const b of p.bad) if (state.terrain[b.i] === SEA) b.why = 'A bridge spans at most ' + CH.span + ' tiles of sea, straight, land to land';
+    for (const b of p.bad) if (state.terrain[b.i] === SEA) b.why = TUNE.shoreOff ? 'A bridge spans at most ' + CH.span + ' tiles of sea, straight, land to land' : sbPlanWhy(state, tiles, b.i);
     p.cost += p.sea.length * CH.spanCost;
     return p;
   };
@@ -24060,6 +24062,55 @@ function chApart(state, id) {
     state.ver++;
     return { built: p.add.length, cost: p.cost, why: p.bad.length ? p.bad[0].why : '' };
   };
+}
+
+// ---- src/sim/shorebridge.js
+// Shore bridges (2 Jan 2027, nova/shorebridge). Tom, at two dead ends on either side of a small cape: "you cannot build a
+// bridge there". Until now a bridge over the sea had to touch opened new land (sim/charter.js). Now the Road tool may also
+// join two places of the same coast: on timber piles, from land to land, at most CH.span sea tiles, and it may bend, so it
+// can go round a cape. The price is the sea bridge's own (CH.spanCost a tile), the tiles stay sea, whole or nothing.
+// - Only a stroke that runs over the sea itself gets one: the fitting of a road (sim/roadfit.js) never leads a road drawn
+//   on land over the sea, and a stroke that only clips one or two sea tiles goes round by land where that is short.
+// - Planners, advice and the new land's rules are as before: none of them names a sea tile on the home coast.
+// Nothing new is saved (state.world.span marks the tiles, as for every sea bridge). Switch: TUNE.shoreOff.
+const SB = {
+  clip: 2,      // a run this short is first led round by land,
+  round: 2,     // if that makes the road at most this much longer (tiles)
+};
+function sbOn(state) { return !TUNE.shoreOff && chOn(state); }
+// Land (or a road) a bridge can end on.
+function sbBank(state, i) { return i !== undefined && (!!state.road[i] || (state.terrain[i] !== SEA && !occMap(state)[i] && !(srOn() ? srWhy(state, i) : canRoad(state, i % MAP_W, (i / MAP_W) | 0)))); }
+function sbStep(i, j) { return Math.abs(i % MAP_W - j % MAP_W) + Math.abs(((i / MAP_W) | 0) - ((j / MAP_W) | 0)) === 1; }
+function sbOpen(state, i) { return state.terrain[i] === SEA && !state.road[i]; }
+// The stretches of a stroke over open sea, in its order: [{ a, b, ok }], places a to b of the list.
+function sbRuns(state, T) {
+  const out = [];
+  for (let a = 0; a < T.length; a++) {
+    if (!sbOpen(state, T[a])) continue;
+    let b = a; while (b + 1 < T.length && sbOpen(state, T[b + 1])) b++;
+    let ok = sbOn(state) && b - a + 1 <= CH.span && a > 0 && b + 1 < T.length && sbBank(state, T[a - 1]) && sbBank(state, T[b + 1]);
+    for (let k = a; ok && k <= b + 1; k++) if (!sbStep(T[k - 1], T[k]) || (k <= b && occMap(state)[T[k]])) ok = false;
+    out.push({ a, b, ok });
+    a = b;
+  }
+  return out;
+}
+// Near enough to land for a bridge: her finger may go on over it.
+function sbNear(state, i) {
+  const x = i % MAP_W, y = (i / MAP_W) | 0, r = Math.ceil(CH.span / 2);
+  if (!sbOn(state) || !sbOpen(state, i) || occMap(state)[i]) return false;
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) if (Math.abs(dx) + Math.abs(dy) <= r && inMap(x + dx, y + dy) && state.terrain[tileIdx(x + dx, y + dy)] !== SEA) return true;
+  return false;
+}
+// What the red cross on the sea says: why, and what to do.
+function sbWhy(state, i) {
+  if (!chOn(state)) return 'Sea bridges open at ' + STAGES[CH.from].name;
+  return sbNear(state, i) ? 'A bridge needs land on the other side: drag to it' : 'Too far: a bridge spans ' + CH.span + ' tiles of sea';
+}
+// The same for a stroke: a sea run with land on both sides is simply too long.
+function sbPlanWhy(state, tiles, i) {
+  const R = sbRuns(state, tiles).find((r) => tiles.indexOf(i) >= r.a && tiles.indexOf(i) <= r.b);
+  return R && R.b + 1 < tiles.length && R.b - R.a + 1 > CH.span ? 'Too long: a bridge spans ' + CH.span + ' tiles of sea' : sbWhy(state, i);
 }
 
 // ---- src/sim/coves.js
@@ -32192,9 +32243,12 @@ function srWaterBad(state, tiles) {
   const _pr = placeRoad;
   placeRoad = function (state, tiles, kind) {
     if (kind !== undefined || !srTool(state)) {
+      const was = new Set(TUNE.shoreOff ? [] : tiles.filter((i) => sbOpen(state, i)));
       const before = state.sr ? tiles.filter((i) => !state.road[i]) : null, r = _pr.apply(this, arguments);
       // a plain road over a place where a country road once ran is a plain road
       if (before) for (const i of before) delete state.sr[i];
+      // (a bridge along the coast follows its road's line, whatever drew it: sim/shorebridge.js)
+      if (!TUNE.shoreOff && r.built) { const sea = tiles.filter((i) => was.has(i) && state.road[i] && state.terrain[i] === SEA); if (sea.length) { const sr = state.sr || (state.sr = {}); for (const i of sea) sr[i] = 1; } }
       return r;
     }
     const p = roadPlan(state, tiles);
@@ -32239,7 +32293,7 @@ function srPinned(state) {
   for (const k of TUNE.tramPin || TUNE.tramRunOff ? ['tram', 'rail', 'rbt'] : ['rail', 'rbt']) for (const i of state[k] || []) out.add(i);
   for (const k in state.lanes || {}) if (state.lanes[k] > 1) out.add(+k);
   for (const k in state.bridges || {}) { const i = +k; for (const d of [0, 1, -1, MAP_W, -MAP_W]) out.add(i + d); }
-  if (state.world && state.world.span) for (const k in state.world.span) out.add(+k);
+  if (state.world && state.world.span) for (const k in state.world.span) if (TUNE.shoreOff || !(state.sr && state.sr[k])) out.add(+k);
   return out;
 }
 
@@ -32475,6 +32529,8 @@ const SRX = { touch: 7, curvy: 1.4, ladder: 3, turn: 2, loop: 10, share: [3, 6],
 function srClean(state, trail) {
   if (TUNE.crossOff || trail.length < 3) return trail;
   const T = srCleanWay(state, trail);
+  // (a bridge she drew along the coast is not led back onto the streets beside it)
+  if (!T.some((i) => sbOpen(state, i)) && sbRuns(state, trail).some((r) => r.ok && r.b - r.a >= SB.clip)) return trail;
   return srCloses(T, trail) ? T : trail;
 }
 // Whether the way T, made from the trail, still closes on itself wherever the trail does.
@@ -32799,7 +32855,7 @@ function rfSpan(state, i, k) {
     const far = inMap(x + dx, y + dy) ? tileIdx(x + dx, y + dy) : -1;
     return far < 0 || rfRail(state, i) || rfRail(state, far) || rfWet(state, far) || rfWhy(state, j0) || rfWhy(state, far) ? null : [j0, far];
   }
-  if (!rfWet(state, j0) || (sea && !(typeof chOn === 'function' && chOn(state) && state.world && chSpanOk(state, x, y)))) return null;
+  if (!rfWet(state, j0) || (sea && !(typeof chOn === 'function' && chOn(state) && (chSpanOk(state, x, y) || (RF.sea && sbOn(state) && chSpanOk(state, x, y, true)))))) return null;
   const most = sea ? CH.span : SR.span, occ = occMap(state);
   while (inMap(x, y)) {
     const j = tileIdx(x, y); out.push(j);
@@ -32812,12 +32868,13 @@ function rfSpan(state, i, k) {
 
 // The places of a chain where no road can go: Map place -> why.
 function rfHard(state, T) {
-  const bad = new Map();
+  const bad = new Map(), shore = new Set(sbRuns(state, T).filter((r) => r.ok).map((r) => r.a));
   for (let k = 0; k < T.length; k++) {
     const i = T[k], wet = rfWet(state, i);
     if (!wet && !rfRail(state, i)) { const w = rfWhy(state, i); if (w) bad.set(k, w); continue; }
     // (a crossing: whole, straight and from a bank to a bank)
     let b = k; while (b + 1 < T.length && (wet ? rfWet(state, T[b + 1]) : rfRail(state, T[b + 1]) && !rfWet(state, T[b + 1]))) b++;
+    if (shore.has(k)) { k = b; continue; }
     const d = k ? DIRS4.findIndex(([dx, dy]) => T[k] - T[k - 1] === dx + dy * MAP_W) : -1, S = d >= 0 && b + 1 < T.length ? rfSpan(state, T[k - 1], d) : null;
     if (!S || S.length !== b - k + 2 || S.some((j, m) => T[k + m] !== j)) for (let m = k; m <= b; m++) bad.set(m, wet ? 'water' : 'rail');
     k = b;
@@ -32831,19 +32888,21 @@ function rfWay(state, T, a, b, hgt) {
   const X = (i) => i % MAP_W, Y = (i) => (i / MAP_W) | 0, A = T[a], E = T[b], seg = T.slice(a, b + 1), road = state.road;
   const xs = seg.map(X), ys = seg.map(Y), x0 = Math.max(0, Math.min(...xs) - RF.box), x1 = Math.min(MAP_W - 1, Math.max(...xs) + RF.box), y0 = Math.max(0, Math.min(...ys) - RF.box), y1 = Math.min(MAP_H - 1, Math.max(...ys) + RF.box);
   const rest = new Set(T.slice(0, a).concat(T.slice(b + 1))), note = new Map(), hs = new Map(), H = (i) => { let v = hs.get(i); if (v === undefined) hs.set(i, (v = hgt ? hgt(i) : 0)); return v; };
+  // (over the sea a shore bridge may bend: tile by tile, its length looked at in the end; sim/shorebridge.js)
+  const sea = (j) => !!RF.sea && sbNear(state, j);
   // what standing on a tile costs; Infinity: not to be used
   const cost = (j) => {
     let v = note.get(j); if (v !== undefined) return v;
     v = Infinity;
     const x = X(j), y = Y(j);
     if (j === A || j === E) v = 1;
-    else if (x >= x0 && x <= x1 && y >= y0 && y <= y1 && !rest.has(j) && !rfWet(state, j) && !rfRail(state, j) && !rfWhy(state, j)) {
+    else if (x >= x0 && x <= x1 && y >= y0 && y <= y1 && !rest.has(j) && (sea(j) || (!rfWet(state, j) && !rfRail(state, j) && !rfWhy(state, j)))) {
       let d = 1e9; for (let k = 0; k < seg.length; k++) { const q = (xs[k] - x) ** 2 + (ys[k] - y) ** 2; if (q < d) d = q; }
       d = Math.sqrt(d);
       // (nor beside the rest of her own road)
       if (d <= RF.box && (road[j] || !DIRS4.some(([p, q]) => inMap(x + p, y + q) && rest.has(tileIdx(x + p, y + q))))) {
         const t = state.terrain[j];
-        v = (road[j] ? 0.9 : t === MOUNTAIN ? 1.6 : t === FOREST ? 1.15 : 1) + near * d;
+        v = (road[j] ? 0.9 : t === SEA ? 1 + RF.wet : t === MOUNTAIN ? 1.6 : t === FOREST ? 1.15 : 1) + near * d;
       }
     }
     note.set(j, v); return v;
@@ -32866,7 +32925,7 @@ function rfWay(state, T, a, b, hgt) {
       const nx = X(i) + DIRS4[k][0], ny = Y(i) + DIRS4[k][1];
       if (!inMap(nx, ny)) continue;
       let j = tileIdx(nx, ny), n = 1, more = 0;
-      if (rfWet(state, j) || rfRail(state, j)) { const S = rfSpan(state, i, k); if (!S || S.some((q) => rest.has(q))) continue; n = S.length; j = S[n - 1]; more = rfWet(state, S[0]) ? RF.bridge + (n - 1) * RF.wet : 1; }
+      if (sea(j)) { if (!sea(i)) more = RF.bridge; } else if (rfWet(state, j) || rfRail(state, j)) { const S = rfSpan(state, i, k); if (!S || S.some((q) => rest.has(q))) continue; n = S.length; j = S[n - 1]; more = rfWet(state, S[0]) ? RF.bridge + (n - 1) * RF.wet : 1; }
       const cj = cost(j); if (cj === Infinity) continue;
       const turn = d < 4 && d !== k;
       // (a bridge that stands is left at its end; a street is crossed straight)
@@ -32961,6 +33020,8 @@ function rfFit(state, chain, hgt) {
   const out = { tiles: chain, why: [], block: null, changed: false };
   if (!rfOn() || chain.length < 2) return out;
   let T = chain.slice();
+  // (a bridge along the home coast only where she drew over the sea: sim/shorebridge.js)
+  RF.sea = T.some((i) => sbOpen(state, i));
   const first = rfHard(state, T);
   if (first.has(0)) return out;
   // the finger rests on what cannot carry a road: as far as the last tile that can
@@ -32974,11 +33035,19 @@ function rfFit(state, chain, hgt) {
       if (key === was) break; was = key;
       if (hard.has(a) || hard.has(b) || rfWet(state, T[a]) || rfWet(state, T[b])) continue;
       const W = rfWay(state, T, a, b, hgt);
-      if (W && test(W, a, b)) { T = T.slice(0, a).concat(W, T.slice(b + 1)); return a + W.length - 1; }
+      if (W && test(W, a, b) && !sbRuns(state, W).some((r) => !r.ok && RF.sea)) { T = T.slice(0, a).concat(W, T.slice(b + 1)); return a + W.length - 1; }
     }
     return -1;
   };
   let hard = rfHard(state, T);
+  // (a stroke that only clips the sea: round by land, where that is hardly longer)
+  if (RF.sea) for (const R of sbRuns(state, T).reverse()) {
+    if (!R.ok || R.b - R.a >= SB.clip) continue;
+    RF.sea = false;
+    const at = lead(R.a - 1, R.b + 1, (W, p, q) => W.length - (q - p + 1) <= SB.round && !W.some((i) => sbOpen(state, i)));
+    RF.sea = true;
+    if (at >= 0) { say({ k: 'round', i: chain.find((i) => sbOpen(state, i)), why: 'water' }); out.changed = true; hard = rfHard(state, T); }
+  }
   for (let k = 0, n = 0; k < T.length && n < 12; k++) {
     if (!hard.has(k)) continue;
     n++;
@@ -54268,7 +54337,10 @@ const ISO = (() => {
     // the big map's sea bridges (sim/charter.js): timber piles and a deck under the road, the water left open beside it
     if (s.world && s.world.span) {
       world();
+      const flow = new Set(typeof sbTiles === 'function' ? sbTiles(s).map((q) => q.i) : []);
       for (const k in s.world.span) {
+        // (a road that flows over the sea: its deck is drawn along its line, ui/highroad_ui.js srUnder)
+        if (flow.has(+k)) continue;
         const i = +k, x = i % MAP_W, y = (i / MAP_W) | 0;
         if (x < tx0 - 1 || x > tx1 + 1 || y < ty0 - 1 || y > ty1 + 1 || !s.road[i]) continue;
         g.fillStyle = 'rgba(20,70,95,.28)'; g.fillRect(x + 0.1, y + 0.1, 0.95, 0.95);
@@ -57425,6 +57497,9 @@ const ISO = (() => {
   function wavesDraw(R, t) {
     const g = R.ctx, d = R.dpr, z = R.hw;
     worldXf(g, d, z, R.ox, R.oy, R.rot || 0);
+    // (no wave runs over a bridge's deck)
+    const dry = !TUNE.shoreOff && typeof sbDry === 'function' ? sbDry(APP.state) : null;
+    if (dry) { g.save(); g.clip(dry, 'evenodd'); }
     g.lineCap = 'round'; g.lineJoin = 'round';
     const sw = 0.05 + 0.14 * (0.5 + 0.5 * Math.sin(t * 1.05));
     const line = (pts, ns, off, w, col, a) => { g.beginPath(); for (let i = 0; i < pts.length; i++) { const x = pts[i][0] + ns[i][0] * off, y = pts[i][1] + ns[i][1] * off; if (i) g.lineTo(x, y); else g.moveTo(x, y); } g.globalAlpha = a; g.lineWidth = w; g.strokeStyle = col; g.stroke(); };
@@ -57443,6 +57518,7 @@ const ISO = (() => {
       line(pc.pts, pc.ns, 0.16 + sw * 0.4, 0.05, '#ffffff', 0.5);
       g.setLineDash([]);
     }
+    if (dry) g.restore();
     g.globalAlpha = 1;
   }
   function paintSailboat() {
@@ -58518,7 +58594,8 @@ const ISO = (() => {
       // (and why it is not where she drew it)
       if (ui.fitNote && text && !plan.bad.length) text += ' · ' + ui.fitNote;
       // (a curvy road that cannot go there says why, in a few words)
-      if (calm && plan.country && (plan.bad.length || ui.strokeBlock)) text += (text ? ' · ' : '') + srShort(plan.bad.length ? plan.bad[0].why : ui.strokeBlock.why);
+      const no = calm && (plan.bad.length && !(ui.strokeBlock && !TUNE.shoreOff && sbOpen(s, ui.strokeBlock.i)) ? plan.bad[0] : ui.strokeBlock);
+      if (no && (plan.country || (ui.tool === 'road' && !TUNE.shoreOff && sbOpen(s, no.i)))) text = text ? text + ' · ' + srShort(no.why) : no.why;
       // block 4: the stroke stops at whatever is in the way; its tile is drawn red with the reason
       const blk = ui.strokeBlock;
       if (blk) {
@@ -70112,6 +70189,7 @@ function strokeTileWhy(s, x, y) {
   // (a sea bridge: the finger stopped at the first sea tile, so the bridge the plan knows could never be drawn and land
   // bought across the water stayed out of reach)
   if (s.road[tileIdx(x, y)] || (t !== 'unroad' && typeof chSpanOk === 'function' && chSpanOk(s, x, y))) return '';
+  if (t !== 'unroad' && sbOpen(s, tileIdx(x, y)) && !TUNE.shoreOff) return sbNear(s, tileIdx(x, y)) ? '' : sbWhy(s, tileIdx(x, y));
   if (s.terrain[tileIdx(x, y)] === SEA && typeof chOn === 'function' && chOn(s) && s.world && Object.keys(s.world.open).length) return 'A bridge spans at most ' + CH.span + ' tiles of sea';
   return canRoad(s, x, y);
 }
@@ -70192,7 +70270,11 @@ function strokeJoins(s, tiles) {
     } else {
       const A = strokeWalk(s, ax, ay, tx, ty, 'x'), B = strokeWalk(s, ax, ay, tx, ty, 'y');
       const over = (q) => q.tiles.filter((i) => s.road[i]).length;
-      const score = (q, ax2) => (q.full ? 1000 : 0) + q.tiles.length * 4 + over(q) + (ui.strokeAxis === ax2 ? 3 : 0);
+      // (one of the two goes over the sea: then it is the corner her finger went by that she means, not the cheaper one)
+      const W = !TUNE.shoreOff && ui.orWay && [A, B].some((q) => q.full && q.tiles.some((i) => sbOpen(s, i))) ? ui.orWay : null;
+      const by = (x, y) => { let d = 1e9; for (const p of W) d = Math.min(d, Math.hypot(p[0] - x - 0.5, p[1] - y - 0.5)); return d; };
+      const hers = W ? (by(tx, ay) <= by(ax, ty) ? 'x' : 'y') : '';
+      const score = (q, ax2) => (q.full ? 1000 : 0) + q.tiles.length * 4 + over(q) + (ui.strokeAxis === ax2 ? 3 : 0) + (hers === ax2 ? 500 : 0);
       w = score(A, 'x') >= score(B, 'y') ? A : B;
       ui.strokeAxis = w === A ? 'x' : 'y';
     }
@@ -92432,12 +92514,12 @@ function suDoor(s) { return suOn() && suFlown(s) && !!suSite(s); }
     // (a new press: the old trail is another road's)
     if (!ui.srTrail || ui.srTrail[0] !== a || !ui.stroke) {
       ui.srTrail = [a];
-      const why = s.terrain[a] === SEA ? canRoad(s, a % MAP_W, (a / MAP_W) | 0) : srWhy(s, a);
+      const why = s.terrain[a] === SEA ? TUNE.shoreOff ? canRoad(s, a % MAP_W, (a / MAP_W) | 0) : 'Start on land or on a road' : srWhy(s, a);
       if (why && !s.road[a]) { ui.stroke = []; ui.srTrail = null; ui.strokeBlock = { i: a, why }; return; }
     }
     if (inMap(x, y)) {
       const to = tileIdx(x, y), t = srTrail(s, ui.srTrail, to);
-      if (t) ui.srTrail = t; else ui.strokeBlock = { i: to, why: (s.terrain[to] === SEA ? canRoad(s, x, y) : srWhy(s, to)) || 'No way there' };
+      if (t) ui.srTrail = t; else ui.strokeBlock = { i: to, why: (s.terrain[to] === SEA ? TUNE.shoreOff ? canRoad(s, x, y) : sbWhy(s, to) : srWhy(s, to)) || 'No way there' };
     }
     // (over the streets in its way at one tile each: sim/highroad.js srClean)
     const ck = s.ver + ':' + ui.srTrail.join();
@@ -92559,7 +92641,50 @@ function srSide(P, k, o) { const a = P[Math.max(0, k - 1)], b = P[Math.min(P.len
 function srPath(g, P) { g.moveTo(P[0][0], P[0][1]); for (let k = 1; k < P.length; k++) g.lineTo(P[k][0], P[k][1]); }
 
 // Under the road. V: { world(dz), scr(), SX, SY, k (the scale of a drawn pixel), top (seen from above) } of the chunk.
+const SBW = { deck: 0.84, plank: 0.74 };   // the deck's width with its beams, and of its planks (tiles)
+// The timber bridges over the sea that follow their road's line (sim/shorebridge.js): [{ i, arms }], every line through
+// the tile, or from its middle to each road beside it.
+function sbTiles(s) {
+  const out = [], geo = s.world && s.world.span && s.sr && !TUNE.shoreOff ? srGeo(s) : null;
+  if (geo) for (const k in s.world.span) {
+    const i = +k; if (!s.sr[i] || !s.road[i] || s.road[i] > 2) continue;
+    const q = geo.get(i), c = fgMid(s, i);
+    out.push({ i, arms: q ? [q.pts] : srNb(s.road, i).map((j) => { const m = fgMid(s, j); return [c, [(c[0] + m[0]) / 2, (c[1] + m[1]) / 2]]; }) });
+  }
+  return out;
+}
+// Everything but the decks, as a clip for the waves (evenodd); null: no bridge over the sea. Kept until a road changes.
+function sbDry(s) {
+  if (!s || !s.world || !s.world.span) return null;
+  const c = simCache(s); if (c.sbDry !== undefined) return c.sbDry;
+  const on = Object.keys(s.world.span).filter((k) => s.road[k]); if (!on.length) return (c.sbDry = null);
+  const p = new Path2D(), line = new Map(sbTiles(s).filter((q) => q.arms.length === 1).map((q) => [q.i, q.arms[0]])); p.rect(-60, -60, MAP_W + 120, MAP_H + 120);
+  for (const k of on) {
+    const P = line.get(+k); if (!P) { p.rect(+k % MAP_W, (+k / MAP_W) | 0, 1, 1); continue; }
+    for (const m of [1, -1]) for (let j = 0; j < P.length; j++) { const e = srSide(P, m > 0 ? j : P.length - 1 - j, SBW.deck / 2 * m); if (m > 0 && !j) p.moveTo(e[0], e[1]); else p.lineTo(e[0], e[1]); }
+    p.closePath();
+  }
+  return (c.sbDry = p);
+}
+// Under the road: the shadow on the water, the piles, the deck's side. Over it: the planks of a dirt road's deck, a rail.
+function sbDeck(g, s, V, over) {
+  const B = sbTiles(s); if (!B.length) return;
+  const H = V.top ? 0 : 8, line = (list, w, col, dz, dash) => { V.world(dz); g.beginPath(); for (const q of list) for (const p of q.arms) srPath(g, p); g.setLineDash(dash || []); g.lineCap = list.some((q) => q.arms.length > 1) && !dash ? 'round' : 'butt'; g.lineWidth = w; g.strokeStyle = col; g.stroke(); g.setLineDash([]); };
+  g.save(); g.lineJoin = 'round';
+  if (!over) {
+    line(B, SBW.deck + 0.1, 'rgba(18,62,78,.3)', (H + 4) * V.k);
+    V.world(H * V.k); g.fillStyle = '#4a3527';
+    for (const q of B) for (const p of q.arms) for (const f of [0, 0.5]) for (const m of [1, -1]) { const e = srSide(p, Math.floor(f * (p.length - 1)), SBW.deck / 2 * 0.97 * m); g.beginPath(); g.arc(e[0], e[1], 0.07, 0, 6.283); g.fill(); }
+    for (let z = Math.min(3, H); z > 0; z -= 1) line(B, SBW.deck, '#5a4030', z * V.k);
+    line(B, SBW.deck, '#5a4030', 0); line(B, SBW.plank, '#a37e55', 0);
+  } else {
+    const D = B.filter((q) => s.road[q.i] === 1);
+    if (D.length) { line(D, SBW.deck, '#5a4030', 0); line(D, SBW.plank, '#8f6c47', 0); line(D, SBW.plank - 0.02, '#b8925f', 0, [0.11, 0.025]); }
+  }
+  g.restore();
+}
 function srUnder(g, s, L, V) {
+  sbDeck(g, s, V, false);
   if (!L.length) return;
   g.save();
   g.lineJoin = 'round';
@@ -92609,6 +92734,7 @@ function srUnder(g, s, L, V) {
 
 // Beside and on the road, after its surface.
 function srOver(g, s, L, V) {
+  sbDeck(g, s, V, true);
   if (!L.length) return;
   g.save();
   const at = (x, y) => (inMap(x, y) ? s.terrain[tileIdx(x, y)] : SEA), occ = occMap(s);
@@ -92624,6 +92750,7 @@ function srOver(g, s, L, V) {
   const kmStone = (X, Y) => { g.beginPath(); g.moveTo(X - 3 * k, Y); g.lineTo(X - 3 * k, Y - 7 * k); g.quadraticCurveTo(X, Y - 11 * k, X + 3 * k, Y - 7 * k); g.lineTo(X + 3 * k, Y); g.closePath(); g.fillStyle = '#f3ead4'; g.fill(); g.save(); g.clip(); g.fillStyle = '#c9573f'; g.fillRect(X - 4 * k, Y - 11 * k, 8 * k, 4.4 * k); g.restore(); g.lineWidth = 0.9 * k; g.strokeStyle = '#4a3a2b'; g.stroke(); };
   for (const q of L) {
     const P = q.pts, n = P.length - 1;
+    if (q.t === SEA && !TUNE.shoreOff) continue;
     if (q.t === WATER || q.t === SWAMP) {
       // low parapets of stone, or a rope between posts
       for (const sd of [-1, 1]) {
@@ -102633,14 +102760,15 @@ function rfStroke(s, ui) {
   const plan = T.length ? roadPlan(s, T) : null, last = T.length ? T[T.length - 1] : -1;
   const short = last < 0 || Math.hypot(last % MAP_W + 0.5 - tile[0], ((last / MAP_W) | 0) + 0.5 - tile[1]) > 2.2;
   const halt = !!B || !T.length || plan.bad.length || plan.whole || (curve && short), steep = !halt && hgt && T.length > 1 && Math.max(...rfSteep(s, T, hgt)) > RF.slack;
-  if (!halt && !steep && !ui.orWild) return null;
+  const clip = T.length > 2 && sbRuns(s, T).some((r) => r.ok && r.b - r.a < SB.clip);
+  if (!halt && !steep && !clip && !ui.orWild) return null;
   const key = s.ver + ':' + curve + ':' + halt + ':' + (curve ? ui.orWay.map((p) => Math.floor(p[0] * 4) + ',' + Math.floor(p[1] * 4)).join() : Math.floor(tile[0]) + ',' + Math.floor(tile[1]) + ',' + ui.orWay[0].map(Math.floor).join()) + ':' + T.join();
   if (rfMemo && rfMemo.key === key) return rfMemo.v;
   const m = rfMeant(s, ui.orWay, curve); let v = null;
   if (m && m.chain.length > 1) {
     const f = rfFit(s, halt || !curve ? m.chain : T, hgt);
     let tiles = f.tiles.slice();
-    if (f.block) { const i = f.block.i, w = rfWet(s, i) || f.block.why === 'rail' ? (f.block.why === 'rail' ? rlCutWhy('road', false) : strokeTileWhy(s, i % MAP_W, (i / MAP_W) | 0) || 'No short crossing here') : f.block.why; f.block = { i, why: roadBlockWhy(s, i % MAP_W, (i / MAP_W) | 0, w) }; }
+    if (f.block) { const i = f.block.i, w = rfWet(s, i) || f.block.why === 'rail' ? (f.block.why === 'rail' ? rlCutWhy('road', false) : sbOpen(s, i) && !TUNE.shoreOff ? sbPlanWhy(s, m.chain, i) : strokeTileWhy(s, i % MAP_W, (i / MAP_W) | 0) || 'No short crossing here') : f.block.why; f.block = { i, why: roadBlockWhy(s, i % MAP_W, (i / MAP_W) | 0, w) }; }
     // (as the plain tools do: over a gap of one or two free tiles to a road just ahead)
     const n = tiles.length;
     if (n >= 2 && !f.block && !s.road[tiles[n - 1]]) { const e = tiles[n - 1], p = tiles[n - 2], r = strokeReach(s, new Set(tiles), e % MAP_W, (e / MAP_W) | 0, e % MAP_W - p % MAP_W, ((e / MAP_W) | 0) - ((p / MAP_W) | 0)); if (r && r.length && !(hgt && Math.max(...rfSteep(s, tiles.concat(r), hgt)) > RF.slack)) tiles = tiles.concat(r); }
@@ -105662,7 +105790,7 @@ function mcGoes(s, b) {
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.25';
+const GAME_V = '64.26';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
