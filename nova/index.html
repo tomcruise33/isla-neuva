@@ -48989,6 +48989,99 @@ function mlUp(s) {
   };
 }
 
+// ---- src/sim/asleep.js
+// What sleeps without a word (2 Jan 2027, `nova/asleep`). Tom: "I had a rum distillery shut for 30 years and there was no bubble over it."
+// Nothing watched a shut building: the map's signs, the advice and the money sheet all skipped it. This keeps, a month at a time, since
+// when something stands idle and what the trouble was when she shut it: state.slp = { id: { k, m, r, t, u } }
+//   k  'shut' (she shut it) | 'hands' (open, nobody works there) | 'keep' (its good is on Keep, its yard is full, nobody uses it)
+//   m  the month it began; u: 1 when it was already so the first time this was looked at (an older save: since when is not known)
+//   r  why, as far as the island tells: 'debt' (below zero) | 'hands' (nobody without work) | ''
+//   t  the month the advisor reminded her of it (once: SLP.ask months on the panel, then silence until it is shut again)
+// It only looks: no rule of the island reads it. Off: TUNE.asleepOff.
+if (TUNE.asleepOff === undefined) TUNE.asleepOff = false;
+const SLP = { empty: 12, ask: 6, quiet: 3, unknown: 24 };
+function slpOn() { return !TUNE.asleepOff; }
+// Built, joined and in need of people: what can sleep at all.
+function slpMay(b) { const d = defOf(b); return !!d && !!d.jobs && !b.wip && !b.cs && !b.build && b.nr !== 2 && !b.qt; }
+function slpIdle(s, b) {
+  if (!slpMay(b)) return '';
+  if (b.open === false) return 'shut';
+  const d = defOf(b), g = d.makes;
+  if (!b.workers) return s.workforce > 0 && !b.strike ? 'hands' : '';
+  if (d.kind !== 'producer' || !g || s.exp[g] !== false || !EXPORTABLE.includes(g) || !(GOODS[g].price > 0) || !countHarbors(s) || b.blocked !== 'yard') return '';
+  if (b.last && b.last.made > 0) return '';
+  return 'keep';
+}
+function slpMonth(s) {
+  if (!slpOn()) return;
+  const old = s.slp, N = {};
+  let n = 0;
+  for (const b of s.b) {
+    const k = slpIdle(s, b);
+    if (!k) continue;
+    const p = old && old[b.id];
+    N[b.id] = p && p.k === k ? p : Object.assign({ k, m: s.month }, old ? {} : { u: 1 }, k === 'shut' && old ? { r: s.money < 0 ? 'debt' : !(s.jobless > 0) ? 'hands' : '' } : {});
+    n++;
+  }
+  if (n || old) s.slp = N;
+  const a = slpFind(s);
+  if (a) a.t = s.month;
+}
+// What it is now: 'shut' at once, the others once they have lasted ('' : awake, or not long enough to say so).
+function slpKind(s, b) {
+  if (!slpOn() || !b) return '';
+  const k = slpIdle(s, b);
+  if (!k || k === 'shut') return k;
+  const p = s.slp && s.slp[b.id];
+  return p && p.k === k && s.month - p.m >= (k === 'hands' ? SLP.empty : SLP.quiet) ? k : '';
+}
+function slpSince(s, b) { const p = s.slp && s.slp[b.id]; return p && !p.u && s.month > p.m ? p.m : -1; }
+function slpList(s) { return slpOn() ? s.b.map((b) => ({ b, k: slpKind(s, b) })).filter((o) => o.k) : []; }
+// Its reason is past: the hands are there again, and the island is above zero.
+function slpPast(s, b, p) {
+  if (!p || p.k !== 'shut' || s.money < 0 || (s.jobless || 0) < defOf(b).jobs * 0.6) return '';
+  if (p.r === 'debt') return 'debt';
+  if (p.r === 'hands') return 'hands';
+  return s.month - p.m >= SLP.unknown ? 'hands' : '';
+}
+// The one to remind her of (the record), the biggest first; one at a time, and each only once.
+function slpFind(s) {
+  const L = s.slp;
+  if (!L) return null;
+  for (const id in L) if (L[id].t !== undefined && s.month - L[id].t < SLP.ask) return null;
+  let best = null;
+  for (const b of s.b) { const p = L[b.id]; if (p && p.t === undefined && slpPast(s, b, p) && (!best || defOf(b).jobs > defOf(best).jobs)) best = b; }
+  return best ? L[best.id] : null;
+}
+function slpAsk(s) {
+  if (!slpOn() || !s.slp) return null;
+  for (const b of s.b) { const p = s.slp[b.id]; if (p && p.k === 'shut' && p.t !== undefined && s.month - p.t < SLP.ask && b.open === false) { const why = slpPast(s, b, p); if (why) return { b, why }; } }
+  return null;
+}
+// What it takes to run: hands, and each thing it uses against what the island has to spare of it.
+function slpNeeds(s, b) {
+  const d = defOf(b), out = [{ k: 'hands', need: d.jobs, have: s.jobless || 0 }];
+  for (const g in d.uses || {}) {
+    if (GOODS[g] && GOODS[g].cost) continue;
+    const need = d.uses[g] * d.rate;
+    let have = goodSupply(s, g);
+    for (const o of s.b) { const e = defOf(o); if (o !== b && o.open !== false && e.uses && e.uses[g]) have -= e.uses[g] * e.rate; }
+    out.push({ k: 'good', g, need: Math.round(need), have: Math.max(0, Math.round(have)) });
+  }
+  return out;
+}
+{
+  const _me = monthEnd;
+  monthEnd = function (state) { const r = _me.apply(this, arguments); try { slpMonth(state); } catch (e) { /* nothing is said */ } return r; };
+  // (for the forecast, ui/desk_run.js's worker: some of the sleepers open again; played as many months as a rent is)
+  const _da = deskApply;
+  deskApply = function (state, change) {
+    if (!change.wake) return _da.apply(this, arguments);
+    for (const id of change.wake) { const b = bById(state, id); if (b) b.open = true; }
+    jobsAssign(state); state.ver++;
+  };
+}
+
 // ---- src/render/icons.js
 // Icons: SVG path data on a 24 x 24 grid, used both by the DOM (inline SVG) and the canvas (Path2D).
 
@@ -53222,7 +53315,7 @@ const ISO = (() => {
   }
 
   // ---------- bubbles, labels, floaters (screen-sized sprites) ----------
-  const ICON_COL = { bread: '#b8732e', fish: '#3f74a8', market: '#df684c', chapel: '#7a5a1a', barrel: '#8a4a22', school: '#3f74a8', clinic: '#c0392b', road: '#a37b4c', worker: '#3a2a1f', full: '#b8732e', cane: '#5d9640', leaf: '#8a7a2c', tree: '#3f7c45' };
+  const ICON_COL = { slpshut: '#b5402c', bread: '#b8732e', fish: '#3f74a8', market: '#df684c', chapel: '#7a5a1a', barrel: '#8a4a22', school: '#3f74a8', clinic: '#c0392b', road: '#a37b4c', worker: '#3a2a1f', full: '#b8732e', cane: '#5d9640', leaf: '#8a7a2c', tree: '#3f7c45' };
   function rrPath(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.lineTo(x + w - r, y); c.quadraticCurveTo(x + w, y, x + w, y + r); c.lineTo(x + w, y + h - r); c.quadraticCurveTo(x + w, y + h, x + w - r, y + h); c.lineTo(x + r, y + h); c.quadraticCurveTo(x, y + h, x, y + h - r); c.lineTo(x, y + r); c.quadraticCurveTo(x, y, x + r, y); c.closePath(); }
   // Labels, bubbles and floaters are cached by their text: a long evening makes thousands of different ones (every
   // road price, every payday amount), so the cache keeps the least recently drawn out beyond UI_CAP device px.
@@ -58212,6 +58305,8 @@ const ISO = (() => {
       for (const ob of R.order) {
         if (R.bubbles.length >= CALM_BUBBLES) break;
         if (ob.k !== 'b' || !onScreen(R, ob.X0, ob.Y0, ob.X1, ob.Y1) || ob.b.type === 'casita') continue;
+        // (what sleeps has its own sign: slpOverlay)
+        if (typeof slpKind === 'function' && slpKind(s, ob.b)) continue;
         const b = ob.b, W = calmWorksBubble(s, b);
         // (a field that waits for its works: the works carries the bubble; the field's card says it)
         if (!W || W.waits) continue;
@@ -60509,6 +60604,27 @@ const ISO = (() => {
     }
   }
   { const _co = comOverlay; comOverlay = function (R, s, ui, t) { const r = _co.apply(this, arguments); try { bmOverlay(R, s, ui, t); } catch (e) { /* no plans drawn */ } return r; }; }
+  // What sleeps (ui/asleep_ui.js aslMarks): one sign a building, one for several of a kind whose signs would touch
+  function slpOverlay(R) {
+    R.aslHits = [];
+    const G = [], sc = clamp(R.hw / 34, 0.85, 1.1);
+    // (ringed as one of its kind, it has its word under the ring: kndOverlay)
+    const K = typeof kndNow === 'function' ? kndNow(R.slpS) : null, ring = new Set(K ? K.list.map((b) => b.id) : []);
+    for (const o of typeof aslMarks === 'function' ? aslMarks() : []) {
+      if (ring.has(o.b.id)) continue;
+      const b = o.b, p = P(fgX(b) + b.w / 2, fgY(b) + b.h / 2, bubbleZ(b));
+      if (p[0] < -40 || p[0] > R.w + 40 || p[1] < -20 || p[1] > R.h + 60) continue;
+      const g = G.find((q) => q.k === o.k && Math.abs(q.x - p[0]) < 84 * sc && Math.abs(q.y - p[1]) < 44 * sc);
+      if (g) { g.ids.push(b.id); g.x += (p[0] - g.x) / g.ids.length; g.y = Math.min(g.y, p[1]); } else G.push({ k: o.k, x: p[0], y: p[1], ids: [b.id] });
+    }
+    for (const g of G) {
+      const sp = bubbleSprite(R, ASL_ICON[g.k], g.k !== 'keep', aslText(g.k, g.ids.length), Math.round(sc * 8) / 8);
+      if (!uiDraw(R, sp, g.x, g.y - 4)) continue;
+      R.aslHits.push({ x: R.uiAt ? R.uiAt[0] : g.x, y: R.uiAt ? R.uiAt[1] : g.y - 4, w: sp.w, h: sp.h, ids: g.ids, k: g.k });
+    }
+    R.stats.asl = R.aslHits.length;
+  }
+  { const _co = comOverlay; comOverlay = function (R, s, ui, t) { const r = _co.apply(this, arguments); try { R.slpS = s; slpOverlay(R); } catch (e) { /* no signs */ } return r; }; }
   // All of one kind (ui/samekind_ui.js): a ring round each, its workers under its lowest corner (above the roof it would sit among the bubbles)
   function kndOverlay(R, s, t) {
     const K = typeof kndNow === 'function' ? kndNow(s) : null, D = [];
@@ -69748,10 +69864,11 @@ function snapFoot(type, sx, sy) {
 // The reach picture of a market, service or decoration standing (b) or planned (ghost {type, x, y}).
 function reachPicture(s, b) {
   const def = defOf(b);
-  if (!def || !(def.kind === 'market' || def.kind === 'service' || def.kind === 'deco') || def.gives === 'light') return null;
+  if (!def || !(def.kind === 'market' || def.kind === 'service' || def.kind === 'deco') || def.gives === 'light' || iwOn(def)) return null;
   // A13: a building's own lot (turned or not); a ghost's lot as the Turn button left it
   const ft = b.w ? { w: b.w, h: b.h } : typeof turnArmF === 'function' ? turnFoot(b.type, turnArmF(b.type)) : def;
-  const R = bReach(def), foot = { id: b.id, type: b.type, x: b.x, y: b.y, w: ft.w, h: ft.h };
+  // (a hospital is a clinic for the homes near it, by its own distance)
+  const R = def.gives === 'hospital' && !TUNE.islandWideOff ? VT_HOSP_REACH : bReach(def), foot = { id: b.id, type: b.type, x: b.x, y: b.y, w: ft.w, h: ft.h };
   const homes = [];
   for (const h of s.b) {
     if (h.type !== 'casita') continue;
@@ -101536,6 +101653,217 @@ function unsSeen(x, y) {
   };
 }
 
+// ---- src/ui/asleep_ui.js
+// What sleeps, on the screen (sim/asleep.js; 2 Jan 2027, `nova/asleep`): a sign over each shut building, over works nobody has worked in for a
+// year and over goods kept for nobody; signs of one kind that stand close are one sign with a number (render/iso.js slpOverlay).
+// (The card's own money line is of the last months it ran: hidden, "If opened" is the figure that counts.)
+// A tap opens the card: since when, what it needs, what it would bring, "Open again" first. The Money sheet lists them all. The advisor
+// reminds her once, when the reason it was shut for is past (a row on the goals panel for SLP.ask months).
+// What opening would bring is the island played on, on a copy in a worker (the desk's own forecast, the mean of its months).
+const ASL = { runs: {}, want: [], ws: null, job: '', dead: false, t: 0 };
+const ASL_WORD = { shut: 'Shut', hands: 'No workers', keep: 'Kept' };
+const ASL_ICON = { shut: 'slpshut', hands: 'worker', keep: 'full' };
+ICONS.slpshut = 'M7 10 V7.5 C7 4.4 9.2 2.2 12 2.2 C14.8 2.2 17 4.4 17 7.5 V10 H18.5 C19.3 10 20 10.7 20 11.5 V20 C20 20.8 19.3 21.5 18.5 21.5 H5.5 C4.7 21.5 4 20.8 4 20 V11.5 C4 10.7 4.7 10 5.5 10 Z M9.4 10 H14.6 V7.5 C14.6 5.8 13.5 4.6 12 4.6 C10.5 4.6 9.4 5.8 9.4 7.5 Z';
+function aslOn() { return slpOn() && !!APP.state && calmOn(); }
+
+// ---------- the signs ----------
+// What stands on the map: [{ k, b }]; none while something is in her hand or a layer is on. (asked every frame: counted once a tick)
+function aslMarks() {
+  const s = APP.state, ui = APP.ui;
+  if (!aslOn() || ui.tool !== 'look' || ui.move || ui.money || ui.folk || ui.layer || ui.beauty) return [];
+  const key = s.tick + '|' + s.ver + '|' + s.b.length + '|' + s.b.reduce((a, b) => a + (b.open === false ? b.id : 0), 0);
+  if (ASL.s !== s || ASL.key !== key) { ASL.s = s; ASL.key = key; ASL.list = slpList(s); }
+  return ASL.list;
+}
+function aslText(k, n) { return n > 1 ? (k === 'hands' ? n + ' without workers' : n + ' ' + ASL_WORD[k].toLowerCase()) : ASL_WORD[k]; }
+function aslName(b) { return defOf(b).name; }
+function aslGo(b) { toolSet('look'); cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2, null, b.id); cardOpen(b.id); }
+
+// ---------- what opening would bring ----------
+// ids: the buildings; answers { money } (a month, rounded), { wait: 1 } or null (it cannot be counted here).
+function aslRun(s, ids) {
+  ids = ids.slice().sort((a, b) => a - b);
+  const key = s.month + '|' + ids.join();
+  if (ASL.st !== s) { ASL.st = s; ASL.runs = {}; ASL.want = []; aslStop(); }
+  if (ASL.runs[key]) return ASL.runs[key];
+  if (ASL.dead) return null;
+  // (the answer stands for half a year: a card left open does not count all the time)
+  const was = Object.keys(ASL.runs).filter((k) => k.split('|')[1] === ids.join()).pop();
+  if (was && s.month - +was.split('|')[0] < 6) return ASL.runs[was];
+  if (ASL.job !== key) {
+    ASL.want = [{ key, ids }];
+    setTimeout(aslNext, 0);
+  }
+  return was ? ASL.runs[was] : { wait: 1 };
+}
+function aslStop() { if (ASL.ws) ASL.ws.terminate(); ASL.ws = null; ASL.job = ''; clearTimeout(ASL.t); }
+function aslNext() {
+  const q = ASL.want[0], s = APP.state;
+  if (!q || ASL.job || !s) return;
+  ASL.want = [];
+  try {
+    const src = deskRunSource();
+    if (!src) throw new Error('no source');
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' })), got = {};
+    ASL.ws = new Worker(url); ASL.job = q.key;
+    ASL.ws.onmessage = (e) => {
+      if (e.data.err) { ASL.dead = true; aslStop(); aslShow(); return; }
+      got[e.data.id] = e.data.run;
+      if (!got.base || !got.wake) return;
+      const v = (r) => (r.avg !== undefined ? r.avg : r.result);
+      ASL.runs[q.key] = { money: Math.round((v(got.wake) - v(got.base)) / 10) * 10 };
+      aslStop(); aslShow();
+      if (ASL.want.length) aslNext();
+    };
+    ASL.ws.onerror = () => { ASL.dead = true; aslStop(); aslShow(); };
+    const m = { gen: 1, save: JSON.stringify(saveGame(s)), tune: deskRunTune() };
+    ASL.ws.postMessage(Object.assign({ id: 'base', change: null }, m));
+    ASL.ws.postMessage({ gen: 1, id: 'wake', change: { wake: q.ids } });
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    ASL.t = setTimeout(() => { ASL.dead = true; aslStop(); aslShow(); }, 90000);
+  } catch (e) { ASL.dead = true; aslStop(); }
+}
+function aslMoney(r) { return !r ? '' : r.wait ? 'counting…' : r.money > 0 ? '+' + money$(r.money) + ' a month' : r.money < 0 ? '−' + money$(-r.money) + ' a month' : 'nothing more now'; }
+// The answer into what is open (the card redraws itself).
+function aslShow() {
+  if (!APP.state) return;
+  CALMC.html = '';
+  const e = document.querySelector('#sheet .aslsum');
+  if (e) e.textContent = aslMoney(aslRun(APP.state, e.dataset.ids.split(',').map(Number)));
+}
+
+// ---------- the card ----------
+function aslLine(s, b, k) {
+  const m = slpSince(s, b), at = m >= 0 ? ' since ' + dateLabel(m) : '';
+  return k === 'shut' ? 'Shut' + at : k === 'hands' ? 'Nobody works here' + at : GOODS[defOf(b).makes].name + ' is kept, and nobody here uses it';
+}
+function aslNeedRow(q) {
+  const ok = q.have >= q.need;
+  return '<div class="' + (ok ? 'ok' : 'no') + '"><span>' + esc(q.k === 'hands' ? 'Workers' : GOODS[q.g].name) + '</span><b>' + esc('needs ' + q.need + ' · ' + q.have + (q.k === 'hands' ? ' free' : ' to spare')) + '</b></div>';
+}
+function aslCard(s, b, k) {
+  let h = '<div class="asl' + (k === 'shut' ? ' shut' : '') + '"><p>' + esc(aslLine(s, b, k)) + '</p>';
+  if (k === 'shut') {
+    h += slpNeeds(s, b).map(aslNeedRow).join('');
+    const r = defOf(b).kind === 'producer' ? aslRun(s, [b.id]) : null;
+    if (r) h += '<div class="' + (r.wait || !r.money ? '' : r.money > 0 ? 'ok' : 'no') + '"><span>If opened</span><b>' + esc(aslMoney(r)) + '</b></div>';
+  }
+  return h + '</div>';
+}
+{
+  const _h = calmCardHtml;
+  calmCardHtml = function () {
+    const h = _h.apply(this, arguments), s = APP.state, b = APP.ui.sel && s && bById(s, APP.ui.sel), k = b && aslOn() ? slpKind(s, b) : '';
+    if (!k || typeof h !== 'string') return h;
+    try {
+      const t = document.createElement('template'), C = t.content;
+      t.innerHTML = h;
+      const cb = C.querySelector('.cb');
+      if (!cb) return h;
+      const cl = C.querySelector('.cl'); if (cl) cl.remove();
+      if (k === 'shut') {
+        // (what it made and was paid before it was shut says nothing now)
+        for (const q of C.querySelectorAll('.sks, .cn .blc[data-bal="good"]')) q.remove();
+        const op = cb.querySelector('[data-src="#cardOpen"]');
+        for (const q of cb.querySelectorAll('.up')) q.classList.remove('up');
+        if (op) { op.textContent = 'Open again'; op.className = 'up aslgo'; cb.prepend(op); }
+      }
+      (C.querySelector('.cn') || cb).insertAdjacentHTML('beforebegin', aslCard(s, b, k));
+      return t.innerHTML;
+    } catch (e) { return h; }
+  };
+}
+
+// ---------- the Money sheet ----------
+function aslRows(s) {
+  const L = slpList(s), G = new Map();
+  for (const o of L) { const key = o.k + '|' + (o.k === 'keep' ? defOf(o.b).makes : aslName(o.b)); if (!G.has(key)) G.set(key, { k: o.k, L: [] }); G.get(key).L.push(o.b); }
+  return [...G.values()].sort((a, b) => (a.k === 'shut' ? 0 : 1) - (b.k === 'shut' ? 0 : 1) || b.L.length - a.L.length);
+}
+function aslRowText(g) {
+  const b = g.L[0], n = g.L.length, who = n > 1 ? n + ' ' + kndPlural(aslName(b)) : aslName(b);
+  return g.k === 'keep' ? GOODS[defOf(b).makes].name + ' is kept, and nobody uses it' : who + (g.k === 'shut' ? (n > 1 ? ' are shut' : ' is shut') : n > 1 ? ' have no workers' : ' has no workers');
+}
+function aslSheet(s) {
+  const R = aslRows(s);
+  if (!R.length) return '';
+  const ids = R.filter((g) => g.k === 'shut').flatMap((g) => g.L).filter((b) => defOf(b).kind === 'producer').map((b) => b.id);
+  let h = '<div class="aslm"><h5>Standing idle</h5>' + R.slice(0, 5).map((g) => '<div><span>' + esc(aslRowText(g)) + '</span><button data-slp="' + g.L[0].id + '">Show</button></div>').join('');
+  if (R.length > 5) h += '<div><span>' + esc('and ' + (R.length - 5) + ' more kinds') + '</span></div>';
+  const r = ids.length ? aslRun(s, ids) : null;
+  if (r) h += '<div class="sum"><span>' + (ids.length > 1 ? 'If you open them all' : 'If you open it') + '</span><b class="aslsum" data-ids="' + ids.join() + '">' + esc(aslMoney(r)) + '</b></div>';
+  return h + '</div>';
+}
+{
+  const _mo = moneyOpen;
+  moneyOpen = function () {
+    const r = _mo.apply(this, arguments), sh = $('sheet');
+    try {
+      const at = aslOn() && $('calmMoneyMore') && (sh.querySelector('.gstop') || sh.querySelector('.mwv')), h = at ? aslSheet(APP.state) : '';
+      if (h) at.insertAdjacentHTML('afterend', h);
+    } catch (e) { /* the sheet as it was */ }
+    return r;
+  };
+  document.addEventListener('click', (e) => {
+    const q = e.target.closest && e.target.closest('[data-slp]'), b = q && APP.state && bById(APP.state, +q.dataset.slp);
+    if (b) { sheetClose(); aslGo(b); }
+  });
+
+  // (the panel's own offer to open them says the same figure once it is counted)
+  const _tr = thReopen;
+  thReopen = function (s) {
+    const r = _tr.apply(this, arguments), q = r && s === APP.state && ASL.st === s && ASL.runs[s.month + '|' + r.ids.slice().sort((a, b) => a - b).join()];
+    return q && q.money > 0 ? Object.assign({}, r, { gain: q.money }) : r;
+  };
+
+  // ---------- the advisor, once ----------
+  const _cr = calmRows;
+  calmRows = function (s) {
+    const G = _cr.apply(this, arguments), A = G && G.rows && aslOn() ? slpAsk(s) : null;
+    // (the money row may offer to open it already: sim/thrift.js thReopen)
+    if (A && !G.rows.some((r) => r.fix && r.fix.key === 'th:open')) G.rows.unshift({ k: 'asleep', icon: 'slpshut', name: aslName(A.b), n: 'shut', of: '', frac: 0, ok: false, nobar: true, keep: !!G.next, line: A.why === 'debt' ? 'The debt is paid. It could open again' : 'People look for work. It could open again', fix: { key: 'slpgo:' + A.b.id, label: 'Show it', sub: '', poor: false, cost: 0 } });
+    return G;
+  };
+  const _fx = calmFix;
+  calmFix = function (key) {
+    const k = String(key || '');
+    if (!k.startsWith('slpgo:')) return _fx.apply(this, arguments);
+    const b = bById(APP.state, +k.slice(6));
+    if (!b) return;
+    aslGo(b);
+    if (window.innerWidth <= 900) calmGoalsSet(false);
+  };
+
+  // ---------- a tap on a sign ----------
+  const _ta = tapAt;
+  tapAt = function (sx, sy) {
+    if (aslOn() && APP.ui.tool === 'look') {
+      const H = (APP.R && APP.R.aslHits) || [], q = H.find((o) => Math.abs(sx - o.x) < Math.max(22, o.w / 2 + 4) && sy > o.y - o.h - 6 && sy < o.y + 6);
+      if (q) {
+        const L = q.ids.map((id) => bById(APP.state, id)).filter(Boolean);
+        calmItemsClose();
+        // (several under one sign: nearer, until each has its own)
+        if (L.length > 1 && APP.view.z < 60) { cameraFlyTo(L.reduce((a, b) => a + b.x + b.w / 2, 0) / L.length, L.reduce((a, b) => a + b.y + b.h / 2, 0) / L.length, Math.min(64, APP.view.z * 2)); return; }
+        if (L.length) { aslGo(L[0]); return; }
+      }
+    }
+    return _ta.apply(this, arguments);
+  };
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    if ($('aslCss')) return r;
+    const st = document.createElement('style');
+    st.id = 'aslCss';
+    st.textContent = `.asl.shut ~ .cn [data-bal=money] { display: none; } .asl { margin: 8px 0 10px; font-size: 14.5px; } .asl p { margin: 0 0 4px; font-weight: 700; } .asl > div { display: flex; justify-content: space-between; gap: 10px; min-height: 30px; align-items: center; border-top: 1px solid rgba(58, 42, 31, .14); }
+.asl b { font-variant-numeric: tabular-nums; text-align: right; } .asl .ok b { color: var(--green); }
+#sheet .aslm { margin: 14px 0 4px; } #sheet .aslm h5 { margin: 0 0 4px; font-size: 15px; } #sheet .aslm > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; border-top: 1px solid rgba(58, 42, 31, .14); font-size: 15px; }
+#sheet .aslm button { min-height: 40px; padding: 0 16px; border-radius: 12px; background: var(--paper2); font-weight: 800; box-shadow: inset 0 0 0 1.5px rgba(58, 42, 31, .4); } #sheet .aslm .sum { font-weight: 800; border-top: 2px solid rgba(58, 42, 31, .35); }`;
+    document.head.appendChild(st);
+    return r;
+  };
+}
+
 // ---- src/ui/plain_over.js
 // Plain words everywhere else (1 Jan 2027, `nova/whylead2`): sheets, the goals panel, notices, visitors, lists. The cards are plain_ui.js.
 // The same rule as on a card: one short sentence of everyday words, no brackets, no rule told unless she must decide.
@@ -106046,7 +106374,7 @@ function dmKick() { if (!DM.raf && typeof requestAnimationFrame === 'function') 
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.27';
+const GAME_V = '64.28';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
@@ -107120,6 +107448,43 @@ function nrLay(b) {
     const here = (/ (Here [^.]*\.)$/.exec(r || '') || ['', ''])[1], k = homesReady(s).length, g = GOODS[n.g].name.toLowerCase();
     return (k === 1 ? '1 home needs' : k + ' homes need') + ' more ' + g + ' to get bigger.' + (n.up ? ' The ' + n.name.toLowerCase() + ' fills first.' : here ? ' ' + here : '');
   };
+}
+
+// ---- src/ui/islandwide_ui.js
+// What serves the whole island says so (2 Jan 2027). Tom, February 1967: "the power station and the water works must be able to extend their
+// areas." They have none: one that runs serves every home and works, over the strait too (projectOn, sim/levers.js). The dashed frame on the
+// map was the default distance of a service, which none of their rules reads. So: no frame (reachPicture, ui/space.js), one row on the card
+// with what it brings, and the shelf says that a second one adds nothing. Looks and words only. Off: TUNE.islandWideOff.
+if (TUNE.islandWideOff === undefined) TUNE.islandWideOff = false;
+const IW = { gives: ['water', 'power', 'university', 'atomlab', 'atomplant', 'build', 'launch'], one: ['waterworks', 'power', 'university'] };
+function iwOn(def) { return !TUNE.islandWideOff && !!def && !!def.island && IW.gives.includes(def.gives); }
+// What a running one brings, in a few words; '' for those whose card has its own line.
+function iwBrings(s, b) {
+  const g = defOf(b).gives, F = PROJECT_FX[g];
+  if (g === 'water') return '+' + F.happy + ' happiness, ' + F.boat + ' more settlers a month';
+  if (g === 'university') return '+' + F.happy + ' happiness, ' + Math.round(F.rent * 100) + ' % more rent';
+  if (g !== 'power') return '';
+  // (the month's exports hold the tenth already)
+  const ship = Math.round(whyShip(s) * F.output / (1 + F.output) / 10) * 10;
+  // (no brackets: the plain card, ui/plain_ui.js, drops what stands in them)
+  return '+' + F.happy + ' happiness, all works make ' + Math.round(F.output * 100) + ' % more' + (ship ? ', about ' + money$(ship) + ' a month from the ship' : '');
+}
+{
+  const _bc = calmBuildingCard;
+  calmBuildingCard = function (s, b) {
+    const m = _bc.apply(this, arguments);
+    if (!m || !b || m.line || b.wip || b.cs || !iwOn(defOf(b)) || !projectOn(s, defOf(b).gives)) return m;
+    const t = iwBrings(s, b);
+    if (t) { m.line = 'The whole island: ' + t; m.ok = true; m.plain = false; }
+    return m;
+  };
+  for (const t of IW.one) {
+    const n = WHYB.now[t], w = WHYB.wait[t];
+    whyBuild(t, {
+      wait: (s, F) => (!TUNE.islandWideOff && countType(s, t) ? 'one is enough' : w ? w(s, F) : ''),
+      now: (s, F) => (!TUNE.islandWideOff && countType(s, t) ? 'One serves the whole island. A second adds nothing.' : n ? n(s, F) : ''),
+    });
+  }
 }
 
 // ---- pad/pad.js
