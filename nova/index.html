@@ -107110,7 +107110,7 @@ function dmKick() { if (!DM.raf && typeof requestAnimationFrame === 'function') 
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.31';
+const GAME_V = '64.32';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
@@ -107954,6 +107954,45 @@ const EARLY_SAY = { storm: 'Families from Puerto Rico, after the great storm', c
   const _tp = yrTap;
   yrTap = function (e) { if (e.target.closest && e.target.closest('#yrBq')) { sheetClose(); if (APP.state.bq) bqOpen(); else if (bqCan(APP.state)) bquAsk(); return; } return _tp.apply(this, arguments); };
 }
+
+// ---- src/ui/detect_ui.js
+// Night Cases on the island (2 Jan 2027; docs/DETECTIVE.md). Tomáš, 1 Jan (from Slovak): "an RPG, to reach people with other tastes;
+// it need not have any great effect on the island, like the rally". A page of its own (detective/), which reads the saved island and
+// never writes it. This file is the whole join: the way in (somebody knocks after dark; a door in the Story) and the way back: the first
+// case of an island year she has solved makes the town a little happier for twelve months. No money, nobody dies, nobody leaves.
+// State: state.yv.cs = the year a case was last told. TUNE.detectiveOff: nothing of this.
+TUNE.detectiveOff = false;
+const DET = { key: 'isla-detective-told-v1', mood: 3, homes: 12 };
+function detOpen() { yrLeave(); try { gameSave(); } catch (e) { /* a full storage: the page takes the last save */ } window.location.href = 'detective/index.html'; }
+// (a case needs a dozen homes round it: with fewer there is nobody to suspect)
+function detCan(s) { return !TUNE.detectiveOff && !TUNE.livesOff && !!s && s.b.filter((b) => b.type === 'casita' && !b.wip).length >= DET.homes; }
+// r: { v: 1, seed, y, title, who, pid, seals } as the page left it -> the mood of the year, or null (another island, another year, told already)
+function detTake(s, r) {
+  if (!yrOn() || TUNE.detectiveOff || !s || !r || typeof r !== 'object' || r.v !== 1 || r.seed !== (s.seed | 0) || !(r.seals >= 1)) return null;
+  const y = yearOf(s), v = yrState(s), old = yrMood(s); if (!(r.y <= y && r.y >= y - 1) || v.cs >= y) return null;
+  v.cs = y; const w = { id: 'nightcase', v: DET.mood, place: 0, of: 0, by: 'you', m: s.month };
+  if (old && old.v >= w.v) return { kept: old, w };
+  v.mood = w; s.happy = happyCalc(s).value; return { w };
+}
+{
+  YR_NAME.nightcase = 'A case solved';
+  YR_PIC.nightcase = '<rect width="320" height="140" fill="#1c2f52"/><circle cx="258" cy="30" r="13" fill="#f6ecd2"/><path d="M0 62 L34 40 L68 62 V140 H0 Z M78 74 L120 44 L162 74 V140 H78 Z M176 58 L214 32 L252 58 V140 H176 Z M262 76 L292 54 L320 76 V140 H262 Z" fill="#14203a"/><path d="M18 74 h14 v16 h-14 Z M134 86 h13 v16 h-13 Z M198 70 h14 v16 h-14 Z" fill="#ffd98a"/><path d="M0 118 H320 V140 H0 Z" fill="#3a4a58"/><circle cx="126" cy="100" r="34" fill="#ffd98a" opacity=".28"/><g stroke="#3a2a1f" stroke-width="2" stroke-linejoin="round"><path d="M92 124 L98 82 Q104 72 112 82 L120 124 Z" fill="#a5623c"/><circle cx="106" cy="68" r="9" fill="#c98b5a"/><path d="M90 64 H122 M97 63 Q98 52 106 53 Q115 52 115 63 Z" fill="#6b5a48" stroke-width="3"/><path d="M114 88 L126 96" fill="none" stroke-width="4"/><path d="M121 97 h10 v13 h-10 Z" fill="#fff3c4"/></g><path d="M196 124 q3 -7 9 -4 M216 120 q3 -7 9 -4 M236 124 q3 -7 9 -4" fill="none" stroke="#ffd98a" stroke-width="3" stroke-linecap="round"/>';
+  // somebody asks for her once the town has neighbours enough; she has been there: nobody asks again, the door stays in the Story
+  const at = YR_ASK.findIndex((q) => q.id === 'airfield');
+  YR_ASK.splice(at + 1, 0, { id: 'nightcase', arc: 3, title: 'A knock after dark', act: 'Take a lantern', if: (s) => detCan(s) && !(s.yv && s.yv.cs) && !detBeen(s), open: () => detOpen(), say: () => 'Something is gone, and everybody has a story. Who tells the truth?' });
+  const _dr = yrDoors;
+  yrDoors = function (s) { const L = _dr.apply(this, arguments); if (detCan(s)) L.push(['nightcase', 'Night cases', () => detOpen()]); return L; };
+  const _rs = yrResult;
+  yrResult = function () {
+    const r = _rs.apply(this, arguments), s = APP.state; if (TUNE.detectiveOff || !yrOn() || !s || APP.titleOn || YRU.open) return r;
+    let q = null; try { q = JSON.parse(storeGet(DET.key) || 'null'); } catch (e) { q = null; } if (!q || q.seed !== (s.seed | 0)) return r;
+    storeDel(DET.key); const t = detTake(s, q); if (!t) return r; gameSave(); CALM.rowsK = '';
+    yrSheet('<div class="yr-hero">' + yrPic(s, 'nightcase') + '</div><div class="yr-k">' + yearOf(s) + '</div><h2>' + esc(String(q.title || 'Case closed').slice(0, 60)) + '</h2><p class="yr-p">' + esc(String(q.who || 'The one who did it').slice(0, 60)) + ' did it. You found out.</p><p class="yr-s">' + iconSvg('smile') + (t.kept ? 'The town still talks of ' + esc((YR_NAME[t.kept.id] || 'the day').replace(/^The|^A /, (m) => m.toLowerCase())) : '+' + t.w.v + ' happiness for a year') + '</p><div class="yr-two">' + yrBtn('yrX', 'Back to the town', '') + yrBtn('yrSt', 'The island’s story', '', 'soft') + '</div>', 'done');
+    return r;
+  };
+}
+// has she ever taken a lantern on this island? (the page's own memory)
+function detBeen(s) { try { const o = JSON.parse(storeGet('isla-detective-v1') || 'null'); return !!(o && o.isl && o.isl[s.seed | 0] && o.isl[s.seed | 0].me); } catch (e) { return false; } }
 
 // ---- src/ui/fell_ui.js
 // Her hand fells what it builds on (sim/fell.js): the lit lots, the ghost, the tap, a painted row and Move see a wood as
