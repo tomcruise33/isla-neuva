@@ -47575,6 +47575,39 @@ function xfRow(s, r) {
   };
 }
 
+// ---- src/sim/happylog.js
+// What happiness lost (2 Jan 2027). Tom's island fell from 78 % to 62 % and the card listed only what was there: the line for food had gone to
+// nothing (about a fifth of the homes had none) and a line of nothing is not drawn. The island now remembers, for each good part of happiness, its
+// best of the last five years and the month it still stood there, so the card can say what went and when (ui/folk_ui.js folkGaps).
+// Read only by the card: no rule looks at it. State: s.hpl = { key: [points, month] }. Off: TUNE.happyLogOff.
+if (TUNE.happyLogOff === undefined) TUNE.happyLogOff = false;
+const HPL = { keep: 60, least: 2 };
+// One name for a part whose words change with the month; '' for what passes by itself (a feast day, a thank-you) or is no good part.
+function hplKey(s, label) {
+  if (/^(Every home has food|Most homes have food|Homes without food)/.test(label)) return 'food';
+  if (/^(Thanks|The census|The island’s skyline|The year's day)/.test(label) || Object.values(YR_NAME).includes(label) || ((s.com && s.com.joy) || []).some((j) => j.label === label)) return '';
+  return label.replace(/ \(.*$|: .*$/, '').replace(/[\d,]+/g, '#');
+}
+function hplNow(s, parts) {
+  const o = {};
+  for (const p of parts) { const k = hplKey(s, p.label); if (k) o[k] = (o[k] || 0) + p.v; }
+  return o;
+}
+function hplKeep(s) {
+  const now = hplNow(s, happyCalc(s).parts), L = s.hpl || (s.hpl = {});
+  for (const k in now) if (now[k] > 0 && (!L[k] || now[k] >= L[k][0])) L[k] = [now[k], s.month];
+  for (const k in L) if (s.month - L[k][1] > HPL.keep) { if (now[k] > 0) L[k] = [now[k], s.month]; else delete L[k]; }
+}
+// What was lost since: [{ k, was, now, lost, m }], the biggest first.
+function hplLost(s) {
+  const now = hplNow(s, happyCalc(s).parts), L = s.hpl || {};
+  return Object.keys(L).map((k) => ({ k, was: L[k][0], now: Math.max(0, now[k] || 0), m: L[k][1] })).map((o) => Object.assign(o, { lost: o.was - o.now })).filter((o) => o.lost >= HPL.least).sort((a, b) => b.lost - a.lost);
+}
+{
+  const _pm = peopleMonth;
+  peopleMonth = function (s) { const r = _pm.apply(this, arguments); if (!TUNE.happyLogOff && popCount(s)) hplKeep(s); return r; };
+}
+
 // ---- src/sim/homeloan.js
 // Homes on the bank's money (1 Jan 2027, night; tom's island, May 1943: minus $67,835, 880 people, 288 jobs free, every home full,
 // tents by the pier). Below zero nothing can be built, so no home; without homes nobody comes; without hands the works stand
@@ -101756,7 +101789,7 @@ function folkFix(s) {
 function welMarks(s) {
   if (!welOn() || !popCount(s)) return '';
   const w = folkWork(s), m = (ok, t) => '<span class="' + (ok ? 'y' : 'n') + '">' + (ok ? '✓ ' : '✗ ') + t + '</span>';
-  return '<div class="wlm" aria-label="What brings people">' + m(!w.wait && w.beds > 0, 'a home') + m(w.open > 0 || w.share <= FOLK.seen, 'work') + m(s.happy >= WEL.happy, 'happy ' + WEL.happy + ' %') + '</div>';
+  return '<div class="wlm" aria-label="What brings people">' + m(!w.wait && w.beds > 0, 'a home') + m(w.open > 0 || w.share <= FOLK.seen, 'work') + m(s.happy >= WEL.happy, WEL.happy + ' % happy: more come') + '</div>';
 }
 // What comes of too many without work, and public works; else the paid passage. One of the two, never both.
 function welHtml(s) {
@@ -101831,17 +101864,63 @@ function folkPopHtml(s) {
   h += '<details class="fkd1"' + (open ? ' open' : '') + '><summary>Who works, who came</summary>' + d + '</details>';
   return h;
 }
+// What happiness lacks: food, services, a church, fish beside fruit, and what the island had and lost (sim/happylog.js), each with the button that
+// mends it: [{ k, t, up, since, fix }], the biggest first, three at most.
+function folkGaps(s) {
+  const H = homesOccupied(s), out = [], now = hplNow(s, happyCalc(s).parts), whys = calmHappyWhys(s);
+  if (!H.length || c4Grace(s)) return out;
+  const fed = H.filter((h) => !(h.miss || []).includes('food')).length, n = (v) => plural(v, 'home', 'homes');
+  if (fed < H.length) {
+    let fix = null;
+    const noMk = H.filter((h) => (h.miss || []).includes('market'));
+    try { const r = calmRows(s).rows.find((o) => o.k === 'food' && !o.ok && o.fix); fix = r && (!noMk.length || /market|^sel/.test(r.fix.key)) ? r.fix : null; } catch (e) { fix = null; }
+    if (!fix) { const c = noMk.length ? { tool: 'market', at: homesAt(noMk) } : needCause(s, 'food'); fix = c && c.tool ? calmToolFix(c.tool, c.at, calmFixLabel(c.tool, 'food')) : null; }
+    out.push({ k: 'food', t: n(H.length - fed) + ' without food' + (noMk.length * 2 > H.length - fed && fix && /^tool:market/.test(fix.key) ? ', no market near' : ''), up: c4FoodPart(1) - (now.food || 0), fix });
+  }
+  for (const w of whys) {
+    if (/without a church/.test(w.why)) out.push({ k: 'A church nearby', t: w.why, up: Math.round(-w.v), fix: w.fix });
+    // (homes without a market have neither food nor what their level needs: one line, one button)
+    else if (/ lacks? .*market/.test(w.why) && out[0] && /no market near$/.test(out[0].t)) out[0].up += 10 - (now['Homes have what their level needs'] || 0);
+    else if (/ lacks? /.test(w.why)) out.push({ k: 'Homes have what their level needs', t: w.why.replace(/ [−+]\d+$/, ''), up: 10 - (now['Homes have what their level needs'] || 0), fix: w.fix });
+  }
+  const fv = varLacks(s);
+  if (fv) out.push({ k: 'Fish and fruit at the market', t: fv === 'fishing' ? 'Too little fish at the markets' : 'No fruit at the markets', up: VAR.happy - varHappy(s), fix: calmToolFix(fv, null) });
+  for (const o of hplLost(s)) {
+    const g = out.find((q) => q.k === o.k);
+    if (g) g.since = o.m; else out.push({ k: o.k, t: o.k.replace(/ ?#/g, '') + (o.now ? ': less than before' : ': gone'), up: o.lost, since: o.m, fix: null });
+  }
+  return out.filter((o) => o.up >= 1).sort((a, b) => b.up - a.up).slice(0, 3);
+}
+// Where a part that takes happiness away is changed.
+function folkHurt(s, label) {
+  if (/^(Rent|Wages)/.test(label)) return { key: 'desk', label: 'Change' };
+  if (label === hrHappyText(s)) {
+    const kind = label === 'Long working days' ? (b) => hrOf(b) === 'long' : label === 'Night shifts' ? (b) => hrNight(b) : (b) => hrOf(b) === 'short';
+    const b = s.b.filter((o) => defOf(o).jobs && kind(o)).sort((a, c) => (c.workers || 0) - (a.workers || 0) || a.id - c.id)[0];
+    return b ? { key: 'sel:' + b.id, label: 'Show' } : null;
+  }
+  return null;
+}
 // The happiness card: every line that made the number in the top bar, so that 50 and the lines give it exactly; from the
 // sixth on they share one line. (It showed the three largest: they added up to 31 beside "23 %".)
 function folkHappyHtml(s) {
   const q = folkHappy(s), all = q.parts.slice().sort((a, b) => Math.abs(b.v) - Math.abs(a.v)), top = all.slice(0, all.length > 6 ? 5 : 6);
   const since = q.kept ? 0 : q.rest, rest = (q.kept ? q.rest : 0) + all.slice(top.length).reduce((a, p) => a + p.v, 0), g = folkGentle(s);
-  const row = (l, v) => '<div class="line"><span>' + esc(l) + '</span><span class="' + (v < 0 ? 'neg' : v ? 'pos' : '') + '">' + (v < 0 ? '−' : v ? '+' : '') + Math.abs(v) + '</span></div>';
+  const go = (f) => (f ? '<button class="fkch" data-key="' + esc(f.key) + '">' + esc(f.label) + '</button>' : '');
+  const row = (l, v) => '<div class="line"><span>' + esc(l) + (v < 0 ? go(folkHurt(s, l)) : '') + '</span><span class="' + (v < 0 ? 'neg' : v ? 'pos' : '') + '">' + (v < 0 ? '−' : v ? '+' : '') + Math.abs(v) + '</span></div>';
   let h = '<b>Happiness ' + q.value + '%</b>' + row('Every island starts from', 50).replace('>+50', '>50') + top.map((p) => row(p.label, p.v)).join('') + (rest ? row('Everything else', rest) : '') + (since ? row('Changed since the last month\'s end', since) : '');
+  // (what is missing, and the button for the biggest that has one)
+  let G = [];
+  try { G = TUNE.happyLogOff ? [] : folkGaps(s); } catch (e) { G = []; }
+  if (G.length) {
+    const first = G.find((o) => o.fix && !o.fix.poor) || G.find((o) => o.fix);
+    h += '<div class="fkm fkgap"><b>Missing</b>' + G.map((o) => '<div class="line"><span>' + esc(o.t) + (o.since !== undefined ? '<small>fewer points since ' + esc(dateLabel(o.since)) + '</small>' : '') + (o !== first ? go(o.fix) : '') + '</span><span>+' + o.up + '</span></div>').join('') +
+      (first ? '<button class="fkgo' + (first.fix.poor ? ' poor' : '') + '" data-key="' + esc(first.fix.key) + '">' + esc(first.fix.label) + (first.fix.sub ? '<small>' + esc(first.fix.sub) + '</small>' : '') + '</button>' : '') + '</div>';
+  }
   const say = [];
   if (popCount(s)) {
     if (!foodStood(s)) say.push('The first settlers come at any happiness, until a market and a food producer have stood a month. Then it takes ' + TUNE.happyArrive + ' %.');
-    else say.push(q.value >= TUNE.happyArrive ? 'Settlers come while it is ' + TUNE.happyArrive + ' % or more.' : 'Nobody new comes below ' + TUNE.happyArrive + ' %' + (q.value < TUNE.happyLeave ? ', and below ' + TUNE.happyLeave + ' % people leave.' : '.'));
+    else say.push(q.value >= TUNE.happyArrive ? 'Settlers come from ' + TUNE.happyArrive + ' %' + (welOn() && popCount(s) >= FOLK.from ? (q.value >= WEL.happy ? '. Above ' + WEL.happy + ' % half as many again come, as now.' : ', half as many again from ' + WEL.happy + ' %.') : '.') : 'Nobody new comes below ' + TUNE.happyArrive + ' %' + (q.value < TUNE.happyLeave ? ', and below ' + TUNE.happyLeave + ' % people leave.' : '.'));
     if (c4Grace(s)) say.push('A new island: missing food and work do not count yet.');
     else if (g && q.parts.some((p) => FOLK_GENTLE.test(p.label))) say.push('A young island: missing food and work count more each month, in full from ' + dateLabel(g.full) + '.');
     if (Math.abs(q.now - q.value) >= 3) say.push('As things stand now, the month ends at ' + q.now + ' %.');
@@ -101882,6 +101961,7 @@ function folkPop() {
     'body.calm #sPop { cursor: pointer; }',
     '#sPop .fkb { font-style: normal; font-size: 12px; font-weight: 700; margin-left: 6px; white-space: nowrap; }',
     '#sPop .fkb.neg { color: #b2412c; } #sPop .fkb.job, #sPop .fkb.all { color: #1f6f68; } #sPop .fkb.idle { color: #8a4b12; }',
+    '#pop .fkch { min-height: 32px; margin: 0 0 0 10px; padding: 2px 12px; border-radius: 10px; border: 1.5px solid var(--ink); background: var(--paper2); color: var(--ink); font: inherit; font-size: 13.5px; font-weight: 700; cursor: pointer; position: relative; } #pop .fkch::after { content: ""; position: absolute; inset: -5px 0; } #pop .fkgap small { margin-left: 0 !important; } #pop .fkgap .fkch { display: block; margin: 4px 0 2px; }',
     '#pop .fktwo { display: flex; flex-wrap: wrap; gap: 2px 18px; margin: 4px 0 2px; font-size: 15px; } #pop .fktwo b { font-size: 19px; }',
     '#pop .fkbar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: #dccfae; margin: 8px 0 6px; border: 1.5px solid var(--ink); }',
     '#pop .fkbar i.w, #pop .fkd.w { background: #2f7a45; } #pop .fkbar i.s, #pop .fkd.s { background: #c4553f; } #pop .fkd.r { background: #dccfae; } #pop .fkd.j { background: none; }',
@@ -101911,7 +101991,11 @@ function folkPop() {
     el.innerHTML = '<div class="fkp">' + folkHappyHtml(s) + '</div>';
     el.dataset.folk = 'h';
     el.classList.add('show');
-    el.onclick = () => el.classList.remove('show');
+    el.onclick = (e) => {
+      const b = e.target.closest && e.target.closest('.fkgo, .fkch');
+      el.classList.remove('show');
+      if (b && b.dataset.key) { uiGone(b); calmFix(b.dataset.key); }
+    };
     clearTimeout(APP.popTimer);
     APP.popTimer = setTimeout(() => el.classList.remove('show'), 20000);
   };
@@ -105578,7 +105662,7 @@ function mcGoes(s, b) {
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.24';
+const GAME_V = '64.25';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
