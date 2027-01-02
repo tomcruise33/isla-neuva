@@ -4367,6 +4367,7 @@ function previewRun(s) {
 // happiness are the two-month simulation's (the boats themselves are limited by free beds, so the rule says it better).
 function previewText(money, happy, came, left, boat) {
   const parts = [];
+  money = Math.round(money);
   if (money) parts.push((money > 0 ? '+' : '−') + '$' + Math.abs(money).toLocaleString('en-US') + ' a month');
   if (happy) parts.push('happiness ' + (happy > 0 ? '+' : '−') + Math.abs(happy));
   if (boat && boat.to !== boat.now) parts.push('boats up to ' + boat.to + ' settlers (now ' + boat.now + ')');
@@ -47355,6 +47356,28 @@ function hlOffer(s) {
   const dear = ready.filter((h) => upgradeCost(h.level) <= J.home && upgradeCost(h.level) > s.money).slice(0, want);
   return dear.length ? asUp(dear) : null;
 }
+// Why no step on credit is offered though homes are ready, jobs stand free and the treasury cannot pay (2 Jan 2027: tom's
+// card said "110 homes are ready to move up. Upgrade $2,350, needs $57,648 more" with no button and no reason):
+// { k: 'good' | 'market' | 'dear' | 'roomy' | 'owed', g, text } or null when a step is offered or the case is another.
+function hlLack(s) {
+  if (TUNE.homeLoanOff || TUNE.bankOff || !s || typeof folkWork !== 'function' || hlOffer(s)) return null;
+  const w = folkWork(s), all = homesReady(s);
+  if (!all.length || w.open < HL.free || w.seek > 0 || (!(s.waiting > 0) && freeBeds(s) > 0)) return null;
+  const least = Math.min(...all.map((h) => upgradeCost(h.level)));
+  if (s.money >= least) return null;
+  const J = hlJudge(s);
+  if (s.bank && (s.bank.left || 0) >= J.cap) return { k: 'owed', text: 'The bank is owed ' + money$(s.bank.left) + ' and lends no more until some is paid back' };
+  let F = null;
+  try { F = c4UpFeed(s, all.slice().sort((a, b) => upgradeCost(a.level) - upgradeCost(b.level) || a.id - b.id)); } catch (e) { F = null; }
+  if (F && !F.list.length) {
+    if (F.short) return { k: 'good', g: F.short, text: 'The next level eats more ' + (GOODS[F.short] ? GOODS[F.short].name.toLowerCase() : F.short) + ' than the island makes' };
+    return { k: 'market', g: '', text: 'Their markets cannot carry more: the homes would step down again' };
+  }
+  if (s.b.some((b) => b.type === 'casita' && b.build > 0)) return null;
+  if (w.open < HL.roomy) return { k: 'roomy', text: 'The bank pays a ' + money$(least) + ' step only while ' + HL.roomy + ' jobs stand free' };
+  if (least > J.home) return { k: 'dear', text: 'The bank pays up to ' + money$(J.home) + ' a home: what two more workers sell abroad in ' + HL.back / 12 + ' years' };
+  return null;
+}
 // Lots for homes, those nearest the homes that stand first (no two on one tile).
 function hlLots(s, n) {
   const homes = s.b.filter((b) => b.type === 'casita');
@@ -47407,6 +47430,74 @@ function hlLabel(o) { return (o.up ? 'Upgrade ' : 'Build ') + plural(o.n, 'home'
     if (o) return { k: 'homes', gain: 0, cost: 0, n: o.n, pay: o.cost, line: (o.wait ? 'Settlers wait for a roof' : 'Every home is full') + ' and ' + o.free + ' jobs stand free', label: hlLabel(o) };
     return _tn.apply(this, arguments);
   };
+}
+
+// ---- src/sim/grumble.js
+// Grumbling before the protest (2 Jan 2027, night). tom, July 1945, lowered wages in debt: "I set lower wages and they go on
+// strike automatically!!" The crowd stood at the residence at the first month's end after the choice ($8 of $9). Now the town
+// first grumbles: a warning with the way back, and the crowd comes only when it lasts. How long it bears it (grPatience):
+// 1 month when the family keeps less than half of what it needs, else 2, and 3 on a happy island (GR.happy %) with a small
+// shortfall (up to GR.small of the need). A month that adds up gives one month of patience back (no switching to and fro).
+// While it grumbles: no crowd, no protest's happiness, no strike's grievance; families still find the month short.
+// State: state.unrest.g (months of grumbling). A protest that stands in an old save goes on. Off: TUNE.grumbleOff.
+if (TUNE.grumbleOff === undefined) TUNE.grumbleOff = false;
+const GR = { happy: 75, small: 0.2 };
+
+function grPatience(state, L) {
+  L = L || livingOf(state);
+  if (L.ok) return 2;
+  if (L.keeps < L.need / 2) return 1;
+  return state.happy >= GR.happy && L.short <= Math.max(1, L.need * GR.small) ? 3 : 2;
+}
+// { g (months so far), of (months it bears), left } while the town grumbles and does not yet protest; else null
+function grNow(state) {
+  const u = state.unrest;
+  if (TUNE.grumbleOff || !u || !(u.g > 0) || u.n > 0) return null;
+  const L = livingOf(state), of = grPatience(state, L);
+  if (L.ok) return null;
+  return u.g < of + 1 ? { g: u.g, of, left: Math.max(1, of + 1 - u.g) } : null;
+}
+// Would this choice bring grumbling and then a protest: '' or the words for the choice ("They will protest")
+function grWarn(state, o) {
+  if (TUNE.grumbleOff) return '';
+  let L = null;
+  try { L = livingOf(state, o); } catch (e) { return ''; }
+  if (L.ok) return '';
+  return 'They will protest: keeps ' + money$(L.keeps) + ', needs ' + money$(L.need);
+}
+function grText(state) {
+  const q = grNow(state);
+  return q ? 'People grumble: ' + livingWhy(state) + '. ' + (q.left <= 1 ? 'Next month' : 'In ' + q.left + ' months') + ' they protest. The desk takes it back.' : '';
+}
+{
+  const _uc = unrestCauses;
+  let raw = false;
+  unrestCauses = function (state) {
+    const c = _uc.apply(this, arguments);
+    if (raw || TUNE.grumbleOff || !c.length) return c;
+    const u = state.unrest;
+    // (a crowd that stands, or a save from before: as it was)
+    if (!u || u.g === undefined || u.n > 0) return c;
+    // (only the family's short month waits; too many without work is the welcome's own slow rule)
+    if (c.includes('work')) return c;
+    return u.g > grPatience(state) ? c : [];
+  };
+  const _um = unrestMonth;
+  unrestMonth = function (state) {
+    if (TUNE.grumbleOff) return _um.apply(this, arguments);
+    const u = unrestOf(state);
+    let c = [];
+    raw = true;
+    try { c = _uc.call(this, state).filter((x) => x !== 'work'); } finally { raw = false; }
+    if (u.g === undefined) u.g = u.n > 0 ? 9 : 0;
+    const was = u.g;
+    u.g = c.length ? Math.min(9, u.g + 1) : Math.max(0, u.g - 1);
+    if (c.length && was === 0 && !u.n) simLog(state, grText(state) || 'People grumble: ' + livingWhy(state) + '.');
+    return _um.apply(this, arguments);
+  };
+  // no strike's grievance while the town only grumbles
+  const _sg = strikeGrievance;
+  strikeGrievance = function (state) { return grNow(state) ? false : _sg.apply(this, arguments); };
 }
 
 // ---- src/sim/gold.js
@@ -68270,7 +68361,8 @@ function deskOpen() {
       return '<button data-lever="' + lever + '" data-v="' + v + '" class="' + (on ? 'on' : '') + '"><b>' + v[0].toUpperCase() + v.slice(1) + '</b><span' + (on ? '>now' : ' data-pv="' + lever + ':' + v + '">' + esc(p.text)) + '</span></button>';
     }).join('') + '</div><p class="rule">' + esc(leverRule(lever)) + '</p>' + (fx ? '<p class="after' + (good ? ' good' : '') + '" id="after-' + lever + '">' + esc(fx) + '</p>' : '');
   };
-  const harbor = countType(s, 'harbor') > 0;
+  // (a steamship quay is a harbor too: with a quay alone the desk said "Exports start with a harbor" and had no switch)
+  const harbor = countHarbors(s) > 0;
   const goods = harbor ? EXPORTABLE.filter((g) => goodSeen(s, g)) : [];
   const exp = !harbor ? '<h4>The ship buys</h4><p class="sub">Exports start with a harbor (opens at ' + STAGES[BUILDINGS.harbor.stage].name + '): rum ' + money$(GOODS.rum.price) + ', fish ' + money$(GOODS.fish.price) + ' each.</p>' : goods.length ? '<h4>The ship buys</h4><p class="sub">Exported goods go to the harbor once the markets have what homes need. The ship buys up to ' + TUNE.shipBuys + ' of each good a month' + (BUILDINGS.quay.stage <= s.stage ? ' (the steamship ' + BUILDINGS.quay.buys + ', twice a month)' : '') + '.</p><div class="exp">' + goods.map((g) => {
     const p = pv['exp:' + g];
@@ -100316,6 +100408,75 @@ function ulDrop() {
   };
 }
 
+// ---- src/ui/shipkeep_ui.js
+// Ship or keep, where the good is made (2 Jan 2027, `nova/shipkeep`). Tom looked for it in Rent and wages and did not find it. One switch
+// for every good the ship takes: on the card of each mine, field and works that makes it, and on its row in "What pays to export".
+// The same choice as at the Governor's desk (state.exp, deskApply), no new rule, nothing new in the save. Off: TUNE.shipKeepOff.
+if (TUNE.shipKeepOff === undefined) TUNE.shipKeepOff = false;
+function shkOn(s, g) { return !TUNE.shipKeepOff && !!s && !!g && !!GOODS[g] && GOODS[g].price > 0 && EXPORTABLE.includes(g) && countHarbors(s) > 0; }
+function shkHtml(s, g, name) {
+  const on = !!s.exp[g], n = GOODS[g].name;
+  return '<div class="sks" role="group" aria-label="' + esc(n + ': ship it or keep it') + '">' + (name ? '<span>' + esc(n) + '</span>' : '') +
+    [[1, 'Ship'], [0, 'Keep']].map(([v, t]) => '<button data-sk="' + g + ':' + v + '" aria-pressed="' + (on === !!v) + '" class="' + (on === !!v ? 'on' : '') + '">' + t + '</button>').join('') + '</div>';
+}
+function shkSet(s, g, on) {
+  if (!!s.exp[g] === on) return;
+  deskApply(s, { exp: g, on });
+  s.ver++;
+  toastShow(on ? 'The ship now buys your ' + GOODS[g].name.toLowerCase() + '.' : 'Your ' + GOODS[g].name.toLowerCase() + ' now stays on the island.');
+}
+{
+  const _h = calmCardHtml;
+  calmCardHtml = function () {
+    const h = _h.apply(this, arguments), s = APP.state, b = APP.ui.sel && s && bById(s, APP.ui.sel);
+    if (!b || typeof h !== 'string' || defOf(b).kind !== 'producer' || b.wip || b.cs || !shkOn(s, defOf(b).makes)) return h;
+    try {
+      const t = document.createElement('template');
+      t.innerHTML = h;
+      const cn = t.content.querySelector('.cn'), at = t.content.querySelector('#balu') || cn;
+      if (!at) return h;
+      at.insertAdjacentHTML('afterend', shkHtml(s, defOf(b).makes, true));
+      return t.innerHTML;
+    } catch (e) { return h; }
+  };
+  const _xh = xpHtml;
+  xpHtml = function (s) {
+    const h = _xh.apply(this, arguments);
+    if (TUNE.shipKeepOff || !countHarbors(s)) return h;
+    const t = document.createElement('template'), R = exportPays(s).rows;
+    t.innerHTML = h;
+    [...t.content.querySelectorAll('.xpr')].forEach((e, i) => {
+      const r = R[i];
+      if (!r || !r.works || !shkOn(s, r.g)) return;
+      const old = e.querySelector('[data-xps]');
+      if (old) old.outerHTML = '<span></span>';
+      e.firstElementChild.insertAdjacentHTML('beforeend', shkHtml(s, r.g, false));
+    });
+    return t.innerHTML;
+  };
+  document.addEventListener('click', (e) => {
+    const q = e.target.closest && e.target.closest('[data-sk]'), s = APP.state;
+    if (!q || !s) return;
+    e.stopPropagation();
+    const [g, v] = q.dataset.sk.split(':'), sh = $('sheet'), at = sh.scrollTop;
+    shkSet(s, g, v === '1');
+    if (q.closest('#sheet')) { xpOpen(); sh.scrollTop = at; } else { CALMC.html = ''; calmCardSync(true); }
+  }, true);
+  const _ai = audioInit;
+  audioInit = function () {
+    const r = _ai.apply(this, arguments);
+    if ($('skCss')) return r;
+    const st = document.createElement('style');
+    st.id = 'skCss';
+    st.textContent = `.sks { display: flex; align-items: center; margin: 8px 0; } .sks > span { flex: 1; font-size: 14.5px; font-weight: 700; } #sheet .sks { margin: 6px 0 2px; }
+.sks button, #sheet .xpr .sks button { min-height: 40px; min-width: 62px; padding: 0 12px; font: inherit; font-size: 14px; font-weight: 800; color: var(--ink); background: var(--paper2); border: 0; border-radius: 12px 0 0 12px; box-shadow: inset 0 0 0 1.5px rgba(58, 42, 31, .45); cursor: pointer; }
+.sks button:last-child, #sheet .xpr .sks button:last-child { border-radius: 0 12px 12px 0; margin-left: -1.5px; }
+.sks button.on, #sheet .xpr .sks button.on { background: var(--teal); color: #fff; }`;
+    document.head.appendChild(st);
+    return r;
+  };
+}
+
 // ---- src/ui/plain_over.js
 // Plain words everywhere else (1 Jan 2027, `nova/whylead2`): sheets, the goals panel, notices, visitors, lists. The cards are plain_ui.js.
 // The same rule as on a card: one short sentence of everyday words, no brackets, no rule told unless she must decide.
@@ -100356,6 +100517,7 @@ const PO = { max: 14, skip: /^(top|calmCard|card|paper|brand|plCss)$/, drop: '.f
   [/^Britain is selling off its war machines: .*$/, 'Guard boats and planes are a quarter cheaper until 1923.'],
   [/^(.*?): the world is getting used to it\. .*$/, 'The world knows your $1 by now. Research makes it new.'],
   // ---------- rent and wages ----------
+  [/^People grumble: .*?(Next month|In \d+ months) they protest\..*$/, 'People grumble. $1 they protest.'],
   [/^A worker’s family a month \(.*$/, 'A family’s month'],
   [/^They need (\$[\d,.]+) \(.*it adds up\.$/, 'They need $1 left over. They have it.'],
   [/^They need (\$[\d,.]+) \(.*$/, 'They need $1 left over.'],
@@ -100515,7 +100677,8 @@ function poWalk(e) {
   if (e.matches(PO.drop)) { if (!e.hidden) e.hidden = true; return; }
   const free = !e.closest('button, summary, [role=button]');
   // (a child that the game fills in later keeps its place: only the words around it change)
-  if (plLeaf(e) && !(e.children.length && e.closest('#bar')) && [...e.children].every((c) => !c.id && !Object.keys(c.dataset).length)) {
+  // (a name over its small line, a bold word in a sentence: each part is said by itself, or they would run into one)
+  if (plLeaf(e) && !(e.children.length && (e.closest('#bar') || [...e.children].some((c) => getComputedStyle(c).display !== 'inline') || !PO.say.some(([re]) => re.test(e.textContent.replace(/\s+/g, ' ').trim())))) && [...e.children].every((c) => !c.id && !Object.keys(c.dataset).length)) {
     const t = e.textContent.replace(/\s+/g, ' ').trim();
     if (!t) return;
     const u = free && /^\([^()]*[a-z][^()]*\)$/.test(t) ? '' : poSay(t, free);
@@ -104075,16 +104238,32 @@ function prHitAt(sx, sy) {
   };
   // the people card and the People row: the same step in place of a button that cannot be paid
   const hlFix = (s) => { const o = hlOffer(s); return o ? { key: 'th:homes', label: hlLabel(o) + ' · ' + money$(o.cost), sub: 'Paid back from good months', poor: false, cost: 0 } : null; };
+  // no step on credit though homes are ready: the reason, and the maker of the missing good in the hand when there is one
+  const hlLackFix = (s) => {
+    const q = hlLack(s);
+    if (!q) return null;
+    let fix = null;
+    try { const m = q.k === 'good' ? makerOf(q.g) : ''; if (m && BUILDINGS[m] && BUILDINGS[m].stage <= s.stage) fix = calmToolFix(m, null); } catch (e) { fix = null; }
+    return { text: q.text, fix };
+  };
   const _fs = folkSay;
   folkSay = function (s) {
     const r = _fs.apply(this, arguments);
-    if (r && !r.ok && (!r.fix || r.fix.poor || /^sel:|^tool:casita|^upn$/.test(r.fix.key || ''))) { const f = hlFix(s); if (f) r.fix = f; }
+    if (r && !r.ok && (!r.fix || r.fix.poor || /^sel:|^tool:casita|^upn$/.test(r.fix.key || ''))) {
+      const f = hlFix(s);
+      if (f) r.fix = f;
+      else { const q = hlLackFix(s); if (q) { r.t = 'Every home is full: ' + q.text.charAt(0).toLowerCase() + q.text.slice(1) + '.'; r.fix = q.fix; } }
+    }
     return r;
   };
   const _cp = calmPeopleRow;
   calmPeopleRow = function (s) {
     const r = _cp.apply(this, arguments);
-    if (r && !r.ok && (!r.fix || r.fix.poor)) { const f = hlFix(s); if (f) r.fix = f; }
+    if (r && !r.ok && (!r.fix || r.fix.poor)) {
+      const f = hlFix(s);
+      if (f) r.fix = f;
+      else { const q = hlLackFix(s); if (q) { r.line = q.text; r.fix = q.fix; } }
+    }
     return r;
   };
 }
@@ -104181,6 +104360,230 @@ if (typeof document !== 'undefined') {
   // (a panel button whose words wrap keeps air above and below them)
   st.textContent = 'body #calmGoals button.fix{padding-top:6px;padding-bottom:6px}.gstop{margin:10px 0 14px;padding:12px 14px;border-radius:14px;background:rgba(46,139,62,.10)}.gstop p{margin:0 0 10px;font-weight:600}.gstop .btns{margin:0}.gstop button{min-height:44px}.gsfold{margin-top:12px}.gsfold>summary{min-height:40px;display:flex;align-items:center;cursor:pointer}';
   document.head.appendChild(st);
+}
+
+// ---- src/ui/grumble_ui.js
+// Grumbling (sim/grumble.js) on the screen: the desk's choices say before the press that people will protest, the desk says
+// how long the town will bear the present choice, and a notice comes the month the grumbling starts.
+{
+  const _do = deskOpen;
+  deskOpen = function () {
+    const r = _do.apply(this, arguments);
+    try {
+      const s = APP.state, sh = $('sheet');
+      if (TUNE.grumbleOff || !s || !sh) return r;
+      for (const b of sh.querySelectorAll('[data-lever]')) {
+        if (b.classList.contains('on')) continue;
+        const o = {}; o[b.dataset.lever] = b.dataset.v;
+        const w = grWarn(s, o);
+        if (w) b.insertAdjacentHTML('beforeend', '<em class="grw">' + esc(w) + '</em>');
+      }
+      const t = grText(s), h = sh.querySelector('h2');
+      if (t && h) h.insertAdjacentHTML('afterend', '<p class="grnow">' + esc(t) + '</p>');
+    } catch (e) { /* the desk as it was */ }
+    return r;
+  };
+  // the notice: once, the month it starts
+  const _hu = hudUpdate;
+  let told = -1;
+  hudUpdate = function () {
+    const r = _hu.apply(this, arguments);
+    try {
+      const s = APP.state, q = s && grNow(s);
+      if (q && q.g === 1 && told !== s.month) { told = s.month; toastShow(grText(s)); }
+    } catch (e) { /* no notice */ }
+    return r;
+  };
+}
+if (typeof document !== 'undefined') {
+  const st = document.createElement('style');
+  st.textContent = '.grw{display:block;margin-top:4px;font-style:normal;font-weight:700;color:#b5402a}.grnow{margin:6px 0 10px;padding:10px 12px;border-radius:12px;background:rgba(181,64,42,.12);font-weight:600}';
+  document.head.appendChild(st);
+}
+
+// ---- src/ui/orecard_ui.js
+// A mine's card says it plainly (2 Jan 2027, night). tom, August 1946, iron mine 12 of 12, "It made 13 of the 24 loads it can",
+// title "The works could use 41 more": "what does it mean by that?", "where do I build a new one, where do I see whether it is
+// worked out?" The deposit was under a quarter (it digs half then) and the card said so only in its folded text.
+// - The verdict: "Works want 67 a month, 26 are dug" in place of "The works could use 41 more".
+// - Under the bars of a works on a finite deposit: what is left in the ground and for how many years at this pace, that a thin
+//   deposit gives half, and one button: the same works in the hand where another known deposit has room, or the district that
+//   holds more, with the real first step ("Iron lies in Llanos Rojos, beyond Los Manglares. Buy Los Manglares first, $45,000").
+// - Once a year, from ten years before a deposit ends: a notice with the same sentence.
+// Nothing is saved. Off: TUNE.oreCardOff.
+if (TUNE.oreCardOff === undefined) TUNE.oreCardOff = false;
+const OC = { warn: 10 };
+
+// The cheapest chain of districts to buy so that `id` can be bought (charter.js chReach: a district must touch open land
+// or lie within a short bridge of it): [ids], the last is `id`; null when no chain of four leads there.
+function ocWay(s, id) {
+  const w = chWorld(s), key = Object.keys(w.open).length + ':' + s.stage + ':' + (s.tver || 0) + ':' + id;
+  if (s._ocW && s._ocW.key === key) return s._ocW.v;
+  const ids = Object.keys(CH.d).map(Number), keep = w.open, best = { cost: Infinity, path: null };
+  const go = (opened, cost, path) => {
+    if (cost >= best.cost || path.length > 3) return;
+    w.open = Object.assign({}, keep); for (const i of opened) w.open[i] = 1;
+    s._chR = null;
+    const reach = ids.filter((i) => !w.open[i] && chReach(s, i));
+    if (reach.includes(id)) { if (cost + CH.d[id].price < best.cost) { best.cost = cost + CH.d[id].price; best.path = path.concat([id]); } return; }
+    for (const i of reach) go(opened.concat([i]), cost + CH.d[i].price, path.concat([i]));
+  };
+  try { go([], 0, []); } finally { w.open = keep; s._chR = null; }
+  s._ocW = { key, v: best.path ? { path: best.path, cost: best.cost } : null };
+  return s._ocW.v;
+}
+// One sentence on where more lies and its first real step: { text, id (the district to show) } or null
+function ocFarSay(s, kind, f) {
+  const way = ocWay(s, f.id);
+  if (!way) return { text: kind + ' lies in ' + f.name + ', out of reach of your land.', id: f.id };
+  const first = way.path[0];
+  if (first !== f.id) return { text: kind + ' lies in ' + f.name + ', beyond ' + chName(first) + '. Buy ' + chName(first) + ' first, ' + money$(CH.d[first].price) + '. All the land on the way: ' + money$(way.cost) + '.', id: first };
+  return { text: kind + ' lies in ' + f.name + '. ' + (f.st === 2 ? 'Buy the land, ' + money$(f.price) + '.' : f.st === 1 ? 'The survey is on its way.' : 'Survey first, ' + money$(f.cost) + '; the land is ' + money$(f.price) + '.'), id: f.id };
+}
+// Where more of what this works digs lies: { open: type or '', far: { id, name, st (0 none, 1 running, 2 done), cost, isOpen } or null }
+function ocMore(s, b) {
+  const d = defOf(b), own = exDepOf(s, b), out = { open: '', far: null };
+  for (const e of exDeps(s)) {
+    if (e.n === own || !d.dep.includes(e.k) || exGone(s, e.n)) continue;
+    const id = e.d !== undefined ? e.d : s.region ? s.region[(e.at ? e.at[1] : 0) * MAP_W + (e.at ? e.at[0] : 0)] : 0;
+    const isOpen = e.home || !id || !!(s.world && s.world.open && s.world.open[id]);
+    if (isOpen) { try { if (spotsFor(s, b.type).n) out.open = b.type; } catch (x) { /* no lot */ } continue; }
+    if (!out.far && typeof chInfo === 'function' && chOn(s)) { const q = chInfo(s, id); if (q) out.far = { id, name: q.name || chName(id), st: q.survey ? q.survey.st : 0, cost: q.survey ? q.survey.cost : 0, price: q.price }; }
+  }
+  return out;
+}
+function ocHtml(s, b) {
+  const d = defOf(b);
+  if (!d.dep) return '';
+  const n = exDepOf(s, b), e = n !== -1 ? exLeft(s, n) : null;
+  if (!e || !e.size) return '';
+  const thin = e.part < 0.25, pace = d.rate * (thin ? 0.5 : 1) * Math.max(1, b.workers || 0) / d.jobs * 12, yrs = e.left / Math.max(1, pace);
+  const unit = GOOD_UNIT[d.makes] || 'units', kind = GOODS[d.makes].name.replace(/ ore$/, '');
+  let h = '<p class="ocl' + (thin || e.left <= 0 ? ' no' : '') + '">' + esc(e.left <= 0 ? 'The ground is worked out.' :
+    Math.round(e.left).toLocaleString('en-US') + ' ' + unit + ' left in the ground: about ' + (yrs < 1 ? plural(Math.max(1, Math.round(yrs * 12)), 'month', 'months') : plural(Math.round(yrs), 'year', 'years')) + '.') + '</p>' +
+    (thin && e.left > 0 ? '<p class="ocl no">' + esc('Under a quarter is left, so it digs half') + '</p>' : '');
+  const M = ocMore(s, b);
+  if (M.open) h += '<button class="ocb" data-oc="tool:' + M.open + '">' + esc('New ' + d.name.toLowerCase() + ' · ' + money$(d.cost)) + '</button>';
+  else if (M.far) {
+    const q = ocFarSay(s, kind, M.far);
+    h += '<p class="ocl">' + esc(q.text) + '</p><button class="ocb" data-oc="land:' + q.id + '">' + esc('Show ' + chName(q.id)) + '</button>';
+  } else if (thin || e.left <= 0) h += '<p class="ocl">' + esc('No other ' + kind.toLowerCase() + ' is known on the island.') + '</p>';
+  return h;
+}
+{
+  const _gv = goodVerdict;
+  goodVerdict = function (s, g) {
+    const v = _gv.apply(this, arguments);
+    if (TUNE.oreCardOff || !v || !/^The works could use /.test(v.text)) return v;
+    const o = goodBalance(s, g), dug = s.b.some((b) => defOf(b).makes === g && defOf(b).dep);
+    return { ok: v.ok, text: 'Works want ' + o.need + ' a month, ' + o.made + (dug ? ' are dug' : ' are made') };
+  };
+  // years ahead: once a year, from the time a finite deposit a works stands on has OC.warn years left at its pace
+  const _pr = paydayRun;
+  paydayRun = function (s) {
+    const r = _pr.apply(this, arguments);
+    try {
+      if (TUNE.oreCardOff || s.month % 12 !== 0) return r;
+      const seen = {};
+      for (const b of s.b) {
+        const d = defOf(b);
+        if (!d.dep || !b.open || b.wip) continue;
+        const n = exDepOf(s, b), e = n !== -1 ? exLeft(s, n) : null;
+        if (!e || !e.size || e.left <= 0 || seen[n]) continue;
+        const yrs = e.left / Math.max(1, d.rate * (e.part < 0.25 ? 0.5 : 1) * 12);
+        if (yrs > OC.warn) continue;
+        seen[n] = 1;
+        const kind = GOODS[d.makes].name.replace(/ ore$/, ''), M = ocMore(s, b), q = M.far ? ocFarSay(s, kind, M.far) : null;
+        const text = 'The ' + d.name.toLowerCase() + '’s ground lasts about ' + plural(Math.max(1, Math.round(yrs)), 'year', 'years') + (e.part >= 0.25 ? ', and gives half from a quarter down' : '') + '. ' + (M.open ? 'Another deposit is known: a new ' + d.name.toLowerCase() + ' fits there.' : q ? q.text : 'No other ' + kind.toLowerCase() + ' is known: what it feeds ends with it.');
+        simLog(s, text);
+        if (typeof toastShow === 'function' && typeof APP !== 'undefined' && APP.state === s) toastShow(text);
+      }
+    } catch (e) { /* no warning */ }
+    return r;
+  };
+  const _bh = baluHtml;
+  baluHtml = function (s, b, k) {
+    let h = _bh.apply(this, arguments);
+    if (TUNE.oreCardOff || k !== 'good') return h;
+    try { const x = ocHtml(s, b); if (x) h = h.replace(/<\/div>$/, x + '</div>'); } catch (e) { /* the bars as they were */ }
+    return h;
+  };
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('click', (e) => {
+    const b = e.target && e.target.closest ? e.target.closest('[data-oc]') : null, s = APP.state;
+    if (!b || !s) return;
+    const k = b.dataset.oc.split(':');
+    if (k[0] === 'tool') { cardClose(); calmFix('tool:' + k[1]); }
+    else if (k[0] === 'land' && typeof chSheet === 'function') { cardClose(); chSheet(+k[1]); }
+  });
+  const st = document.createElement('style');
+  st.textContent = '.ocl{margin:8px 0 0;font-size:14px}.ocl.no{color:#b5402a;font-weight:700}.ocb{margin-top:8px;min-height:44px;padding:8px 14px;border-radius:12px;border:2px solid #4a3a28;background:#2e8b7e;color:#fff;font-weight:700;font:inherit;cursor:pointer}';
+  document.head.appendChild(st);
+}
+
+// ---- src/ui/newver_ui.js
+// The version on the screen and a way to the newest one (2 Jan 2027, night). tom plays the installed app on a Mac, pressed
+// Ctrl+R (on a Mac the key is Cmd+R) and still played the old version. Now the "..." tray says which version this is, and when
+// a newer one is out a small button loads it for sure: the island is saved, the new page is fetched under an address no cache
+// knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
+// Nothing in the save. Off: TUNE.newVerOff.
+if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
+const GAME_V = '64.20';
+const NEWV = { v: '', every: 300000, busy: false };
+
+function newvAbove(a, b) {
+  const p = String(a).split('.').map(Number), q = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(p.length, q.length); i++) { const d = (p[i] || 0) - (q[i] || 0); if (d) return d > 0; }
+  return false;
+}
+function newvAsk() {
+  if (TUNE.newVerOff || !/^https?:$/.test(location.protocol)) return Promise.resolve('');
+  return fetch('version.json?t=' + Date.now(), { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((d) => {
+    if (d && /^\d+(\.\d+)+$/.test(d.v || '') && newvAbove(d.v, GAME_V)) { NEWV.v = d.v; newvShow(); }
+    return NEWV.v;
+  }).catch(() => '');
+}
+function newvShow() {
+  let b = $('newVer');
+  if (!NEWV.v) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement('button'); b.id = 'newVer'; b.addEventListener('click', newvGo); document.body.appendChild(b); }
+  const t = NEWV.busy ? 'Loading…' : 'New version · load it';
+  if (b.textContent !== t) b.textContent = t;
+  // (left of the build bar; above it where the bar takes the whole width)
+  const r = $('bar') ? $('bar').getBoundingClientRect() : null, w = b.offsetWidth || 190;
+  b.style.bottom = (r && r.width && r.left < w + 24 ? Math.max(12, window.innerHeight - r.top + 10) : 12) + 'px';
+}
+function newvGo() {
+  if (NEWV.busy) return Promise.resolve(false);
+  NEWV.busy = true; newvShow();
+  try { gameSave(); } catch (e) { /* the payday's save stands */ }
+  const want = "const GAME_V = '" + NEWV.v + "'", u = new URL(location.href), key = NEWV.v + '-' + Date.now();
+  u.searchParams.set('v', key); u.hash = '';
+  return fetch(u.href, { cache: 'reload' }).then((r) => (r.ok ? r.text() : '')).then((t) => {
+    if (!t.includes(want)) throw new Error('not there yet');
+    location.replace(u.href);
+    return true;
+  }).catch(() => { NEWV.busy = false; newvShow(); toastShow('The new version is not ready yet. Try in a minute.'); return false; });
+}
+{
+  const _tr = calmTrayRender;
+  calmTrayRender = function () {
+    const r = _tr.apply(this, arguments), el = $('calmTray');
+    if (!TUNE.newVerOff && el && el.classList.contains('show') && GAME_V) {
+      let n = $('verNote');
+      if (!n || n.parentNode !== el) { if (n) n.remove(); n = document.createElement('div'); n.id = 'verNote'; n.textContent = 'Version ' + GAME_V; }
+      if (el.lastChild !== n) el.appendChild(n);
+    }
+    return r;
+  };
+}
+if (typeof document !== 'undefined') {
+  const st = document.createElement('style');
+  st.textContent = '#newVer{position:fixed;z-index:8;left:calc(12px + env(safe-area-inset-left,0px));min-height:44px;padding:0 16px;border-radius:999px;border:2px solid var(--ink);background:var(--teal);color:#fff;font:inherit;font-weight:800;font-size:15px;box-shadow:0 3px 0 var(--ink)}#verNote{flex-basis:100%;grid-column:1/-1;text-align:center;font-size:12px;color:var(--ink2);padding:6px 0 2px}';
+  document.head.appendChild(st);
+  window.addEventListener('load', () => { newvAsk(); setInterval(newvAsk, NEWV.every); setInterval(newvShow, 2000); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) newvAsk(); });
 }
 
 // ---- src/ui/homebook_ui.js
