@@ -36576,7 +36576,7 @@ const GD = {
   detour: 0.1,          // what the loads of a closed sea lose to insurance and long ways round, of the ship's plain price
   hitNear: 0.34,        // the hit: the dearest works among the third nearest to that coast
   join: 24,             // a crisis already under way when the first house is built is still hers if it has this many months to go
-  first: 3,             // months from the first word of a crisis to the first incident (she has them to choose and to move)
+  first: 5,             // months from the first word of a crisis to the first incident (she has them to choose and to move)
   short: 6,             // a crisis shorter than this is heard of GD.first months ahead
   other: 0.5,           // the better price for goods the crisis does not ask for, beside those it does
   memory: 0.85,         // how much weaker they come when an earlier ending helps
@@ -36874,17 +36874,23 @@ function gdOnly(state, b) {
   const g = goodNeed(defOf(b).makes || '');
   return NEED_GOODS.includes(g) && !state.b.some((o) => o !== b && o.open && !o.wip && !state.gd.dmg[o.id] && defOf(o).kind === 'producer' && goodNeed(defOf(o).makes || '') === g);
 }
-// One works near that coast is hit (never a home, never the only power station, never the only maker of what homes need).
-// Returns its id or 0.
-function gdHit(state, q) {
-  if (TUNE.guardHitOff) return 0;
-  const D = { n: (b) => b.y, s: (b) => MAP_H - b.y - b.h, w: (b) => b.x, e: (b) => MAP_W - b.x - b.w }, f = D[q.side];
+// The works near that coast they aim at (never a home, never the only power station, never the only maker of what homes need): the
+// one the warning named (c.aim, sim/alarm.js) while it still works, else the dearest of the nearest. The building or null.
+function gdAim(state, side) {
+  const D = { n: (b) => b.y, s: (b) => MAP_H - b.y - b.h, w: (b) => b.x, e: (b) => MAP_W - b.x - b.w }, f = D[side], c = state.gd.c;
   const L = state.b.filter((b) => defOf(b).kind === 'producer' && b.open && !b.wip && !state.gd.dmg[b.id] && !gdOnly(state, b)).sort((a, b) => f(a) - f(b) || a.id - b.id);
-  if (!L.length) return 0;
+  if (!L.length) return null;
+  const said = c && c.aim && L.find((b) => b.id === c.aim);
+  if (said) return said;
   L.length = Math.max(1, Math.ceil(L.length * GD.hitNear));
-  L.sort((a, b) => defOf(b).cost - defOf(a).cost || f(a) - f(b) || a.id - b.id);
-  state.gd.dmg[L[0].id] = { to: state.month + GD.fix, cost: Math.round(defOf(L[0]).cost * GD.fixCost / GD.fix) };
-  return L[0].id;
+  return L.sort((a, b) => defOf(b).cost - defOf(a).cost || f(a) - f(b) || a.id - b.id)[0];
+}
+// It is hit. Returns its id or 0.
+function gdHit(state, q) {
+  const b = TUNE.guardHitOff ? null : gdAim(state, q.side);
+  if (!b) return 0;
+  state.gd.dmg[b.id] = { to: state.month + GD.fix, cost: Math.round(defOf(b).cost * GD.fixCost / GD.fix) };
+  return b.id;
 }
 function gdDamaged(state, b) { const d = gdOn() && state.gd && state.gd.dmg[b.id]; return d && d.to > state.month ? d : null; }
 
@@ -36903,7 +36909,7 @@ function gdMonth(state) {
   if (G.inc && m >= G.inc.due) gdSettle(state);
   // a crisis ends when its time is over and nothing is open
   const h0 = G.c && gdHist(G.c.id);
-  if (G.c && !G.inc && m > gdMonthOf(h0.to) && (G.c.held + G.c.lost > 0 || m > G.c.next)) gdFinish(state);
+  if (G.c && !G.inc && m > gdMonthOf(h0.to) && (G.c.held + G.c.lost > 0 || m > G.c.next || G.c.talk)) gdFinish(state);
   // (while the gifted plane's own story is open, the world's next war waits for it: sim/gift.js)
   if (!G.c && !lone && !(typeof gpHolds === 'function' && gpHolds(state))) {
     const h = GD_HIST.find((x) => !G.done[x.id] && gdHeard(x) <= m && m < Math.max(gdMonthOf(x.from) + 1, gdMonthOf(x.to) - 1) && (!x.needs || gdOf(state, x.needs).length > 0));
@@ -36918,8 +36924,9 @@ function gdMonth(state) {
   if (c && !G.inc) {
     const h = gdHist(c.id);
     // (the radar sees them a month ahead, and they keep to the way they have taken)
-    if (m === c.next - 1 && gdRadar(state)) c.plan = gdWeakest(state, h.seas, h.sky);
-    if (m >= c.next) {
+    if (m === c.next - 1 && gdRadar(state) && !c.plan) c.plan = gdWeakest(state, h.seas, h.sky);
+    // (talks keep them away: sim/alarm.js)
+    if (m >= c.next && !(c.talk > m)) {
       if (!c.opt) gdChoose(state, h.opts[0].id);
       const side = c.plan || gdWeakest(state, h.seas, h.sky);
       // (once in a war they send their largest: the first fight in its second half, or the only one. The numbers do not change, only what is flown)
@@ -37126,6 +37133,144 @@ function gdView(state) {
     room: { sea: gdRoom(state, 'sea'), air: gdRoom(state, 'air') }, lone: gdLone(state), arms: gdArms(state),
     train: { cost: gdTrainCost(state), why: gdTrainWhy(state), up: GD_TRAIN.up }, tech: { n: gdTech(state), of: GD_TECH.steps.length, next: gdTechNext(state), why: gdTechWhy(state), up: GD_TECH.up },
   };
+}
+
+// ---- src/sim/alarm.js
+// Nothing falls from a clear sky (2 Jan 2027, `nova/alarm`; docs/GUARD.md 10). Tomáš, 2 Jan, hit in October 1962 with no word before
+// (from Slovak): "this has to be brought into the game more, suddenly they hit my plant and I do not know what is going on".
+//
+// 1. RUMOUR, up to AL.rumour months before the island hears of a crisis: one sentence on the goals panel.
+// 2. THREAT, GD.first months before they come: from which sea and for which works. Both are settled that day and kept
+//    (c.plan, c.aim), so what the card says is what happens.
+// 3. ONE CHOICE (c.way): 'defend' (the cheapest thing that holds them, bought and placed at once), 'talk' (a sum, and they stay away
+//    for AL.talk months: no raid, no better prices), 'pass' (what it will cost, said in advance). A raid that got through asks again.
+// An island without a Guard house hears nothing and is never raided, as before. Kill switch TUNE.alarmOff.
+TUNE.alarmOff = false;
+const AL = { rumour: 4, talk: 24, share: 0.4, least: 300, purse: 0.25, units: 4, guns: 3, build: 3 };
+// id: [the rumour, who comes, as the title of the card]
+const AL_SAY = {
+  debt1902: ['Foreign warships gather over unpaid debts.', 'Foreign gunboats are coming'],
+  war1917: ['The Great War is coming nearer to our sea.', 'Submarines are coming'],
+  rum1920: ['America has shut its bars. Rum pays well.', 'Armed rum runners are coming'],
+  vichy1940: ['France is falling. Its fleet is near us.', 'Planes of a silent fleet are coming'],
+  uboats1942: ['Ships are burning off America.', 'U-boats are coming'],
+  exiles1947: ['Strangers are buying boats and rifles.', 'Boats with no papers are coming'],
+  landing1961: ['Something is being prepared against Cuba.', 'Bombers with no marks are coming'],
+  missiles1962: ['Two great powers quarrel over Cuba.', 'Foreign planes are coming'],
+  skylab1979: ['An old space station is sinking.', 'A space station is falling'],
+  league1982: ['Two neighbours quarrel over the islands.', 'Foreign jets are coming'],
+  smugglers1984: ['Fast boats pass at night without lights.', 'Night smugglers are coming'],
+  searig2000: ['Oil was found, and two flags want it.', 'Gunboats are coming'],
+  stones2019: ['Somebody saw a bright stone in the sky.', 'Stones are falling from the sky'],
+  contact2023: ['Something very high up crosses the ocean.', 'Something flies very high above us'],
+  drones2028: ['Ships report planes with nobody in them.', 'Silent drones are coming'],
+  nudge2031: ['A great stone is on its way.', 'Splinters of a great stone are coming'],
+};
+function alOn() { return !TUNE.alarmOff && gdOn(); }
+function alTalks(state) { const c = state.gd && state.gd.c; return !!c && (c.talk || 0) > state.month; }
+// The crisis the island will hear of within AL.rumour months: its row of GD_HIST or null.
+function alRumour(state) {
+  const G = state.gd;
+  if (!alOn() || !G || G.c || G.inc || !gdRuns(state) || (typeof gpHolds === 'function' && gpHolds(state))) return null;
+  return GD_HIST.find((h) => { const n = gdHeard(h) - state.month; return n > 0 && n <= AL.rumour && !G.done[h.id] && (!h.needs || gdOf(state, h.needs).length > 0); }) || null;
+}
+// What being beaten costs: { id, name, month, months, all } of the works they aim at (null: nothing there to hit).
+function alLoss(state) {
+  const c = state.gd && state.gd.c, b = c && !TUNE.guardHitOff ? gdAim(state, c.plan) : null;
+  return b ? { id: b.id, name: defOf(b).name, month: Math.round(defOf(b).cost * GD.fixCost / GD.fix), months: GD.fix, all: Math.round(defOf(b).cost * GD.fixCost / GD.fix) * GD.fix } : null;
+}
+// What the talks cost: a part of the damage they spare, and never more than a quarter of what she has.
+function alTalkCost(state) { const L = alLoss(state), n = Math.max(AL.least, (L ? L.all : 0) * AL.share); return Math.max(0, Math.round(Math.min(n, Math.max(0, state.money) * AL.purse) / 50) * 50); }
+// How the fight would go with every unit sent there in time, on watch at least, and `more` units of a kind or `guns` more batteries.
+function alTry(state, k, more, guns) {
+  const G = state.gd, c = G.c, h = gdHist(c.id), keep = [G.u, G.rdy, G.inc], left = Math.max(1, c.next - state.month), F = gdFoeStr(state);
+  G.u = G.u.map((u) => Object.assign({}, u, { side: u.side === c.plan ? c.plan : h.sky ? u.side : c.plan, hurt: Math.max(0, u.hurt - left) }));
+  for (let i = 0; i < more; i++) G.u.push({ id: -1 - i, k, side: c.plan, skill: 0.25, hurt: 0, won: 0 });
+  G.rdy = Math.max(GD.ready.watch.str, GD.ready[G.ready].str); G.inc = null;
+  const S = gdStrength(state, c.plan, h.sky), g = guns * gdStep(GD.battery, gdYear(state)) * (S.radar ? GD.radar : 1) * (h.sky ? 1 : GD.orders[G.ord].def);
+  [G.u, G.rdy, G.inc] = keep;
+  return gdOutcome(S.n + g, F);
+}
+// Where a battery could stand that looks to that sea: up to n spots that do not touch.
+function alSpots(state, side, n) {
+  const W = BUILDINGS.battery.w, H = BUILDINGS.battery.h, out = [];
+  for (let y = 0; y < MAP_H && out.length < n; y++) for (let x = 0; x < MAP_W && out.length < n; x++) {
+    if (out.some((p) => Math.abs(p[0] - x) < W && Math.abs(p[1] - y) < H) || canPlace(state, 'battery', x, y) || gdSide(state, { x, y, w: W, h: H }) !== side) continue;
+    out.push([x, y]);
+  }
+  return out;
+}
+// The cheapest way to hold them: { kind: 'stand'|'units'|'guns', k, n, cost, spots, say } or { kind: 'none', why }.
+function alDefend(state) {
+  const G = state.gd, c = G && G.c;
+  if (!c) return { kind: 'none', why: '' };
+  if (!gdRuns(state)) return { kind: 'none', why: 'The Guard house needs people.' };
+  const h = gdHist(c.id), now = alTry(state, '', 0, 0), L = [];
+  if (now !== 'lost') return { kind: 'stand', k: '', n: 0, cost: 0, spots: [], say: now };
+  for (const k of gdShop(state)) {
+    const U = GD_UNITS[k], free = gdRoom(state, U.type) - gdUnits(state, U.type).filter((u) => !u.gift).length;
+    if (h.sky && !U.sky) continue;
+    for (let n = 1; n <= Math.min(AL.units, free); n++) { const say = alTry(state, k, n, 0); if (say !== 'lost') { L.push({ kind: 'units', k, n, cost: n * gdPrice(state, k).n, spots: [], say }); break; } }
+  }
+  // (guns need months to build and hands to serve them)
+  if (!h.sky && c.next - state.month >= AL.build) for (let n = 1; n <= AL.guns; n++) {
+    const say = alTry(state, '', 0, n);
+    if (say === 'lost') continue;
+    if ((state.jobless || 0) >= n * BUILDINGS.battery.jobs) { const spots = alSpots(state, c.plan, n); if (spots.length === n) L.push({ kind: 'guns', k: 'battery', n, cost: n * BUILDINGS.battery.cost, spots, say }); }
+    break;
+  }
+  L.sort((a, b) => a.cost - b.cost);
+  return L[0] || { kind: 'none', why: h.sky ? 'We have nothing that reaches so high.' : 'We are too weak to stop them in time.' };
+}
+// She chooses: 'defend', 'talk' or 'pass'. { ok, why, at: a place to look at }.
+function alChoose(state, way) {
+  const G = state.gd, c = G && G.c;
+  if (!alOn() || !c || G.inc || alTalks(state)) return { ok: false, why: 'Too late for that.' };
+  let at = null;
+  if (way === 'talk') {
+    const n = alTalkCost(state);
+    state.money -= n; c.talk = state.month + AL.talk; c.paid = (c.paid || 0) + n; c.plan = ''; c.aim = 0;
+    // (who sits at the table is nobody's enemy: the stance that keeps out of it, where there is one)
+    const h = gdHist(c.id); if (!c.opt) c.opt = (h.opts.find((o) => o.id === 'neutral') || h.opts[0]).id;
+    simLog(state, 'We talked. They will leave us alone.');
+  } else if (way === 'defend') {
+    const D = alDefend(state), h = gdHist(c.id);
+    if (D.kind === 'none') return { ok: false, why: D.why };
+    if (state.money < D.cost) return { ok: false, poor: true, why: 'Not enough money (' + money$(D.cost) + ')' };
+    for (const p of D.spots) { const r = placeBuilding(state, 'battery', p[0], p[1]); if (!r || !r.ok) return { ok: false, why: 'No room for the guns there.' }; at = [p[0] + 1, p[1] + 0.5]; }
+    for (let i = 0; i < D.n && D.kind === 'units'; i++) { const r = gdBuy(state, D.k, h.sky ? 'home' : c.plan); if (!r.ok) return r; }
+    if (!h.sky) for (const u of G.u) if (u.side !== c.plan) gdMove(state, u.id, c.plan);
+    if (G.ready === 'quiet') gdReady(state, 'watch');
+    simLog(state, 'We will meet them ' + (h.sky ? 'over the island' : 'in the ' + GD.seaName[c.plan].toLowerCase()) + '.');
+  } else if (way !== 'pass') return { ok: false, why: '' };
+  c.way = way; c.ask = 0; state.ver++;
+  return { ok: true, at };
+}
+// Everything the panel and the card show: null, or { phase: 'rumour'|'threat'|'here'|'talks', ... }.
+function alView(state) {
+  const G = state.gd;
+  if (!alOn() || !G) return null;
+  const q = G.inc, c = G.c, m = state.month;
+  if (q && !q.peace) return { phase: 'here', id: c ? c.id : 'gift', title: c ? AL_SAY[c.id][1].replace(/ (is|are) coming$/, ' $1 here') : 'They are here', side: q.side, sky: !!q.sky, left: Math.max(1, q.due - m), say: gdOutcome(gdStrength(state, q.side, q.sky).n, q.F), aim: c ? alLoss(state) : null, way: c ? c.way || '' : '' };
+  if (c && alTalks(state)) return { phase: 'talks', id: c.id, title: 'Talks keep them away', until: Math.min(c.talk, gdMonthOf(gdHist(c.id).to)) };
+  if (c && c.plan && gdHist(c.id)) return { phase: 'threat', id: c.id, title: AL_SAY[c.id][1], kind: gdHist(c.id).kind, side: c.plan, sky: !!gdHist(c.id).sky, left: Math.max(1, c.next - m), aim: alLoss(state), way: c.way || '', ask: c.ask || 0, hold: gdRuns(state) ? alTry(state, '', 0, 0) !== 'lost' : false };
+  const h = alRumour(state);
+  return h ? { phase: 'rumour', id: h.id, title: AL_SAY[h.id][0], left: gdHeard(h) - m } : null;
+}
+{
+  const _gm = gdMonth;
+  gdMonth = function (state) {
+    const G = state.gd, c0 = G.c, lost0 = c0 ? c0.lost : 0;
+    // (the talks have run out and the trouble has not: they are heard of again, as long ahead as the first time)
+    if (alOn() && c0 && c0.talk && state.month >= c0.talk) { c0.talk = 0; c0.way = ''; c0.ask = 1; c0.next = state.month + GD.first; }
+    const r = _gm.apply(this, arguments), c = G.c;
+    if (!alOn() || !c) return r;
+    if (c !== c0) c.ask = 1; else if (c.lost > lost0) { c.way = ''; c.ask = 1; }
+    if (!G.inc && !alTalks(state) && !c.plan) { const h = gdHist(c.id); c.plan = gdWeakest(state, h.seas, h.sky); c.aim = 0; const b = gdAim(state, c.plan); c.aim = b ? b.id : 0; state.ver++; }
+    return r;
+  };
+  const _pr = gdPremium;
+  gdPremium = function (state) { return alTalks(state) ? 0 : _pr.apply(this, arguments); };
 }
 
 // ---- src/sim/gift.js
@@ -105801,6 +105946,130 @@ function prHitAt(sx, sy) {
   window.addEventListener('resize', () => { if (PRUI.open) prPlace(); });
 }
 
+// ---- src/ui/alarm_ui.js
+// What is coming, in the city itself (sim/alarm.js holds every rule; alView is all this file reads):
+// - a row on the goals panel from the rumour to the end of the trouble, and its one button;
+// - one card with the choice, which stops the clock until she has chosen. It waits until her hands are free, and not longer than
+//   three months before they come.
+const ALU = { sp: null, s: null, k: '', open: false };
+const AL_SIDE = { n: 'north', e: 'east', s: 'south', w: 'west' };
+function aluCss() {
+  if ($('aluCss')) return;
+  const st = document.createElement('style');
+  st.id = 'aluCss';
+  st.textContent = `
+/* (the picture lay over the cross of every sheet that begins with one) */
+#sheet > .x { z-index: 3; } #sheet:has(.yr-hero) > .x { background: var(--paper); border-radius: 50%; box-shadow: inset 0 0 0 2px var(--ink); }
+#sheet.aluwide { width: min(520px, calc(100% - 20px - var(--sl) - var(--sr))); }
+#sheet .alu .yr-hero { height: 190px; max-height: 26vh; } #sheet .alu .yr-hero svg { display: block; width: 100%; height: 100%; }
+#sheet .alu-by { display: grid; gap: 9px; margin-top: 14px; }
+#sheet .alu-by button { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 12px; align-items: center; min-height: 58px; padding: 8px 14px 9px; text-align: left; border-radius: 13px; background: var(--paper2); color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink), 0 3px 0 var(--ink); }
+#sheet .alu-by button.best { background: var(--coral); color: #fff7ea; } #sheet .alu-by button[disabled] { opacity: .62; box-shadow: inset 0 0 0 1.5px rgba(58, 42, 31, .4); }
+#sheet .alu-by b { font: italic 700 19px/1.15 var(--serif); } #sheet .alu-by em { grid-row: 1 / span 2; grid-column: 2; font-style: normal; font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; } #sheet .alu-by span { font-size: 14px; line-height: 1.28; font-weight: 600; }
+@media (max-height: 520px) { #sheet .alu .yr-hero { height: 84px; } #sheet .alu-by { gap: 6px; margin-top: 8px; } #sheet .alu-by button { min-height: 48px; padding: 5px 12px 6px; } }`;
+  document.head.appendChild(st);
+}
+function aluMonths(n) { return plural(Math.max(1, n), 'month', 'months'); }
+function aluThe(name) { return 'the ' + name.toLowerCase(); }
+// The choice as the card shows it: [{ way, name, sum, say, off }].
+function aluWays(s, v) {
+  const D = alDefend(s), T = alTalkCost(s), h = gdHist(v.id), L = v.aim, poor = D.kind !== 'none' && s.money < D.cost, U = D.k && GD_UNITS[D.k];
+  const what = D.kind === 'none' ? D.why : D.kind === 'stand' ? 'What we have is enough.' : D.kind === 'guns' ? 'We build ' + (D.n > 1 ? D.n + ' batteries' : 'a battery') + ' and hold them.' : 'We buy ' + (D.n > 1 ? D.n + ' ' + yrMany(U.name) : 'a ' + U.name) + ' and hold them.';
+  return [
+    { way: 'defend', name: 'Defend', sum: D.kind === 'none' ? '' : D.cost ? money$(D.cost) : 'free', say: poor ? what.replace(/\.$/, '') + ': not enough money.' : what, off: D.kind === 'none' || poor },
+    { way: 'talk', name: h.sky ? 'Take cover' : 'Talk', sum: T ? money$(T) : 'free', say: h.sky ? 'Roofs are cleared in time. Nothing is hit.' : 'They leave us alone for two years.', off: false },
+    { way: 'pass', name: 'Let it pass', sum: L ? money$(L.all) : 'free', say: L ? (v.hold ? 'We may hold them anyway.' : 'The ' + L.name.toLowerCase() + ' stands still for ' + aluMonths(L.months) + '.') : 'There is nothing for them to hit.', off: false },
+    // (what stands there is enough and costs nothing: nobody would let it pass)
+  ].filter((w) => w.way !== 'pass' || D.kind !== 'stand');
+}
+function yrMany(name) { return name.toLowerCase().replace(/y$/, 'ie') + 's'; }
+function aluHtml(s, v) {
+  const W = aluWays(s, v), best = v.hold || (!W[0].off && v.aim && alDefend(s).cost <= v.aim.all * 2) ? 'defend' : 'talk';
+  const from = v.sky ? '' : ' from the ' + AL_SIDE[v.side];
+  return '<div class="yr-hero">' + guScene(v.kind, yearOf(s)) + '</div><div class="yr-k">' + esc(dateLabel(s.month)) + '</div><h2>' + esc(v.title) + '</h2><p class="yr-p">' +
+    esc((v.aim ? 'They will aim at ' + aluThe(v.aim.name) + ' in about ' : v.id === 'nudge2031' || v.sky ? 'It reaches us in about ' : 'They reach us in about ') + aluMonths(v.left) + (from ? ',' + from : '') + '.') + '</p><div class="alu-by">' +
+    W.map((w) => '<button data-alu="' + w.way + '"' + (w.way === best && !w.off ? ' class="best"' : '') + (w.off ? ' disabled' : '') + '><b>' + esc(w.name) + '</b><em>' + esc(w.sum) + '</em><span>' + esc(w.say) + '</span></button>').join('') + '</div>';
+}
+function aluOpen() {
+  const s = APP.state, v = s && alView(s);
+  if (!v || v.phase !== 'threat') return false;
+  const sp = ALU.open ? ALU.sp : APP.speed;
+  yrCss(); bpCss(); guCss(); aluCss();
+  if (typeof calmTraySet === 'function' && $('calmTray') && $('calmTray').classList.contains('show')) calmTraySet(false);
+  sheetOpen('<div class="yr alu" id="aluBody">' + aluHtml(s, v) + '</div>', () => {
+    $('sheet').classList.remove('aluwide'); ALU.open = false;
+    // (closed without a word: it is not asked again by itself, the panel keeps the question)
+    const c = s.gd && s.gd.c; if (c && c.ask) c.ask = 0;
+    if (APP.state === s && ALU.sp !== null) speedSet(ALU.sp); ALU.sp = null; gameSave(); hudUpdate();
+  });
+  $('sheet').classList.add('aluwide');
+  ALU.open = true; ALU.sp = sp; ALU.s = s; speedSet(0);
+  $('aluBody').addEventListener('click', (e) => {
+    const t = e.target.closest && e.target.closest('[data-alu]');
+    if (!t || t.disabled) return;
+    const r = alChoose(s, t.dataset.alu);
+    if (!r.ok) { const p = t.querySelector('span'); if (p && r.why) p.textContent = r.why; return; }
+    guCue(t.dataset.alu === 'pass' ? 'tap' : 'place');
+    sheetClose(); CALM.rowsK = '';
+    if (r.at) cameraFlyTo(r.at[0], r.at[1]);
+  });
+  return true;
+}
+// The panel's row: what comes, when, and one button.
+function aluRow(s) {
+  const v = alView(s);
+  if (!v) return null;
+  const R = (name, n, line, fix, good) => ({ k: 'alarm', icon: 'shield', name, n, of: '', ok: !!good, nobar: true, keep: true, line, fix: fix ? { key: 'alarm:' + fix[0], label: fix[1], cls: fix[2] || '' } : null });
+  if (v.phase === 'rumour') return R(v.title, '', 'Trouble may come this way.', null);
+  if (v.phase === 'talks') return R(v.title, '', 'Until ' + dateLabel(v.until) + '.', null);
+  const name = v.aim ? v.aim.name.toLowerCase() : '';
+  if (v.phase === 'here') return R(v.title, aluMonths(v.left), v.say === 'lost' ? (name ? 'The ' + name + ' will be hit.' : 'We cannot stop them.') : 'We can hold them.', ['room', 'Guard room']);
+  const line = v.way === 'defend' && v.hold ? 'We can hold them.' : name ? 'They aim at the ' + name + '.' : 'They come from the ' + AL_SIDE[v.side] + '.';
+  return R(v.title, aluMonths(v.left), line, ['ask', v.way ? 'Change the answer' : 'Decide', v.way ? ' poor sec' : '']);
+}
+function aluWait(s) {
+  const c = alOn() && s && s.gd && s.gd.c;
+  if (!c || !c.ask || c.way || ALU.open || APP.titleOn || s.gd.inc) return;
+  const v = alView(s);
+  if (!v || v.phase !== 'threat') return;
+  // (nothing open and nothing in her hand; when they are near, only not under her finger)
+  const busy = $('sheet').classList.contains('show') || APP.holdDown || APP.ui.stroke || APP.ui.move || document.body.classList.contains('fac-on') || document.body.classList.contains('pcframing') || !!document.querySelector('[role=dialog].show');
+  if (busy || (!cmuFree() && v.left > 3)) return;
+  aluOpen();
+}
+{
+  const _cr = calmRows;
+  calmRows = function (s) {
+    const G = _cr.apply(this, arguments), r = G && G.rows && s === APP.state && alOn() ? aluRow(s) : null;
+    if (r) G.rows.unshift(r);
+    return G;
+  };
+  const _fx = calmFix;
+  calmFix = function (key) {
+    if (key === 'alarm:ask') { aluOpen(); return; }
+    if (key === 'alarm:room') { guOpen(); return; }
+    return _fx.apply(this, arguments);
+  };
+  const _hi = hudInit;
+  hudInit = function () { aluCss(); return _hi.apply(this, arguments); };
+  const _hu = hudUpdate;
+  hudUpdate = function () {
+    const r = _hu.apply(this, arguments), s = APP.state;
+    if (ALU.open && ALU.s !== s) sheetClose(); else aluWait(s);
+    return r;
+  };
+  // the sign's words are the card's, and it opens the question while there is one
+  const _sw = guSignWhy;
+  guSignWhy = function (s) {
+    const v = s && alOn() ? alView(s) : null, w = _sw.apply(this, arguments);
+    if (v && v.phase === 'here' && w && w.hot) return Object.assign(w, { text: v.title });
+    if (v && v.phase === 'threat') return v.way ? null : { hot: false, k: 'al' + v.id + v.side, text: v.title };
+    return v && v.phase === 'talks' ? null : w;
+  };
+  const _st = guSignTap;
+  guSignTap = function () { const v = APP.state && alView(APP.state); if (v && v.phase === 'threat' && !v.way && aluOpen()) return undefined; return _st.apply(this, arguments); };
+}
+
 // ---- src/ui/homeloan_ui.js
 // The Money row's step "Build 10 homes on credit" (sim/homeloan.js): one tap, the bank pays; the view stays where it is.
 {
@@ -106374,7 +106643,7 @@ function dmKick() { if (!DM.raf && typeof requestAnimationFrame === 'function') 
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.28';
+const GAME_V = '64.29';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
