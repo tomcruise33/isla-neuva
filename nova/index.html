@@ -44569,7 +44569,7 @@ function filmErr(e) { if (FILM_ERRORS.length < 5) FILM_ERRORS.push(String(e && e
 //    it (cabSights): the sea, a cove by its name, the lake, the town, a great work, the village itself. What another lookout shows already
 //    brings nobody twice, a mountain in the way hides what is behind it, and a smoking works near by spoils one sight. The visitors take
 //    the seats on ships and planes that the others leave free (sim/greatworks.js seatsLeft).
-// State: state.cab = { l: [[station id, station id, kind]] }, the stations are buildings of type `cablest`. An island without one is the
+// State: state.cab = { l: [[station id, station id, kind, towers?]] } (towers only where she put them by hand: thousandths of the way), the stations are buildings of type `cablest`. An island without one is the
 // island of before, to the byte (tests/cable.js 1). TUNE.cableOff: nothing new; standing ropes stand still.
 if (TUNE.cableOff === undefined) TUNE.cableOff = false;
 const CB = {
@@ -44602,7 +44602,7 @@ function cabAll(s) {
   const c = simCache(s), key = cabLines(s).map(([p, q]) => [p, q].map((id) => { const b = bById(s, id); return b && !b.wip && !b.cs && b.open !== false ? 1 : 0; }).join('')).join(',');
   if (c.cab && c.cab.key === key) return c.cab;
   const out = [];
-  for (const [p, q, k] of cabLines(s)) { const a = bById(s, p), b = bById(s, q); if (a && b) out.push({ a, b, k: k || 0, len: cabDist(a, b), up: cabOn() && [a, b].every((o) => !o.wip && !o.cs && o.open !== false) }); }
+  for (const [p, q, k, pyl] of cabLines(s)) { const a = bById(s, p), b = bById(s, q); if (a && b) out.push({ a, b, k: k || 0, pyl: pyl || null, len: cabDist(a, b), up: cabOn() && [a, b].every((o) => !o.wip && !o.cs && o.open !== false) }); }
   out.key = key;
   return (c.cab = out);
 }
@@ -44709,7 +44709,26 @@ function cabRiders(s, L) { return rwRiders(s, { cable: L, pax: [L.a, L.b], hall:
 
 // ---------- a rope ----------
 // The place for a station at or near tile (x, y): { b: a standing one } or { x, y } or { why }.
-function cabSpot(s, x, y, other) {
+// to: the other end; with the land's heights at hand (cabHgt: the page gives them for one call) a place next to hers with free air before it goes
+// before one that faces a wall of rock.
+var cabHgt = null;
+function cabSteep(x, y, to) {
+  const d = Math.hypot(to.x - x, to.y - y), h = cabHgt(x + 0.5, y + 0.5); let m = 0;
+  for (let k = 1; k <= 3 && k < d; k++) m = Math.max(m, (cabHgt(x + 0.5 + (to.x - x) * k / d, y + 0.5 + (to.y - y) * k / d) - h) / k);
+  return Math.max(0, m - 0.45);
+}
+function cabSpot(s, x, y, other, to) {
+  const r = cabSpot0(s, x, y, other);
+  if (!cabHgt || !to || r.b || r.why || (r.x === to.x && r.y === to.y)) return r;
+  let best = r, n = cabSteep(r.x, r.y, to) * 4;
+  if (n > 0) for (let j = r.y - CB.snap; j <= r.y + CB.snap; j++) for (let i = r.x - CB.snap; i <= r.x + CB.snap; i++) {
+    if (!inMap(i, j) || (i === r.x && j === r.y)) continue;
+    const c = cabSteep(i, j, to) * 4 + Math.hypot(i - r.x, j - r.y) * 0.5;
+    if (c < n - 0.01 && canPlace(s, 'cablest', i, j, { free: true }) === '') { n = c; best = { x: i, y: j, d: 0 }; }
+  }
+  return best;
+}
+function cabSpot0(s, x, y, other) {
   let best = null, why = '';
   for (let r = 0; r <= CB.snap; r++) {
     for (let j = y - r; j <= y + r; j++) for (let i = x - r; i <= x + r; i++) {
@@ -44726,7 +44745,7 @@ function cabSpot(s, x, y, other) {
 }
 // What a stroke from one tile to another would build: { a, b, len, cost, why, sights, guests, month, homes }.
 function cabPlan(s, x0, y0, x1, y1) {
-  const a = cabSpot(s, x0, y0), b = cabSpot(s, x1, y1, a), p = { a, b, len: cabDist(a, b), cost: 0, why: cabYearWhy(s) };
+  const a = cabSpot(s, x0, y0, null, { x: x1, y: y1 }), b = cabSpot(s, x1, y1, a, a), p = { a, b, len: cabDist(a, b), cost: 0, why: cabYearWhy(s) };
   p.cost = (a.b ? 0 : CB.station) + (b.b ? 0 : CB.station) + p.len * CB.rope;
   if (!p.why) p.why = a.why || b.why || '';
   if (!p.why && p.len < CB.min) p.why = 'Too short: a cable car needs ' + CB.min + ' tiles';
@@ -44810,9 +44829,90 @@ function cabWorth(L) { let n = CB.rope; for (let k = 1; k <= L.k; k++) n += CB.k
     return r;
   };
   const _mw = moveWhy;
-  moveWhy = function (state, b) { return cabIs(b) ? 'A cable station stays where its rope ends' : _mw.apply(this, arguments); };
+  moveWhy = function (state, b) { return cabIs(b) && cabOf(state, b).length ? 'Use Move on its card: the rope goes with it' : _mw.apply(this, arguments); };
   const _ms = moveSpots;
-  moveSpots = function (state, b) { return cabIs(b) ? [] : _ms.apply(this, arguments); };
+  moveSpots = function (state, b) { return cabIs(b) && cabOf(state, b).length ? [] : _ms.apply(this, arguments); };
+}
+
+// ---------- moving ----------
+// tom, 2 Jan 2027: "the cable car got built a bit stupidly and it cannot be moved". One station, or a rope with both of its stations, or a
+// tower. What was paid stays paid: a station costs what moving any building costs (moveCost), a longer rope only the tiles more, a shorter
+// one gives the whole price of the tiles less back; towers move free.
+function cabRope(k) { let n = CB.rope; for (let i = 1; i <= k; i++) n += CB.kinds[i].rope; return n; }
+// what: { id, x, y }: this station to (or near) that tile; { l: [id, id], dx, dy }: the rope as a whole, by so many tiles.
+// -> { why, cost, at: [[station, x, y]], lines: [{ a, b, L, len }] (a, b: where its ends would be) }
+function cabMovePlan(s, what) {
+  const M = (what.l || [what.id]).map((id) => bById(s, id)), p = { why: '', cost: 0, at: [], lines: [] };
+  if (M.some((b) => !cabIs(b))) { p.why = 'It is gone'; return p; }
+  const keepB = s.b, keepVer = s.ver, keepC = s._c;
+  s.b = keepB.filter((o) => !M.includes(o)); s.ver = -1 - keepVer;
+  try {
+    let best = null, why = '';
+    for (let j = -CB.snap; j <= CB.snap; j++) for (let i = -CB.snap; i <= CB.snap; i++) {
+      const d = i * i + j * j;
+      if (best && best.d <= d) continue;
+      const at = what.l ? M.map((b) => [b, b.x + what.dx + i, b.y + what.dy + j]) : [[M[0], what.x + i, what.y + j]], back = d && at.every(([b, x, y]) => b.x === x && b.y === y), w = back ? 'here' : at.map(([, x, y]) => (inMap(x, y) ? canPlace(s, 'cablest', x, y, { free: true }) : 'Off the map')).find(Boolean) || '';
+      if (!w) best = { d, at }; else if (!d) why = w;
+    }
+    if (best) p.at = best.at; else { p.why = why || 'No room for a station'; p.at = what.l ? M.map((b) => [b, b.x + what.dx, b.y + what.dy]) : [[M[0], what.x, what.y]]; }
+  } finally { s.b = keepB; s.ver = keepVer; s._c = keepC; }
+  const now = new Map(p.at.map(([b, x, y]) => [b, { x, y, w: 1, h: 1 }])), ends = (b) => now.get(b) || b, all = cabAll(s);
+  const gone = p.at.filter(([b, x, y]) => b.x !== x || b.y !== y);
+  for (const L of all) if (now.has(L.a) || now.has(L.b)) {
+    const a = ends(L.a), b = ends(L.b), len = cabDist(a, b);
+    p.lines.push({ a, b, L, len });
+    p.cost += (len - L.len) * cabRope(L.k);
+    if (!p.why && len < CB.min) p.why = 'Too short: a cable car needs ' + CB.min + ' tiles';
+    if (!p.why && len > CB.max) p.why = 'Too long: ' + CB.max + ' tiles at most';
+  }
+  for (const [b] of gone) p.cost += moveCost(b);
+  p.still = !gone.length;
+  if (!p.why && !p.still) {
+    const n = s.b.filter((h) => cabCloud(s, h) && !all.some((L) => footDist(ends(L.a), h) <= CB.near || footDist(ends(L.b), h) <= CB.near)).length;
+    if (n) p.why = (n === 1 ? 'One home lives' : n + ' homes live') + ' by this station alone';
+  }
+  if (!p.why && p.cost > 0 && s.money < p.cost) p.why = 'Not enough money (' + money$(p.cost) + ')';
+  return p;
+}
+function cabMove(s, what) {
+  const p = cabMovePlan(s, what);
+  if (p.why || p.still) return { ok: false, why: p.why || 'It stands here now', plan: p };
+  const u = { at: p.at.map(([b]) => [b.id, b.x, b.y, b.sl, b.gw]), l: JSON.stringify(s.cab.l), fell: [], cost: p.cost };
+  for (const [b, x, y] of p.at) {
+    const i = tileIdx(x, y), from = [b.x, b.y];
+    if (s.terrain[i] === FOREST) { s.terrain[i] = GRASS; u.fell.push(i); s.tver = (s.tver || 0) + 1; }
+    b.x = x; b.y = y; delete b.sl; delete b.gw;
+    if (typeof fgSet === 'function') fgSet(b, null);
+    simEvent(s, { kind: 'moved', id: b.id, from, cost: 0 });
+  }
+  // a whole rope keeps the towers she placed; a turned one finds its own
+  if (!what.l) for (const e of s.cab.l) if (e[0] === what.id || e[1] === what.id) e.length = 3;
+  s.money -= p.cost; s.stats.moved = (s.stats.moved || 0) + 1; s.ver++;
+  const b = p.at[0]; simLog(s, (what.l ? 'The cable car moved' : 'A cable station moved') + ': ' + (p.cost < 0 ? money$(-p.cost) + ' of rope came back.' : money$(p.cost) + '.'), [b[1] + 0.5, b[2] + 0.5]);
+  return { ok: true, cost: p.cost, plan: p, undo: u };
+}
+// The towers of rope l = [id, id] by hand: in thousandths of the way, all of them; null: they find their own places again.
+function cabTowers(s, l, pyl) {
+  const e = s.cab && s.cab.l.find(([i, j]) => i === l[0] && j === l[1]);
+  if (!e) return { ok: false, why: 'It is gone' };
+  const u = { at: [], l: JSON.stringify(s.cab.l), fell: [], cost: 0 };
+  e.length = 3;
+  if (pyl && pyl.length) e[3] = pyl.map((f) => Math.max(1, Math.min(999, Math.round(f)))).sort((a, b) => a - b);
+  s.ver++;
+  return { ok: true, cost: 0, undo: u };
+}
+function cabMoveBack(s, u) {
+  if (u.at.some(([id]) => !bById(s, id))) return false;
+  const M = new Set(u.at.map(([id]) => id)), P = new Map(u.at.map((q) => [q[0], q]));
+  const ends = (b) => (M.has(b.id) ? { x: P.get(b.id)[1], y: P.get(b.id)[2], w: 1, h: 1 } : b), all = cabAll(s);
+  // somebody has built on the old place, or moved in at the new one
+  if (u.at.some(([, x, y]) => { const o = bAt(s, x, y); return (o && !M.has(o.id)) || s.road[tileIdx(x, y)]; })) return false;
+  if (u.at.length && s.b.some((h) => cabCloud(s, h) && !all.some((L) => footDist(ends(L.a), h) <= CB.near || footDist(ends(L.b), h) <= CB.near))) return false;
+  for (const [id, x, y, sl, gw] of u.at) { const b = bById(s, id); b.x = x; b.y = y; if (sl !== undefined) b.sl = sl; if (gw !== undefined) b.gw = gw; }
+  for (const i of u.fell) s.terrain[i] = FOREST;
+  if (u.fell.length) s.tver = (s.tver || 0) + 1;
+  s.cab.l = JSON.parse(u.l); s.money += u.cost; s.ver++;
+  return true;
 }
 
 // ---------- the view ----------
@@ -61912,32 +62012,34 @@ const ISO = (() => {
   // The cable car (render/cable_art.js, sim/cable.js): stations and towers in depth among the houses; the ropes and the cabins over
   // everything, as they hang; while she draws, or a lookout is open, thin lines to what is seen from it.
   if (typeof cabaStation === 'function') {
-    const kit = () => Object.assign(palKit(), { obox, gableX, mix, h2, ell }), is = (b) => !!b && b.type === 'cablest';
+    const kit = () => Object.assign(palKit(), { obox, gableX, gableY, mix, h2, ell }), is = (b) => !!b && b.type === 'cablest';
+    // the side the hall is open to: where its first rope leaves (b.to: a station not built yet), as she looks at the island now
+    const openTo = (R, s, b) => { let to = b.to; if (!to && s.cab) { const L = cabOf(s, b)[0]; if (L) to = L.a === b ? L.b : L.a; } if (!to) return 1; const d = rotDir(R.rot || 0, to.x - b.x, to.y - b.y), k = Math.abs(d[0]) > Math.abs(d[1]) ? (d[0] > 0 ? 0 : 2) : d[1] > 0 ? 1 : 3; return bTX(b, R.rot || 0) ? k ^ 1 : k; };
     const old = (s) => yearOf(s) < 1965;
-    const _b0 = bSpriteOf0; bSpriteOf0 = function (R, s, b) { if (!is(b)) return _b0.apply(this, arguments); const o = old(s); return sprite(R, 'cablest|' + (o ? 0 : 1), [1, 1], CABA_H[0] + 0.35, () => cabaStation(kit(), o)); };
+    const _b0 = bSpriteOf0; bSpriteOf0 = function (R, s, b) { if (!is(b)) return _b0.apply(this, arguments); const o = old(s), k = openTo(R, s, b); return sprite(R, 'cablest|' + (o ? 0 : 1) + k, [1, 1], CABA_H[0] + 0.35, () => cabaStation(kit(), o, k)); };
     const _bh = bHeight; bHeight = function (b) { return is(b) ? CABA_H[0] : _bh.apply(this, arguments); };
     const _pk = pickHeight; pickHeight = function (b) { return is(b) ? CABA_H[1] : _pk.apply(this, arguments); };
     const _bz = bubbleZ; bubbleZ = function (b) { return is(b) ? CABA_H[2] : _bz.apply(this, arguments); };
     const _bk = bBK; bBK = function (s, b) { return is(b) ? null : _bk.apply(this, arguments); };
     const _so = smokeOf; smokeOf = function (def) { return def.gives !== 'cable' && _so.apply(this, arguments); };
-    const _dw = dayWins; dayWins = function (R, s, b) { return is(b) ? cabaWins().map((q) => (bTX(b, R.rot || 0) ? [q[1], q[0], q[2], !q[3], q[4], q[5]] : q)) : _dw.apply(this, arguments); };
+    const _dw = dayWins; dayWins = function (R, s, b) { return is(b) ? cabaWins(openTo(R, s, b)).map((q) => (bTX(b, R.rot || 0) ? [q[1], q[0], q[2], !q[3], q[4], q[5]] : q)) : _dw.apply(this, arguments); };
     // where a rope hangs, kept while nothing is built
-    const hang = (R, s, a, b) => {
+    const hang = (R, s, a, b, pyl) => {
       const key = s.ver + '|' + (s.tver || 0) + '|' + s.seed + '|' + (R.rel ? 1 : 0);
       if (!R.cabP || R.cabP.key !== key || R.cabP.size > 60) { R.cabP = new Map(); R.cabP.key = key; }
-      const k = [a.x, a.y, b.x, b.y].join();
+      const k = [a.x, a.y, b.x, b.y].join() + (pyl ? '|' + pyl : '');
       if (R.cabP.has(k)) return R.cabP.get(k);
       const occ = occMap(s), no = new Set((s.rail || []).concat(s.tram || [])), ht = (x, y) => (R.rel && !relOff() ? relAt(R.rel, x, y) : 0);
       const top = (x, y) => { const i = tileIdx(Math.min(MAP_W - 1, x | 0), Math.min(MAP_H - 1, y | 0)), q = occ[i] ? bById(s, occ[i]) : null; return q ? (is(q) ? 0.3 : bHeight(q)) : s.terrain[i] === FOREST ? 0.9 : s.terrain[i] === SEA ? 0.6 : 0.35; };
       const free = (x, y) => { if (!inMap(x, y)) return false; const i = tileIdx(x, y), t = s.terrain[i]; return !occ[i] && !s.road[i] && !no.has(i) && t !== SEA && t !== WATER; };
-      const p = cabProfile(a, b, ht, top, free); R.cabP.set(k, p); return p;
+      const p = cabProfile(a, b, ht, top, free, (x, y) => { const o = occ[tileIdx(Math.min(MAP_W - 1, x | 0), Math.min(MAP_H - 1, y | 0))]; return !!o && !is(bById(s, o)); }, pyl); R.cabP.set(k, p); return p;
     };
-    cabHang = (R, s, L) => hang(R, s, L.a, L.b);
+    cabHang = (R, s, L) => hang(R, s, L.a, L.b, L.pyl);
     const at = (R, q) => { const w = rotPt(R.rot || 0, q[0], q[1]); return PVF(w[0], w[1], q[2]); };
     const _ro = rbtObjs; rbtObjs = function (s) {
       const o = _ro.apply(this, arguments);
       if (!s.cab || !CABR) return o;
-      for (const L of cabAll(s)) for (const q of hang(CABR, s, L.a, L.b).pyl) { const x = Math.floor(q.x), y = Math.floor(q.y), h = Math.max(0.5, Math.round((q.z - q.z0) * 5) / 5); o.push({ k: 'cabpyl', h: h + 0.2, ph: h, dx: L.b.x - L.a.x, dy: L.b.y - L.a.y, x0: x, y0: y, x1: x + 1, y1: y + 1 }); }
+      for (const L of cabAll(s)) for (const q of hang(CABR, s, L.a, L.b, L.pyl).pyl) { const x = Math.floor(q.x), y = Math.floor(q.y), h = Math.max(0.5, Math.round((q.z - q.z0) * 5) / 5); o.push({ k: 'cabpyl', h: h + 0.2, ph: h, dx: L.b.x - L.a.x, dy: L.b.y - L.a.y, x0: x, y0: y, x1: x + 1, y1: y + 1 }); }
       return o;
     };
     let CABR = null;
@@ -61953,7 +62055,7 @@ const ISO = (() => {
       if (dash) g.setLineDash(dash);
       for (const e of sides) {
         g.beginPath();
-        for (let k = 0; ; k = Math.min(p.n, k + st)) { const f = k / p.n, q = cabPoint(p, f), c = at(R, [q[0] + nx * e, q[1] + ny * e, q[2]]); if (k) g.lineTo(c[0], c[1]); else g.moveTo(c[0], c[1]); if (k >= p.n) break; }
+        for (let k = 1, z = p.n - 1; ; k = Math.min(z, k + st)) { const f = k / p.n, q = cabPoint(p, f), c = at(R, [q[0] + nx * e, q[1] + ny * e, q[2]]); if (k > 1) g.lineTo(c[0], c[1]); else g.moveTo(c[0], c[1]); if (k >= z) break; }
         g.strokeStyle = col; g.lineWidth = w; g.stroke();
       }
       if (dash) g.setLineDash([]);
@@ -61991,7 +62093,7 @@ const ISO = (() => {
       pen(R.ctx, R.ox, R.oy, R.hw, R.dpr, R.rot);
       clouds(R, s, t);
       for (const L of cabAll(s)) {
-        const p = hang(R, s, L.a, L.b), w = Math.max(1, 1.5 * S), [nx, ny] = ropes(R, p, [1, -1], 'rgba(45,38,36,.9)', w);
+        const p = hang(R, s, L.a, L.b, L.pyl), w = Math.max(1, 1.5 * S), [nx, ny] = ropes(R, p, [1, -1], 'rgba(45,38,36,.9)', w);
         if (!L.up) continue;
         const d = rotDir(R.rot || 0, p.bx - p.ax, p.by - p.ay), n16 = Math.round(Math.atan2(d[1], d[0]) / (Math.PI / 8)), a = n16 * Math.PI / 8;
         for (const c of cabCabins(L, T)) {
@@ -62012,7 +62114,41 @@ const ISO = (() => {
       g.globalAlpha = 1; return r;
     };
     // the stroke: the rope as it will hang, its towers, what will be seen, the price
+    // a station as it will stand: its own picture, open to where the rope leaves
+    const stand = (R, s, q, to, bad) => {
+      diamond(R, q.x + 0.04, q.y + 0.04, q.x + 0.96, q.y + 0.96, bad ? 'rgba(196,85,63,.5)' : 'rgba(240,183,62,.5)', bad ? '#a33a28' : '#fffaf0', 2);
+      const v = vbox(R.rot || 0, q.x, q.y, q.x + 1, q.y + 1), m = PVF(v[0], v[1], R.rel && !relOff() ? relAt(R.rel, q.x + 0.5, q.y + 0.5) : 0), f = { id: 0, type: 'cablest', x: q.x, y: q.y, w: 1, h: 1, f: 0, level: 1, open: true, stock: {}, inp: {}, yard: 0, to };
+      sprDraw(R, bSprite(R, s, f), m[0], m[1], bad ? 0.45 : 0.85);
+    };
+    const line = (R, p, ok) => {
+      ropes(R, p, [0], 'rgba(255,250,240,.9)', 6); ropes(R, p, [0], ok ? CABA.red : '#8a8078', 2.6);
+      for (const q of p.pyl) { const a = at(R, [q.x, q.y, q.z0]), b = at(R, [q.x, q.y, q.z]); seg(a, b, '#fffaf0', 6); seg(a, b, CABA.steel, 3); circ(b[0], b[1], 3.5, '#f0b73e', '#3a3330', 1.2); }
+    };
+    // moving (ui/cable_ui.js): what she can take hold of, and while she holds it how all of it would stand, with the price
+    const grip = (R, x, y, h, big) => { const c = at(R, [x, y, R.rel && !relOff() ? relAt(R.rel, x, y) : 0]); circ(c[0], c[1], big ? 19 : 15, 'rgba(255,250,240,.95)', '#3a3330', 2); const g = R.ctx, r = big ? 9 : 7; g.beginPath(); for (const [u, v] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const X = c[0] + u * r, Y = c[1] + v * r; g.moveTo(c[0], c[1]); g.lineTo(X, Y); g.moveTo(X - u * 3.5 - v * 3.5, Y - v * 3.5 - u * 3.5); g.lineTo(X, Y); g.lineTo(X - u * 3.5 + v * 3.5, Y - v * 3.5 + u * 3.5); } g.strokeStyle = h.k === 'pyl' ? CABA.steel : '#a5402f'; g.lineWidth = 2.4; g.stroke(); R.cabH.push([c[0], c[1], h]); };
+    const moving = (R, s, ui) => {
+      const g = R.ctx, b0 = bById(s, ui.cabMv.id), hold = ui.stroke && ui.stroke.length ? cabMvNow(s, ui.stroke) : null;
+      g.setTransform(R.dpr, 0, 0, R.dpr, 0, 0);
+      if (!b0) return;
+      if (!hold) {
+        R.cabH = [];
+        const done = new Set();
+        for (const L of cabOf(s, b0)) {
+          const p = hang(R, s, L.a, L.b, L.pyl); ropes(R, p, [0], 'rgba(255,250,240,.9)', 5); ropes(R, p, [0], CABA.red, 2.4);
+          for (const q of p.pyl) grip(R, q.x, q.y, { k: 'pyl', l: [L.a.id, L.b.id], i: p.pyl.indexOf(q), all: p.pyl.map((v) => v.f) });
+          const e = [0.5, 0.42, 0.58, 0.35, 0.65].find((f) => p.pyl.every((q) => Math.abs(q.f / 1000 - f) * p.d > 1.6)) || 0.5;
+          grip(R, p.ax + (p.bx - p.ax) * e, p.ay + (p.by - p.ay) * e, { k: 'rope', l: [L.a.id, L.b.id] }, true);
+          for (const b of [L.a, L.b]) if (!done.has(b.id)) { done.add(b.id); grip(R, b.x + 0.5, b.y + 0.5, { k: 'st', id: b.id }, true); }
+        }
+        return;
+      }
+      const ok = !hold.why;
+      for (const q of hold.lines) line(R, hang(R, s, q.a, q.b, q.pyl), ok);
+      for (const q of hold.ends) stand(R, s, q, q.to, !ok);
+      const c = P(hold.x + 0.5, hold.y + 0.5, 1.2); uiDraw(R, labelSprite(R, hold.text, ok), clamp(c[0], 130, Math.max(130, R.w - 130)), Math.max(60, c[1] - 56));
+    };
     const _gd = ghostDraw; ghostDraw = function (R, s, ui, t) {
+      if (ui.tool === 'cable' && ui.cabMv) { moving(R, s, ui); return; }
       if (ui.tool !== 'cable') {
         const b = ui.sel && s.cab ? bById(s, ui.sel) : null, v = b && is(b) ? cabLook(s, b) : null;
         if (v) { R.ctx.setTransform(R.dpr, 0, 0, R.dpr, 0, 0); see(R, b, v.sights, t); }
@@ -62022,10 +62158,9 @@ const ISO = (() => {
       if (!st || !st.length) return;
       const pl = cabGhost(s, st), p = hang(R, s, pl.a, pl.b), ok = !pl.why, g = R.ctx;
       g.setTransform(R.dpr, 0, 0, R.dpr, 0, 0);
-      for (const q of [pl.a, pl.b]) diamond(R, q.x + 0.04, q.y + 0.04, q.x + 0.96, q.y + 0.96, q.why ? 'rgba(196,85,63,.5)' : 'rgba(240,183,62,.5)', q.why ? '#a33a28' : '#fffaf0', 2);
+      for (const [q, o] of [[pl.a, pl.b], [pl.b, pl.a]]) if (q.b) diamond(R, q.x + 0.04, q.y + 0.04, q.x + 0.96, q.y + 0.96, 'rgba(240,183,62,.5)', '#fffaf0', 2); else stand(R, s, q, pl.len > 1 ? o : null, !!q.why);
       if (pl.len > 1) {
-        ropes(R, p, [0], 'rgba(255,250,240,.9)', 6); ropes(R, p, [0], ok ? CABA.red : '#8a8078', 2.6);
-        for (const q of p.pyl) { const a = at(R, [q.x, q.y, q.z0]), b = at(R, [q.x, q.y, q.z]); seg(a, b, '#fffaf0', 6); seg(a, b, CABA.steel, 3); circ(b[0], b[1], 3.5, '#f0b73e', '#3a3330', 1.2); }
+        line(R, p, ok);
         if (ok) for (const q of [pl.a, pl.b]) if (q.sights && q.sights.length) see(R, q, q.sights, t);
       }
       const e = P(pl.b.x + 0.5, pl.b.y + 0.5, 1), text = pl.len <= 1 ? 'Draw it to where people should get off' : ok || /money/.test(pl.why) ? (ok ? '' : 'Not enough money · ') + money$(pl.cost) + (pl.guests ? ' · ' + plural(pl.guests, 'guest', 'guests') + ' a month' : '') : pl.why;
@@ -66637,6 +66772,70 @@ function awaNight(K, state, dark) {
 // a picture of the tower with the airship at its top: awThumb(fl, k, gas, width, height) -> a data URL (render/iso.js sets it)
 var awThumb;
 
+// ---- src/render/rope_plan.js
+// Where the towers of a cable car stand and how high: one rule for the map (render/cable_art.js) and the ride (tram/src/core/rope.js).
+// tom, 2 Jan 2027, with two pictures: "the cable car got built a bit stupidly": the station under a rock face, one huge tower right behind
+// it and the rope at 60 degrees. The old rule put a tower at the nearest free ground past the rock and made it as tall as the line of
+// sight asked. This one weighs every chain of towers (shortest path over places and heights): a tower costs, its height costs by the
+// square, a steep rope costs by the square, a scraped roof costs most; a station may stand higher and the rock before it may be cut.
+// All in metres. o: { q: metres a step, n: steps, g: ground [n + 1], roof: what the rope must clear whatever it takes, soft: what it should
+// clear over bare ground (a cutting does as well), ok(i): a tower may stand, za, zb: the rope at the stations as they stand, m0: level steps
+// at each end, sag: metres a metre squared, min: the lowest tower, lift, cut: metres at most, like: steps where towers are wanted,
+// must: only those }. Returns { P: [[step, height], ...] stations first and last, la, lb: metres the stations are raised }.
+function ropePlan(o) {
+  const { q, n, g, roof, soft, ok, za, zb } = o, m0 = o.m0 || 0, m1 = n - m0, lift = o.lift || 0, cut = o.cut || 0, like = new Set(o.like || []), must = !!o.must;
+  const UP = [0, 4, 9, 15, 22, 31, 43, 60, 85, 120], LF = [0, 3, 6, 9, 12, 16, 20].filter((v) => v <= lift), N = [];
+  const every = Math.max(1, Math.round(7 / q));
+  N.push({ i: m0, h: LF.map((v) => za + v), c: LF.map((v) => v * 2 + v * v * 0.4) });
+  for (let i = m0 + 1; i < m1; i++) {
+    const mine = like.has(i);
+    if (!mine && (must || i % every || !ok(i) || (i - m0) * q < 16 || (m1 - i) * q < 16)) continue;
+    const lo = Math.max(roof[i], soft[i], g[i] + o.min);
+    N.push({ i, mine, h: UP.map((v) => lo + v), c: UP.map((v) => { const t = lo + v - g[i]; return (mine ? 30 : like.size ? 75 : 55) + t * t / 30; }) });
+  }
+  N.push({ i: m1, h: LF.map((v) => zb + v), c: LF.map((v) => v * 2 + v * v * 0.4) });
+  const A = N.map((v) => ({ c: v.h.map(() => Infinity), p: v.h.map(() => null) })), deep = (k) => { const e = Math.min(k, n - k) * q; return e < 100 ? cut : 0; };
+  A[0].c = N[0].c.slice();
+  for (let b = 1; b < N.length; b++) {
+    const B = N[b];
+    for (let a = b - 1; a >= 0; a--) {
+      const F = N[a], w = B.i - F.i, m = w * q;
+      if (!must && m > 700 && a) break;
+      if (!must && m < 30 && a && b < N.length - 1) continue;
+      let base = m > 330 ? (m - 330) * (m - 330) / 90 : 0;
+      if (m < 60 && a && b < N.length - 1) base += (60 - m) * 2;
+      const st = w > 60 ? 2 : 1, S = o.sag * m * m * 4;
+      for (let y = 0; y < B.h.length; y++) for (let x = 0; x < F.h.length; x++) {
+        if (A[a].c[x] === Infinity) continue;
+        const s = Math.abs(B.h[y] - F.h[x]) / m, over = Math.max(0, s - 0.55);
+        let c = A[a].c[x] + base + B.c[y] + m * (s * s * 1.2 + over * over * 60);
+        if (c >= A[b].c[y]) continue;
+        const r = (B.h[y] - F.h[x]) / w;
+        for (let k = F.i + 1; k < B.i; k += st) {
+          const f = (k - F.i) / w, z = F.h[x] + r * (k - F.i) - S * f * (1 - f);
+          if (roof[k] > z) c += (roof[k] - z + 1) * q * st * 20;
+          else if (soft[k] > z) { const e = soft[k] - z, d = deep(k); c += q * st * (Math.min(e, d) * 0.5 + Math.max(0, e - d) * 20); }
+          if (c >= A[b].c[y]) break;
+        }
+        if (c < A[b].c[y]) { A[b].c[y] = c; A[b].p[y] = [a, x]; }
+      }
+      if (must && B.mine) break;
+      if (must && F.mine) break;
+    }
+  }
+  const P = []; let b = N.length - 1, y = 0;
+  for (let k = 1; k < N[b].h.length; k++) if (A[b].c[k] < A[b].c[y]) y = k;
+  for (let at = [b, y]; at; at = A[at[0]].p[at[1]]) P.unshift([N[at[0]].i, N[at[0]].h[at[1]]]);
+  return { P, la: P[0][1] - za, lb: P[P.length - 1][1] - zb, cost: A[b].c[y] };
+}
+// The rope at step i (any fraction): straight between the towers less its sag, led over each tower by a saddle r steps long.
+function ropeAt(P, q, sag, i, r) {
+  const line = (k) => { if (k <= P[0][0]) return P[0][1]; const e = P[P.length - 1]; if (k >= e[0]) return e[1]; let j = 1; while (P[j][0] < k) j++; const a = P[j - 1], b = P[j], w = b[0] - a[0], f = (k - a[0]) / w, m = w * q; return a[1] + (b[1] - a[1]) * f - sag * m * m * 4 * f * (1 - f); };
+  if (!r) return line(i);
+  let s = 0; for (let k = -4; k <= 4; k++) s += line(i + k * r / 4) * (5 - Math.abs(k)); return s / 25;
+}
+if (typeof module === 'object' && module && module.exports && typeof MAP_W === 'undefined') module.exports = { ropePlan, ropeAt };
+
 // ---- src/render/cable_art.js
 // The cable car drawn with the island's own pen (render/iso.js hands it over, as for the robotaxis): the station (1 x 1, an open
 // hall on posts with its great wheel), the towers, three kinds of cabins; and where the rope hangs (cabProfile), which the map, the
@@ -66645,35 +66844,18 @@ const CABA_H = [1.5, 0.9, 1.45];     // [the sprite's top, the tap's height, the
 const CABA = { red: '#cf4b38', cream: '#f6ecd4', wood: '#8a6040', steel: '#5b656b', stone: '#cbbfa6', roof: '#3d7f78', rope: '#3a3330', hang: 0.42, wheel: 0.86, clear: 0.8, span: 15, cols: ['#e0583e', '#f0b73e', '#3f9a8c', '#4a78b8', '#f6ecd4'] };
 ICONS.cable = 'M1 7.2 L22.600 1.400 L23 3.100 L13 5.800 V8.500 H18 C19.700 8.500 21 9.800 21 11.500 V18 C21 20 19.500 21.500 17.500 21.500 H6.500 C4.500 21.500 3 20 3 18 V11.500 C3 9.800 4.300 8.500 6 8.500 H11 V6.300 L1.400 8.900 Z M5 11 V15 H11 V11 Z M13 11 V15 H19 V11 Z';
 
-// Where a rope from a to b (tile corners { x, y }) hangs. ht(x, y): the land's height; top(x, y): how high what stands there reaches;
-// free(x, y): a tower may stand on that tile. Returns { n, z: heights every half tile, pyl: [{ k, x, y, z0, z }] }: the lowest line over the towers
-// that clears land, roofs and trees, each tower moved to the nearest free ground, a little slack between them.
-function cabProfile(a, b, ht, top, free) {
-  const ax = a.x + 0.5, ay = a.y + 0.5, bx = b.x + 0.5, by = b.y + 0.5, d = Math.hypot(bx - ax, by - ay), n = Math.max(2, Math.round(d * 2)), at = (k) => [ax + (bx - ax) * k / n, ay + (by - ay) * k / n];
-  const g = [], need = [];
-  for (let k = 0; k <= n; k++) { const [x, y] = at(k); g.push(ht(x, y)); const e = Math.min(k, n - k); need.push(e < 3 ? -9 : g[k] + top(x, y) + Math.min(CABA.clear, 0.12 + (e - 3) * 0.09)); }
-  const z0 = g[0] + CABA.wheel, z1 = g[n] + CABA.wheel, ok = (k) => k >= 3 && k <= n - 3 && free(Math.floor(at(k)[0]), Math.floor(at(k)[1]));
-  // the towers: first where the hull over all that is in the way bends
-  let P = [[0, z0]];
-  const H = [];
-  for (let k = 0; k <= n; k++) { const p = [k, k === 0 ? z0 : k === n ? z1 : need[k]]; while (H.length > 1) { const [q, r] = [H[H.length - 2], H[H.length - 1]]; if ((r[1] - q[1]) * (p[0] - q[0]) <= (p[1] - q[1]) * (r[0] - q[0])) H.pop(); else break; } H.push(p); }
-  const line = (L, k) => { let i = 1; while (i < L.length - 1 && L[i][0] < k) i++; const [p, q] = [L[i - 1], L[i]], f = (k - p[0]) / Math.max(1e-6, q[0] - p[0]), s = (q[0] - p[0]) / 2; return p[1] + (q[1] - p[1]) * f - 0.0026 * s * s * 4 * f * (1 - f); };
-  const near = (k, lo, hi) => { for (let e = 0; e <= 12; e++) for (const j of [k - e, k + e]) if (j > lo && j < hi && ok(j)) return j; return -1; };
-  for (const [k] of H.slice(1, -1)) { const last = P[P.length - 1][0], j = near(k, last + 5, n - 3); if (j > 0) P.push([j, Math.max(line(H, j), need[j])]); }
-  P.push([n, z1]);
-  // long spans get one between, where there is ground for it
-  for (let i = 1; i < P.length; i++) { const w = P[i][0] - P[i - 1][0]; if (w <= CABA.span * 2) continue; const j = near(Math.round((P[i][0] + P[i - 1][0]) / 2), P[i - 1][0] + 8, P[i][0] - 8); if (j > 0) { P.splice(i, 0, [j, Math.max(need[j], line(P, j) + 0.1)]); i--; } }
-  // and every one as tall as the rope between needs
-  for (let t = 0; t < 12; t++) {
-    let worst = 0, w = -1;
-    for (let k = 2; k <= n - 2; k++) { const e = need[k] - line(P, k); if (e > worst + 0.02) { worst = e; w = k; } }
-    if (w < 0) break;
-    let i = 1; while (i < P.length - 1 && P[i][0] < w) i++;
-    const A = P[i - 1], B = P[i], f = (w - A[0]) / (B[0] - A[0]);
-    if (i - 1 > 0 && (f < 0.5 || i === P.length - 1)) A[1] += worst / Math.max(0.55, 1 - f); else if (i < P.length - 1) B[1] += worst / Math.max(0.55, f); else break;
-  }
-  const z = []; for (let k = 0; k <= n; k++) z.push(line(P, k));
-  return { ax, ay, bx, by, d, n, z, g, pyl: P.slice(1, -1).map(([k, h]) => { const [x, y] = at(k); return { k, x, y, z0: g[k], z: h }; }) };
+// Where a rope from a to b (tile corners { x, y }) hangs. ht(x, y): the land's height; top(x, y): how high what stands there reaches, in tiles;
+// free(x, y): a tower may stand on that tile; solid(x, y): a house is there; pyl: the towers she placed by hand, in thousandths of the way.
+// Returns { n, z: heights every half tile, pyl: [{ k, f, x, y, z0, z }] }. The rule is render/rope_plan.js, the same as in the 3D ride.
+function cabProfile(a, b, ht, top, free, solid, pyl) {
+  const ax = a.x + 0.5, ay = a.y + 0.5, bx = b.x + 0.5, by = b.y + 0.5, d = Math.hypot(bx - ax, by - ay), n = Math.max(2, Math.round(d * 2)), at = (k) => [ax + (bx - ax) * k / n, ay + (by - ay) * k / n], T = 24, q = d * T / n;
+  const g = [], roof = [], soft = [];
+  for (let k = 0; k <= n; k++) { const [x, y] = at(k), e = Math.min(k, n - k), h = ht(x, y), z = e < 3 ? -999 : (h + top(x, y) + Math.min(CABA.clear, 0.12 + (e - 3) * 0.09)) * T; g.push(h * T); roof.push(solid(x, y) ? z : -999); soft.push(z); }
+  const ok = (k) => k >= 3 && k <= n - 3 && free(Math.floor(at(k)[0]), Math.floor(at(k)[1])), like = [];
+  for (const f of pyl || []) for (let e = 0; e <= 4; e++) { const k = [Math.round(f * n / 1000) - e, Math.round(f * n / 1000) + e].find((v) => ok(v)); if (k !== undefined) { if (!like.includes(k)) like.push(k); break; } }
+  const sag = 0.0026 / T, { P } = ropePlan({ q, n, g, roof, soft, ok, za: g[0] + CABA.wheel * T, zb: g[n] + CABA.wheel * T, sag, min: 16, like: like.sort((u, v) => u - v), must: like.length > 0 });
+  const z = []; for (let k = 0; k <= n; k++) z.push(ropeAt(P, q, sag, k, Math.min(0.7, k, n - k)) / T);
+  return { ax, ay, bx, by, d, n, z, g: g.map((v) => v / T), pyl: P.slice(1, -1).map(([k]) => { const [x, y] = at(k); return { k, f: Math.round(k * 1000 / n), x, y, z0: g[k] / T, z: z[k] }; }) };
 }
 // The point f (0..1) along it: [x, y, z].
 function cabPoint(p, f) { const q = Math.max(0, Math.min(0.99999, f)) * p.n, k = q | 0, e = q - k; return [p.ax + (p.bx - p.ax) * f, p.ay + (p.by - p.ay) * f, p.z[k] + (p.z[k + 1] - p.z[k]) * e]; }
@@ -66685,26 +66867,30 @@ function cabCabins(L, T) {
   return [{ f, side: 1, i: 0 }, { f: 1 - f, side: -1, i: 1 }];
 }
 
-function cabaStation(K, old) {
-  const { P, S, poly, seg, circ, INK } = K, wall = old ? CABA.cream : '#eef1ec', roof = old ? CABA.red : CABA.roof;
+// The station, open to where its rope leaves: k 0: towards +x as she looks at it (lower right), 1: +y (lower left), 2: -x, 3: -y. Away from her
+// one sees its back wall, its door and windows; towards her the hall, the wheel and the platform.
+function cabaStation(K, old, k = 1) {
+  const { P, S, poly, seg, circ, INK } = K, wall = old ? CABA.cream : '#eef1ec', roof = old ? CABA.red : CABA.roof, post = old ? CABA.wood : CABA.steel, rail = old ? '#f8f0dc' : '#cfd6d4', X = k % 2 === 0;
+  // a point of the plan drawn for +y, turned
+  const box = (x, y, w, d, z, h, c) => { if (k === 3) y = 1 - y - d; if (X) { [x, y, w, d] = [y, x, d, w]; if (k === 2) x = 1 - x - w; } K.boxAt(x, y, w, d, z, h, c); };
+  const at = (x, y, z) => { if (k === 3) y = 1 - y; if (X) { [x, y] = [y, x]; if (k === 2) x = 1 - x; } return P(x, y, z); };
+  const wheel = () => { const c = P(0.5, 0.5, 0.7); circ(c[0], c[1], 11 * S, null, '#8c2f22', 3.4 * S); circ(c[0], c[1], 11 * S, null, CABA.red, 2.2 * S); for (let i = 0; i < 6; i++) { const a = i * Math.PI / 6; seg([c[0] - Math.cos(a) * 10 * S, c[1] - Math.sin(a) * 10 * S], [c[0] + Math.cos(a) * 10 * S, c[1] + Math.sin(a) * 10 * S], '#a5402f', 1 * S); } circ(c[0], c[1], 2.6 * S, '#f0b73e', INK, 0.8 * S); };
+  const house = () => box(0.12, 0.1, 0.76, 0.28, 0.16, 0.74, wall);
+  const posts = (L) => { for (const [x, y] of L) box(x - 0.035, y - 0.035, 0.07, 0.07, 0.16, 0.76, post); };
+  const rails = () => { for (const [p, q] of [[[0.16, 0.84], [0.34, 0.84]], [[0.66, 0.84], [0.84, 0.84]], [[0.84, 0.84], [0.84, 0.42]], [[0.16, 0.84], [0.16, 0.42]]]) for (const z of [0.24, 0.33]) seg(at(p[0], p[1], z), at(q[0], q[1], z), rail, 1.3 * S); };
   K.boxShadow(0.1, 0.1, 0.9, 0.9, 0.9);
   K.boxAt(0.08, 0.08, 0.84, 0.84, 0, 0.16, CABA.stone);
-  // the back half is closed: the engine; the front is open to the rope
-  K.boxAt(0.12, 0.12, 0.76, 0.26, 0.16, 0.74, wall);
-  const c = P(0.5, 0.52, 0.66);
-  // the great wheel stands in the hall
-  circ(c[0], c[1], 11.5 * S, null, '#8c2f22', 3.4 * S); circ(c[0], c[1], 11.5 * S, null, CABA.red, 2.2 * S);
-  for (let k = 0; k < 6; k++) { const a = k * Math.PI / 6; seg([c[0] - Math.cos(a) * 10.5 * S, c[1] - Math.sin(a) * 10.5 * S], [c[0] + Math.cos(a) * 10.5 * S, c[1] + Math.sin(a) * 10.5 * S], '#a5402f', 1 * S); }
-  circ(c[0], c[1], 2.6 * S, '#f0b73e', INK, 0.8 * S);
-  for (const [x, y] of [[0.84, 0.4], [0.16, 0.84], [0.84, 0.84]]) K.boxAt(x - 0.035, y - 0.035, 0.07, 0.07, 0.16, 0.76, old ? CABA.wood : CABA.steel);
-  // railings, steps
-  for (const [p, q] of [[[0.16, 0.84], [0.42, 0.84]], [[0.62, 0.84], [0.84, 0.84]], [[0.84, 0.84], [0.84, 0.44]]]) for (const z of [0.24, 0.33]) seg(P(p[0], p[1], z), P(q[0], q[1], z), old ? '#f8f0dc' : '#cfd6d4', 1.3 * S);
-  K.boxAt(0.43, 0.9, 0.18, 0.08, 0, 0.08, K.dk(CABA.stone, 0.08));
-  K.gableX(0.1, 0.1, 0.8, 0.8, 0.92, 0.3, 0.07, roof, wall);
+  if (k < 2) { house(); posts([[0.16, 0.5]]); wheel(); rails(); posts([[0.84, 0.5], [0.16, 0.84], [0.84, 0.84]]); }
+  else { posts([[0.16, 0.84], [0.84, 0.84]]); rails(); wheel(); posts([[0.16, 0.5], [0.84, 0.5]]); house();
+    // the back: a door, two windows, steps
+    const face = (x0, x1, z0, z1, c) => poly([at(x0, 0.1, z0), at(x1, 0.1, z0), at(x1, 0.1, z1), at(x0, 0.1, z1)], c, INK, 0.7 * S);
+    face(0.43, 0.57, 0.16, 0.56, old ? '#8a4b35' : CABA.steel); for (const x of [0.2, 0.66]) face(x, x + 0.14, 0.42, 0.66, '#8fb9c0'); box(0.41, 0.02, 0.18, 0.08, 0, 0.1, K.dk(CABA.stone, 0.08)); }
+  // the roof's ridge runs with the rope
+  if (X) K.gableX(0.1, 0.1, 0.8, 0.8, 0.92, 0.3, 0.07, roof, wall); else K.gableY(0.1, 0.1, 0.8, 0.8, 0.92, 0.3, 0.07, roof, wall);
   const f = P(0.5, 0.5, 1.22), g = P(0.5, 0.5, 1.44); seg(f, g, INK, 1.2 * S); poly([g, [g[0] + 9 * S, g[1] + 2.5 * S], [g[0], g[1] + 5.5 * S]], '#f0b73e', INK, 0.7 * S);
 }
-// The evening's windows: [x, y, z, on the front face, width, height].
-function cabaWins() { return [[0.3, 0.38, 0.6, true, 0.14, 0.2], [0.7, 0.38, 0.6, true, 0.14, 0.2], [0.88, 0.24, 0.6, false, 0.1, 0.18]]; }
+// The evening's windows, by the side the hall is open to: [x, y, z, on the front face, width, height].
+function cabaWins(k = 1) { return k === 1 ? [[0.3, 0.38, 0.6, true, 0.14, 0.2], [0.7, 0.38, 0.6, true, 0.14, 0.2]] : k === 0 ? [[0.38, 0.3, 0.6, false, 0.14, 0.2], [0.38, 0.7, 0.6, false, 0.14, 0.2]] : k === 3 ? [[0.27, 0.9, 0.54, true, 0.14, 0.22], [0.73, 0.9, 0.54, true, 0.14, 0.22]] : [[0.9, 0.27, 0.54, false, 0.14, 0.22], [0.9, 0.73, 0.54, false, 0.14, 0.22]]; }
 // A tower h tiles tall: four legs drawn together, a cross beam along the rope's own cross direction (sx, sy).
 function cabaPylon(K, h, sx, sy, old) {
   const { P, S, seg, circ } = K, col = old ? '#7c5a3e' : '#6b777c', lt = old ? '#a17a55' : '#9aa6aa', w = Math.min(0.24, 0.13 + h * 0.022), t = 0.06, c = [0.5, 0.5];
@@ -66732,10 +66918,12 @@ function cabaCabin(K, kind, fx, fy, v, lit) {
 }
 // where a standing rope hangs on the map R (render/iso.js fills it in)
 var cabHang;
+// The land's heights for one call of the rules (sim/cable.js cabSteep).
+function cabWith(fn) { cabHgt = typeof slHeights === 'function' ? slHeights() : null; try { return fn(); } finally { cabHgt = null; } }
 // The plan of the stroke in her hand, worked out once while neither end nor the island changes.
 function cabGhost(s, st) {
   const a = st[0], b = st[st.length - 1], k = [a, b, s.ver, Math.round(s.money)].join(), c = simCache(s);
-  if (!c.cabG || c.cabG.k !== k) { const p = cabPlan(s, a % MAP_W, (a / MAP_W) | 0, b % MAP_W, (b / MAP_W) | 0); p.k = k; c.cabG = p; }
+  if (!c.cabG || c.cabG.k !== k) { const p = cabWith(() => cabPlan(s, a % MAP_W, (a / MAP_W) | 0, b % MAP_W, (b / MAP_W) | 0)); p.k = k; c.cabG = p; }
   return c.cabG;
 }
 
@@ -70335,9 +70523,12 @@ function inputInit(canvas) {
       return;
     }
     gesture = { kind: 'press', x0: p.x, y0: p.y, grab: screenToTile(APP.R, APP.view, p.x, p.y), moved: false, t0: performance.now() };
-    if (APP.ui.tool === 'road' || APP.ui.tool === 'tram' || APP.ui.tool === 'rail' || APP.ui.tool === 'belt' || APP.ui.tool === 'lane' || APP.ui.tool === 'canal' || APP.ui.tool === 'otlane' || APP.ui.tool === 'cable') {
+    if (APP.ui.tool === 'road' || APP.ui.tool === 'tram' || APP.ui.tool === 'rail' || APP.ui.tool === 'belt' || APP.ui.tool === 'lane' || APP.ui.tool === 'canal' || APP.ui.tool === 'otlane' || (APP.ui.tool === 'cable' && (!APP.ui.cabMv || cabMvTake(p)))) {
       const t = tileAt(p.x, p.y);
       if (inMap(t.x, t.y)) { APP.ui.strokeA = tileIdx(t.x, t.y); APP.ui.strokeAxis = ''; strokeTo(t.x, t.y); gesture.kind = 'road'; }
+    } else if (APP.ui.cabMv && APP.ui.tool === 'cable') {
+      // moving a cable car: a drag beside its handles moves the map
+      gesture.canPan = true;
     } else if (APP.ui.tool === 'remove' && unroadStart(p, gesture)) {
       // A6: a press with Remove on a road: a drag along it takes a stretch away (roads_ui.js); no drag: the old tap
     } else if (typeof calmPaintDown === 'function' && calmPaintDown(p)) {
@@ -104719,8 +104910,9 @@ function cabuUse(s) {
 }
 // Her finger lifts: { built, cost, why, lane } as ui/input.js reads it.
 function cabStroke(s, st) {
+  if (APP.ui.cabMv) return cabMvDrop(s, st);
   if (st.length < 2) return { built: 0, cost: 0, why: 'Draw it from where people live to where they should get off' };
-  const a = st[0], b = st[st.length - 1], r = cabBuild(s, a % MAP_W, (a / MAP_W) | 0, b % MAP_W, (b / MAP_W) | 0);
+  const a = st[0], b = st[st.length - 1], r = cabWith(() => cabBuild(s, a % MAP_W, (a / MAP_W) | 0, b % MAP_W, (b / MAP_W) | 0));
   if (!r.ok) { audioCue('error'); return { built: 0, cost: 0, why: r.why }; }
   cabuUndoSet(r.undo.cost, 'Undo cable car', { cab: r.undo });
   return { built: r.plan.len, cost: r.cost, why: '', lane: true };
@@ -104735,18 +104927,85 @@ function cabuUndoSet(money, what, more) {
   const _u = roadUndo;
   roadUndo = function () {
     const s = APP.state, u = APP.ui.undo;
-    if (!u || !(u.cab || u.cabK)) return _u.apply(this, arguments);
+    if (!u || !(u.cab || u.cabK || u.cabM)) return _u.apply(this, arguments);
     APP.ui.undo = null;
     let ok = true, at = null;
-    if (u.cab) { at = bById(s, u.cab.line[1]); ok = cabUnbuild(s, u.cab); }
+    if (u.cabM) { ok = cabMoveBack(s, u.cabM); at = u.cabM.at[0] ? bById(s, u.cabM.at[0][0]) : null; }
+    else if (u.cab) { at = bById(s, u.cab.line[1]); ok = cabUnbuild(s, u.cab); }
     else { const L = s.cab && s.cab.l.find(([i, j]) => i === u.cabK[0] && j === u.cabK[1]); ok = !!L; if (L) { at = bById(s, L[1]); L[2] = u.cabK[2]; s.money += u.money; s.ver++; } }
-    if (!ok) toastShow('Somebody lives by it already.');
-    else { if (at) floaterAdd(at.x + 0.5, at.y + 0.5, '+$' + u.money.toLocaleString('en-US'), '#2e8b3e'); audioCue('remove'); if (APP.ui.sel && !bById(s, APP.ui.sel)) cardClose(); }
+    if (!ok) toastShow(u.cabM ? 'Its old place is taken.' : 'Somebody lives by it already.');
+    else { if (at && u.money) floaterAdd(at.x + 0.5, at.y + 0.5, (u.money < 0 ? '−$' : '+$') + Math.abs(u.money).toLocaleString('en-US'), u.money < 0 ? '#c0392b' : '#2e8b3e'); audioCue('remove'); if (APP.ui.sel && !bById(s, APP.ui.sel)) cardClose(); }
     roadUndoRender(); guideRender(); APP.cardKey = ''; cardRender(); calmCardSync(true);
   };
   const _ts = toolSet;
-  toolSet = function (tool) { const u = APP.ui.undo; const r = _ts.apply(this, arguments); if (u && (u.cab || u.cabK) && performance.now() - u.t < UNDO_MS && !APP.ui.undo && ['look', 'cable', 'casita'].includes(tool)) { APP.ui.undo = u; roadUndoRender(); } return r; };
+  toolSet = function (tool) { const u = APP.ui.undo; const r = _ts.apply(this, arguments); if (u && (u.cab || u.cabK || u.cabM) && performance.now() - u.t < UNDO_MS && !APP.ui.undo && ['look', 'cable', 'casita'].includes(tool)) { APP.ui.undo = u; roadUndoRender(); } return r; };
 }
+
+// ---------- moving ----------
+// tom, 2 Jan 2027: "it got built a bit stupidly and it cannot be moved". "Move it" on a station's card: handles on its stations, its towers and the
+// middle of its rope. She drags one; the map shows how all of it would stand and the price; letting go moves it, Undo takes it back. The
+// tool stays until Done, so that she can try. Beside the handles a drag moves the map.
+function cabMvStart(id) {
+  const s = APP.state, b = bById(s, id);
+  if (!b || !cabOf(s, b).length) return false;
+  cardClose(); toolSet('cable');
+  APP.ui.cabMv = { id, h: null };
+  APP.ui.hint = { key: 'cabmove', text: 'Drag a station, a tower or the middle of the rope. The price shows before you let go.', btn: 'Done', act: { tool: 'look' } };
+  barBuild(); guideRender();
+  // all of it in sight
+  const L = cabOf(s, b)[0], el = $('map').getBoundingClientRect(), out = [L.a, L.b].some((o) => { const q = tileToScreen(APP.R, APP.view, o.x + 0.5, o.y + 0.5); return q.x < 40 || q.x > el.width - 40 || q.y < 210 || q.y > el.height - 260; });
+  if (out) cameraFlyTo((L.a.x + L.b.x) / 2 + 0.5, (L.a.y + L.b.y) / 2 + 0.5);
+  return true;
+}
+// A press at p: the handle under it, if any (render/iso.js leaves them in R.cabH).
+function cabMvTake(p) {
+  const M = APP.ui.cabMv, q = ((APP.R && APP.R.cabH) || []).map((c) => [Math.hypot(c[0] - p.x, c[1] - p.y), c[2]]).sort((a, b) => a[0] - b[0])[0];
+  M.h = q && q[0] <= 30 ? q[1] : null; M.now = null;
+  return !!M.h;
+}
+// What the drag from tile st[0] to the last would do: { why, text, lines: [{ a, b, pyl }], ends: [{ x, y, to }], x, y, do(): the move }.
+function cabMvNow(s, st) {
+  const M = APP.ui.cabMv, h = M.h, i0 = st[0], i1 = st[st.length - 1], k = [i0, i1, s.ver, Math.round(s.money)].join();
+  if (!h) return null;
+  if (M.now && M.now.k === k) return M.now;
+  const x = i1 % MAP_W, y = (i1 / MAP_W) | 0, x0 = i0 % MAP_W, y0 = (i0 / MAP_W) | 0, o = { k, x, y, why: '', text: '', lines: [], ends: [], do: null };
+  if (h.k === 'pyl') {
+    const L = cabAll(s).find((q) => q.a.id === h.l[0] && q.b.id === h.l[1]);
+    if (!L) return null;
+    const dx = L.b.x - L.a.x, dy = L.b.y - L.a.y, f = h.all[h.i] + Math.round(1000 * ((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy)), e = 2000 / L.len, pyl = h.all.slice();
+    pyl[h.i] = Math.max(e, Math.min(1000 - e, f)); pyl.sort((a, b) => a - b);
+    o.lines.push({ a: L.a, b: L.b, pyl }); o.still = i0 === i1;
+    const p = cabHang(APP.R, s, { a: L.a, b: L.b, pyl }), at = p.pyl.map((q) => q.f);
+    o.text = at.length < pyl.length ? 'No ground for a tower here' : 'The tower here · free';
+    if (at.length < pyl.length) o.why = o.text;
+    o.do = () => cabTowers(s, h.l, at);
+  } else {
+    const sb = h.k === 'st' ? bById(s, h.id) : null, what = sb ? { id: h.id, x: sb.x + x - x0, y: sb.y + y - y0 } : { l: h.l, dx: x - x0, dy: y - y0 }, p = cabMovePlan(s, what);
+    o.why = p.why; o.still = p.still;
+    for (const q of p.lines) o.lines.push({ a: q.a, b: q.b, pyl: h.k === 'rope' && q.L.a.id === h.l[0] && q.L.b.id === h.l[1] ? q.L.pyl : null });
+    for (const [b, X, Y] of p.at) { const L = p.lines.find((q) => q.L.a === b || q.L.b === b); o.ends.push({ x: X, y: Y, to: L ? (L.L.a === b ? L.b : L.a) : null }); }
+    o.text = p.why || (p.still ? 'Drag it to its new place' : p.cost < 0 ? 'Move here · ' + money$(-p.cost) + ' comes back' : 'Move here · ' + money$(p.cost));
+    o.do = () => cabMove(s, what);
+  }
+  return (M.now = o);
+}
+// Her finger lifts.
+function cabMvDrop(s, st) {
+  const M = APP.ui.cabMv, q = cabMvNow(s, st);
+  M.h = null; M.now = null;
+  if (!q || q.still) return { built: 0, cost: 0, why: '', lane: true };
+  const r = q.why ? { ok: false, why: q.why } : q.do();
+  if (!r.ok) { audioCue('error'); return { built: 0, cost: 0, why: r.why, lane: true }; }
+  cabuUndoSet(r.cost, 'Undo the move', { cabM: r.undo });
+  if (!r.cost) audioCue('place');
+  return { built: r.cost ? 1 : 0, cost: r.cost, why: '', lane: true };
+}
+{
+  const _ts = toolSet;
+  toolSet = function () { if (APP.ui.cabMv) { APP.ui.cabMv = null; if (APP.ui.hint && APP.ui.hint.key === 'cabmove') APP.ui.hint = null; } return _ts.apply(this, arguments); };
+}
+
+if (typeof whyNow === 'function') { const _wn = whyNow; whyNow = function (s, id) { return id === 'cable' && APP.ui.cabMv ? 'Drag a station, a tower or the middle of the rope to move it. The price shows before you let go.' : _wn.apply(this, arguments); }; }
 
 // ---------- the card ----------
 function cabuSights(L) { const n = L.map((v) => v.n); return n.length < 2 ? n.join('') : n.length === 2 ? n.join(' and ') : n[0] + ', ' + n[1] + ' and ' + (n.length - 2) + ' more'; }
@@ -104776,9 +105035,10 @@ function cabuTop(s, b) { const L = cabOf(s, b)[0]; return !!L && (s.terrain[tile
     const o = all.map((L) => cabOffer(s, L)).find(Boolean);
     if (o) B.push({ sel: 'x-cabk', label: o.name + ' · ' + money$(o.cost), cls: 'fixb' });
     if (all.length && typeof cabRideOpen === 'function') B.push({ sel: 'x-cabr', label: 'Ride the cabin', cls: '' });
+    if (cabOf(s, b).length) B.push({ sel: 'x-cabm', label: 'Move it', cls: '' });
     if (cabuTop(s, b) && all.length) B.push({ tool: 'casita', at: [b.x, b.y], label: 'A home up here', cls: '' });
     else B.push({ tool: 'cable', at: null, label: 'Draw another', cls: '' });
-    m.btns = B.slice(0, 3);
+    m.btns = B.slice(0, 4);
     return m;
   };
   const _ch = cardHtml;
@@ -104797,10 +105057,11 @@ function cabuTop(s, b) { const L = cabOf(s, b)[0]; return !!L && (s.terrain[tile
   reachPicture = function (s, b) { return b && b.type === 'cablest' ? null : _rp.apply(this, arguments); };
   document.addEventListener('click', (e) => {
     const t = e.target.closest && e.target.closest('#calmCard button');
-    if (!t || !/^x-cab[kr]$/.test(t.dataset.src || '')) return;
+    if (!t || !/^x-cab[krm]$/.test(t.dataset.src || '')) return;
     e.stopPropagation();
     const s = APP.state, b = bById(s, APP.ui.sel);
     if (!b) return;
+    if (t.dataset.src === 'x-cabm') { cabMvStart(b.id); return; }
     if (t.dataset.src === 'x-cabr') { cabRideOpen(b.id); return; }
     const L = cabOf(s, b).find((q) => cabOffer(s, q)), k = L && L.k, r = L ? cabUpgrade(s, L) : { ok: false, why: 'Not now' };
     if (!r.ok) { toastShow(r.why + '.'); audioCue('error'); return; }
@@ -104820,6 +105081,8 @@ function cabuTop(s, b) { const L = cabOf(s, b)[0]; return !!L && (s.terrain[tile
     return _tp.apply(this, arguments);
   };
 }
+// where the map shows the towers of this station's ropes: the ride puts them there too
+function cabuPyl(s, b) { return b && APP.R && typeof cabHang === 'function' ? cabOf(s, b).map((L) => [L.a.id, L.b.id, cabHang(APP.R, s, L).pyl.map((q) => q.f)]) : []; }
 // the ride through the clouds (tram/src/cable.js, a page of its own)
 function cabRideOpen(id, open) {
   const s = APP.state, b = bById(s, id), see = [];
@@ -104830,7 +105093,7 @@ function cabRideOpen(id, open) {
     const i = tileIdx(o.x, o.y), t = s.terrain[i]; if (t !== MOUNTAIN) s.terrain[i] = HILL;
     try { for (const q of cabSights(s, o.x, o.y)) if (!see.some((v) => v[0] === q.n)) see.push([q.n, Math.round(q.x), Math.round(q.y)]); } finally { s.terrain[i] = t; }
   }
-  localStorage.setItem('isla-cable-v1', JSON.stringify({ see })); } catch (e) { /* then without names */ }
+  localStorage.setItem('isla-cable-v1', JSON.stringify({ see, pyl: cabuPyl(s, b) })); } catch (e) { /* then without names */ }
   const to = 'tram/index.html?cable&at=' + id;
   if (open) open(to); else window.location.href = to;
 }
@@ -106643,7 +106906,7 @@ function dmKick() { if (!DM.raf && typeof requestAnimationFrame === 'function') 
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.29';
+const GAME_V = '64.30';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
