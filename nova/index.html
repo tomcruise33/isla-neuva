@@ -37151,9 +37151,9 @@ function gdView(state) {
 // An island without a Guard house hears nothing and is never raided, as before. Kill switch TUNE.alarmOff.
 TUNE.alarmOff = false;
 // Talks that cost 5 % of every sale, and respect for who holds (AL.cut, AL.safe, AL.foe, AL.rep). true: as in v64.29, a sum at once
-// (AL.share of the damage, at most AL.purse of her money) and no respect. The numbers are the coordinator's pick, tom has not confirmed them. Released as true: no price
-// changes without tom's yes.
-TUNE.alarmTradeOff = true;
+// (AL.share of the damage, at most AL.purse of her money) and no respect. tom chose the 5 % and the 1 % on a card,
+// 2 Jan 2027, 10:37 UTC; the 8 % (weaker foes) is ours.
+TUNE.alarmTradeOff = false;
 const AL = { rumour: 4, talk: 24, share: 0.4, least: 300, purse: 0.25, cut: 0.05, rep: 3, foe: 0.08, safe: 0.01, units: 4, guns: 3, build: 3 };
 // id: [the rumour, who comes, as the title of the card]
 const AL_SAY = {
@@ -107110,7 +107110,7 @@ function dmKick() { if (!DM.raf && typeof requestAnimationFrame === 'function') 
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.32';
+const GAME_V = '64.33';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
