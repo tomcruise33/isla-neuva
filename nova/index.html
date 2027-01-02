@@ -38526,19 +38526,24 @@ moneyKey('fkWorks', { label: 'Public works' });
 // - A new home needs a free way: over grass, sand or through trees, not through a building. Once it stands it is never
 //   cut off by a building put on its path: people then pass between the houses.
 // - Lots by a road come first in every list, and the ground a dead end would run on into stays free (sim/land.js landStubs).
+// - A farm track (tom, 2 Jan 2027, at a grove beside a curved road: "aha, so it is not a road"): a curve runs over the corners
+//   of tiles, so the eye cannot tell what touches it. What her hand builds (fields, works, services) with FOOT.track tiles
+//   to a road, one free tile between, or corner to corner, counts as joined, and its track appears by itself. Carts stop
+//   where it meets the road. b.ft = 1 marks such a building (saved); what stood without a road before is as it was, except
+//   what waits for a road (b.nr, sim/noroad.js). Planners and advice still look for lots by a road. TUNE.trackOff.
 // TUNE.footOff = as before (a home beyond a road then counts as one without a road; none is removed).
-const FOOT = { far: 3, keep: 5 };
+const FOOT = { far: 3, keep: 5, track: 2 };
 if (TUNE.footOff === undefined) TUNE.footOff = false;
 let footAppend = false;
 
 // The way from a home's plot to its nearest road: { ents: road tiles, path: tiles from the home to the road } or null.
 // strict: no building in the way.
-function footFind(s, b, strict) {
+function footFind(s, b, strict, far) {
   const occ = strict ? occMap(s) : null, own = (x, y) => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h;
   const from = new Map(), ents = [];
   let cur = [];
   for (let y = b.y; y < b.y + b.h; y++) for (let x = b.x; x < b.x + b.w; x++) { cur.push(tileIdx(x, y)); from.set(tileIdx(x, y), -1); }
-  for (let k = 1; k <= FOOT.far && cur.length && !ents.length; k++) {
+  for (let k = 1; k <= (far || FOOT.far) && cur.length && !ents.length; k++) {
     const next = [];
     for (const i of cur) for (const [dx, dy] of DIRS4) {
       const x = i % MAP_W + dx, y = ((i / MAP_W) | 0) + dy;
@@ -38546,7 +38551,7 @@ function footFind(s, b, strict) {
       const j = tileIdx(x, y);
       if (from.has(j)) continue;
       if (s.road[j]) { from.set(j, i); ents.push(j); continue; }
-      if (terrNoBuild(s.terrain[j]) || !tileOpenAt(s, j) || (occ && occ[j])) continue;
+      if (terrNoBuild(s.terrain[j]) || !tileOpenAt(s, j) || (occ && occ[j]) || (far && typeof railAt === 'function' && railAt(s, j))) continue;
       from.set(j, i); next.push(j);
     }
     cur = next;
@@ -38556,15 +38561,18 @@ function footFind(s, b, strict) {
   for (let i = ents[0]; i >= 0; i = from.get(i)) path.push(i);
   return { ents, path: path.reverse() };
 }
+// The track of a building that has one, or of a lot in her hand ({ x, y, w, h }); null: by a road, or too far from it.
+function ftOn(b) { return !TUNE.trackOff && !TUNE.footOff && !!b && b.type !== 'casita' && !!(b.ft || b.nr); }
+function ftLot(s, b) { return TUNE.trackOff || TUNE.footOff || footBeside(s, b) ? null : footFind(s, b, true, FOOT.track); }
 // A standing home's way (kept while the island does not change); null: it stands by a road, or too far from one.
 function footWay(s, b) {
-  if (TUNE.footOff || !b || b.type !== 'casita') return null;
-  const c = simCache(s), key = b.id + ':' + b.x + ',' + b.y;
+  if (TUNE.footOff || !b || (b.type !== 'casita' && !ftOn(b))) return null;
+  const c = simCache(s), key = (b.id || b.w + 'x' + b.h) + ':' + b.x + ',' + b.y;
   if (!c.foot) c.foot = {};
   if (key in c.foot) return c.foot[key];
   c.foot[key] = null;
   if (footBeside(s, b)) return null;
-  const w = footFind(s, b, true) || footFind(s, b, false);
+  const far = b.type === 'casita' ? 0 : FOOT.track, w = footFind(s, b, true, far) || (b.type === 'casita' || b.ft ? footFind(s, b, false, far) : null);
   if (w && (s.sr || s.rp)) footStraight(s, b, w);
   return (c.foot[key] = w);
 }
@@ -38610,7 +38618,7 @@ function footKept(s) {
   const _be = bEntrances;
   bEntrances = function (state, b) {
     const r = _be.apply(this, arguments);
-    if (r.length || TUNE.footOff || b.type !== 'casita') return r;
+    if (r.length || TUNE.footOff || (b.type !== 'casita' && !ftOn(b))) return r;
     const w = footWay(state, b);
     return w ? w.ents : r;
   };
@@ -48744,11 +48752,12 @@ function fellLot(state, type, x, y, w, h) {
 // harbour, no stage's building, nobody moves in. The tick a road touches it (a home: comes within FOOT.far tiles) it is
 // handed over and starts by itself. Nothing ever lays that road for her.
 // b.nr: 1 still being built, 2 built and held (b.cs kept on its last tick; a home's b.build too, so nobody moves in).
+// (Within one tile of a road a farm track joins it at once: sim/footway.js.)
 // Only her hand may do it (nrBy + the one lot she points at, state._nr.at): planners, advice, the developer and the scripted
 // islands ask canPlace as before and see lots by a road alone. A building that LOSES its road later goes on as before.
 // Not for grand projects (their months of work and their yard are their own). Switch: TUNE.noRoadOff (what waits goes on waiting).
 if (TUNE.noRoadOff === undefined) TUNE.noRoadOff = false;
-const NR = { hold: 1000, re: /^(Needs a road next to it|Too far from a road)/ };
+const NR = { hold: 1000, most: 40, re: /^(Needs a road next to it|Too far from a road)/ };
 function nrOn() { return !TUNE.noRoadOff; }
 function nrMay(type) { const d = BUILDINGS[type]; return nrOn() && !!d && needsRoad(d) && !d.project && type !== 'residence'; }
 function nrBy(state, fn) {
@@ -48757,6 +48766,8 @@ function nrBy(state, fn) {
   try { return fn(); } finally { delete state._nr; }
 }
 function nrAt(state, type, x, y) { const a = state._nr && state._nr.at; return !!a && a.type === type && a.x === x && a.y === y; }
+// What a track joins goes on counting as joined (sim/footway.js).
+function nrFt(state, b) { if (b.type !== 'casita' && !footBeside(state, b) && bEntrances(state, b).length) b.ft = 1; }
 // Whether the building could stand there and wait ('' by a road too; the ground a dead end runs on into stays free).
 function nrLot(state, type, x, y) {
   if (!nrMay(type) || canPlace(state, type, x, y, { free: true, noRoad: true }) !== '') return false;
@@ -48765,6 +48776,31 @@ function nrLot(state, type, x, y) {
 // It waits: the mark, and no road yet (a road laid while the game is paused ends the waiting in the picture at once).
 function nrWaits(state, b) { return !!(b && b.nr) && !bEntrances(state, b).length; }
 function nrList(state) { const L = state.b.filter((b) => b.nr); return L.length ? L.filter((b) => !bEntrances(state, b).length) : L; }
+// The missing piece of road from what waits to the town's roads, ready laid: { line, cost } or null (none over free ground
+// within NR.most tiles). Of the shortest ways one with few bends.
+function nrPiece(state, b) {
+  const c = simCache(state), k = 'nrP' + b.id; if (c[k] !== undefined) return c[k];
+  c[k] = null;
+  const net = roadNets(state), pier = state.b.find((o) => o.type === 'pier'), main = pier ? bNets(state, pier) : [], n = MAP_W * MAP_H, prev = new Int32Array(n).fill(-2);
+  const goal = (i) => state.road[i] && (!main.length || main.includes(net[i])), free = (x, y) => inMap(x, y) && !state.road[tileIdx(x, y)] && canRoad(state, x, y) === '' && !(typeof railAt === 'function' && railAt(state, tileIdx(x, y)));
+  let q = [], end = -1;
+  for (let y = b.y - 1; y <= b.y + b.h; y++) for (let x = b.x - 1; x <= b.x + b.w; x++) if (((x === b.x - 1 || x === b.x + b.w) !== (y === b.y - 1 || y === b.y + b.h)) && free(x, y)) { prev[tileIdx(x, y)] = -1; q.push(tileIdx(x, y)); }
+  for (let d = 0; d < NR.most && q.length && end < 0; d++) {
+    const next = [];
+    for (const i of q) {
+      const x = i % MAP_W, y = (i / MAP_W) | 0;
+      if (DIRS4.some(([dx, dy]) => inMap(x + dx, y + dy) && goal(tileIdx(x + dx, y + dy)))) { end = i; break; }
+      // (straight on first)
+      const p = prev[i], on = p >= 0 ? DIRS4.slice().sort((u, v) => (v[0] + v[1] * MAP_W === i - p ? 1 : 0) - (u[0] + u[1] * MAP_W === i - p ? 1 : 0)) : DIRS4;
+      for (const [dx, dy] of on) if (free(x + dx, y + dy) && prev[tileIdx(x + dx, y + dy)] === -2) { prev[tileIdx(x + dx, y + dy)] = i; next.push(tileIdx(x + dx, y + dy)); }
+    }
+    q = next;
+  }
+  if (end < 0) return null;
+  const line = []; for (let i = end; i >= 0; i = prev[i]) line.push(i);
+  const p = roadPlan(state, line, 1);
+  return p.bad.length || !p.add.length ? null : (c[k] = { line, cost: p.cost });
+}
 function nrHold(state, b) {
   b.nr = 2; b.cs = b.cs || { t: 1, n: 1 }; b.cs.t = 1;
   if (b.type === 'casita') b.build = NR.hold;
@@ -48775,7 +48811,7 @@ function nrTick(state) {
   for (const b of state.b.filter((o) => o.nr)) {
     if (!bEntrances(state, b).length) { if (b.nr === 2 && b.type === 'casita') b.build = NR.hold; continue; }
     const held = b.nr === 2;
-    delete b.nr; state.ver++;
+    nrFt(state, b); delete b.nr; state.ver++;
     if (held) { bldDone(state, b); simEvent(state, { kind: 'nrJoin', id: b.id }); }
   }
 }
@@ -48789,12 +48825,14 @@ function nrTick(state) {
   const _pb = placeBuilding;
   placeBuilding = function (state, type, x, y) {
     const loose = nrAt(state, type, x, y), r = _pb.apply(this, arguments);
+    // (a farm track reaches the road: joined at once)
+    if (loose && r && r.ok && r.b && nrMay(type) && type !== 'casita' && ftLot(state, r.b)) { r.b.ft = 1; state.ver++; jobsAssign(state); return r; }
     if (loose && r && r.ok && r.b && !bEntrances(state, r.b).length) { if (r.b.cs) { r.b.nr = 1; state.ver++; } else nrHold(state, r.b); jobsAssign(state); }
     return r;
   };
   const _bd = bldDone;
   bldDone = function (s, b) {
-    if (!b.nr || bEntrances(s, b).length) { delete b.nr; return _bd.apply(this, arguments); }
+    if (!b.nr || bEntrances(s, b).length) { if (b.nr) nrFt(s, b); delete b.nr; return _bd.apply(this, arguments); }
     if (b.nr !== 2) { nrHold(s, b); jobsAssign(s); }
   };
   const _st = simTick;
@@ -54958,8 +54996,8 @@ const ISO = (() => {
       const lo = sp.loose, ck = sp.valid.key + (lo ? '|nr' : '') + relTag(R);
       if (!c || c.key !== ck) {
         const T = sp.valid.tiles, cells = relPath();
-        for (let i = 0; i < T.length; i++) if (T[i]) cells.rect(i % MAP_W + 0.1, ((i / MAP_W) | 0) + 0.1, 0.8, 0.8);
-        c = R.spaceC = { key: ck, lit: runsPath((i) => T[i]), dim: runsPath((i) => !T[i] && !(lo && lo.tiles[i]) && s.region[i] <= s.stage), loose: lo ? runsPath((i) => lo.tiles[i]) : null, cells };
+        for (let i = 0; i < T.length; i++) if (T[i] || (lo && lo.track[i])) cells.rect(i % MAP_W + 0.1, ((i / MAP_W) | 0) + 0.1, 0.8, 0.8);
+        c = R.spaceC = { key: ck, lit: runsPath((i) => T[i] || (lo && lo.track[i])), dim: runsPath((i) => !T[i] && !(lo && (lo.tiles[i] || lo.track[i])) && s.region[i] <= s.stage), loose: lo ? runsPath((i) => lo.tiles[i]) : null, cells };
       }
       tileXf(R);
       // (up to the drawn coast: whole tiles left a saw's edge on the beach)
@@ -56144,8 +56182,13 @@ const ISO = (() => {
     g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = 0.08; g.stroke(tp.all);
   }
   // The footpaths of the homes that stand off the road (sim/footway.js): trodden earth from the door to the street.
+  // (a field lies flat: its track begins at its edge, not under its middle)
+  function footFrom(b, w) {
+    if (b.type === 'casita' || w.path.length < 2) return [fgX(b) + b.w / 2, fgY(b) + b.h / 2];
+    const j = w.path[1], x = fgX(b), y = fgY(b); return [clamp(j % MAP_W + 0.5, x + 0.12, x + b.w - 0.12), clamp(((j / MAP_W) | 0) + 0.5, y + 0.12, y + b.h - 0.12)];
+  }
   function footBend(R, s, b, w, p, st) {
-    const S0 = [fgX(b) + b.w / 2, fgY(b) + b.h / 2], C = w.path.slice(1, -1).map((i) => [i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5]), e = w.path[w.path.length - 1], q = C[C.length - 1] || S0;
+    const S0 = footFrom(b, w), C = w.path.slice(1, -1).map((i) => [i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5]), e = w.path[w.path.length - 1], q = C[C.length - 1] || S0;
     let E = null, bd = 1e9;
     for (const l of fgLines(s, e)) { const dx = l[2] - l[0], dy = l[3] - l[1], L = dx * dx + dy * dy, t = L ? clamp(((q[0] - l[0]) * dx + (q[1] - l[1]) * dy) / L, 0, 1) : 0, x = l[0] + dx * t, y = l[1] + dy * t, d = Math.hypot(x - q[0], y - q[1]); if (d < bd) { bd = d; E = [x, y]; } }
     if (!E) return;
@@ -56169,16 +56212,19 @@ const ISO = (() => {
     if (typeof footWay !== 'function' || TUNE.footOff) return;
     // (laid on the land as it lies in this view: another turn or another land, another path)
     if (!R.foot || R.foot.s !== s || R.foot.ver !== s.ver || R.foot.tag !== relTag(R)) {
-      const p = relPath(), st = relPath();
-      let n = 0;
+      const pw = relPath(), pf = relPath(), st = relPath();
+      let n = 0, nf = 0;
       for (const b of s.b) {
         const w = footWay(s, b);
         if (!w) continue;
+        // (a farm track is wider than a home's footpath and rutted)
+        const ft = b.type !== 'casita' && !!(b.ft || b.nr), p = ft ? pf : pw;
+        if (ft) nf++;
         // on a slope or by a hand-drawn road: one easy bend from the house to the road's edge, with steps where it is steep
         if (s.sr || s.rp || (R.rel && !TOP && relAt(R.rel, fgX(b) + 0.5, fgY(b) + 0.5) > 0.03)) { footBend(R, s, b, w, p, st); n++; continue; }
         const pts = w.path.map((i) => [i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5]);
         // (from the house where it stands to the road where it runs: sim/finegrid.js)
-        if (b.ox || b.oy) pts[0] = [fgX(b) + b.w / 2, fgY(b) + b.h / 2];
+        if (b.ox || b.oy || ft) pts[0] = footFrom(b, w);
         { const e = w.path[w.path.length - 1], q = pts[pts.length - 2] || pts[0]; if (s.sr && s.sr[e] || s.rp && s.rp[e]) { let bd = 9; for (const l of fgLines(s, e)) for (const p2 of [[l[0], l[1]], [l[2], l[3]]]) { const d = Math.hypot(p2[0] - q[0], p2[1] - q[1]); if (d < bd) { bd = d; pts[pts.length - 1] = p2; } }
           // (up to the road's edge, not over it)
           if (typeof fgTurnOn === 'function' && fgTurnOn() && bd < 9) { const z = pts[pts.length - 1], k = Math.max(0, bd - 0.3) / (bd || 1); pts[pts.length - 1] = [q[0] + (z[0] - q[0]) * k, q[1] + (z[1] - q[1]) * k]; } } }
@@ -56210,7 +56256,7 @@ const ISO = (() => {
         Q.forEach((c, k) => (k ? y.lineTo(c[0], c[1]) : y.moveTo(c[0], c[1]))); y.closePath();
         ny++;
       }
-      R.foot = { s, ver: s.ver, tag: relTag(R), p, n, y, ny, st };
+      R.foot = { s, ver: s.ver, tag: relTag(R), p: pw, f: nf ? pf : null, n, y, ny, st };
     }
     R.stats.foot = R.foot.n;
     if (!R.foot.n && !R.foot.ny) return;
@@ -56219,6 +56265,7 @@ const ISO = (() => {
     if (R.foot.ny) { g.strokeStyle = 'rgba(92,66,38,.35)'; g.lineWidth = 0.04; g.stroke(R.foot.y); g.fillStyle = '#d3ae78'; g.fill(R.foot.y); }
     g.strokeStyle = 'rgba(92,66,38,.35)'; g.lineWidth = 0.27; g.stroke(R.foot.p);
     g.strokeStyle = '#d8bb86'; g.lineWidth = 0.19; g.stroke(R.foot.p);
+    if (R.foot.f) { g.strokeStyle = 'rgba(92,66,38,.4)'; g.lineWidth = 0.46; g.stroke(R.foot.f); g.strokeStyle = '#d0a970'; g.lineWidth = 0.38; g.stroke(R.foot.f); g.strokeStyle = 'rgba(122,88,52,.55)'; g.lineWidth = 0.2; g.stroke(R.foot.f); g.strokeStyle = '#d6b27a'; g.lineWidth = 0.12; g.stroke(R.foot.f); }
     g.lineCap = 'butt'; g.strokeStyle = 'rgba(92,66,38,.6)'; g.lineWidth = 0.03; g.stroke(R.foot.st);
     g.restore();
   }
@@ -58359,6 +58406,15 @@ const ISO = (() => {
   function comOverlay(R, s, ui, t) {
     const cm = ui.com, g = R.ctx;
     ui.comLabelPt = null;
+    // the missing piece of road of the building whose card is open (ui/noroad_ui.js): its button lays it
+    const np = typeof nrShown === 'function' ? nrShown() : null;
+    R.stats.nrPiece = np ? np.line.length : 0;
+    if (np) {
+      const pts = np.line.map((i) => P(i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5, 0));
+      g.save(); g.lineCap = 'round'; g.lineJoin = 'round'; g.beginPath(); dotPath(g, np.line, pts);
+      g.strokeStyle = 'rgba(242,182,50,' + (0.5 + 0.2 * Math.sin(t * 3.2)).toFixed(3) + ')'; g.lineWidth = Math.max(8, R.hw * 0.42); g.stroke();
+      g.setLineDash([1, Math.max(9, R.hw * 0.5)]); g.lineDashOffset = -t * 14; g.strokeStyle = '#fffaf0'; g.lineWidth = Math.max(5, R.hw * 0.2); g.stroke(); g.restore();
+    }
     if (cm && !ui.money) {
       const faded = !!cm.faded, pulse = 0.5 + 0.5 * Math.sin(t * 3.2);
       for (const sp of cm.spots || []) {
@@ -58716,13 +58772,13 @@ const ISO = (() => {
       if (!mvb && typeof calmGhostTag === 'function') tag = calmGhostTag(s, gh.type, tag);
       if (typeof slWords === 'function') tag = slWords(tag, gh);
       // (a lot on a street of its own is lit like any other: what stands there never sends a cart to the town)
-      const apart = !gh.why && !pl && needsRoad(def) && typeof c4Apart === 'function' && c4Apart(s, { x: gh.x, y: gh.y, w: def.w, h: def.h });
+      const apart = !gh.why && !pl && needsRoad(def) && typeof c4Apart === 'function' && c4Apart(s, { x: gh.x, y: gh.y, w: def.w, h: def.h, ft: !mvb && typeof nrGhostTrack === 'function' && nrGhostTrack(gh) ? 1 : 0 });
       // (what she pays stays in sight, the groundwork with it)
       if (apart) { const q = '$' + (mvb ? moveCost(mvb) : def.cost).toLocaleString('en-US'); tag = (typeof slWords === 'function' ? slWords(q, gh) : q) + ' · street does not reach the town'; }
       // (no promise of a month's money for what will wait)
       const loose = !mvb && typeof nrGhost === 'function' && nrGhost(gh);
       if (loose) tag = (typeof slWords === 'function' ? slWords('$' + def.cost.toLocaleString('en-US'), gh) : '$' + def.cost) + ' · waits for a road';
-      if ((!gh.why || poor) && uiDraw(R, labelSprite(R, tag, !poor && !apart), p[0], p[1] - 14) && typeof slSaw === 'function') slSaw(gh);
+      if ((!gh.why || poor) && uiDraw(R, labelSprite(R, tag, !poor && !apart && !loose), p[0], p[1] - 14) && typeof slSaw === 'function') slSaw(gh);
       R.stats.ghostNr = loose ? 1 : 0; R.stats.ghostPoor = poor ? 1 : 0; R.stats.ghostTag = tag;
       return;
     }
@@ -58749,6 +58805,15 @@ const ISO = (() => {
       if (inMap(X0 - 1, y)) mark(X0 - 0.08, y + 0.14, X0 + 0.08, y + 0.86, tileIdx(X0 - 1, y));
       if (inMap(X1, y)) mark(X1 - 0.08, y + 0.14, X1 + 0.08, y + 0.86, tileIdx(X1, y));
     }
+    // (no road at the lot's edge, but one a tile away: the farm track that will join it, sim/footway.js)
+    const tr = typeof nrGhostTrack === 'function' && !APP.ui.move ? nrGhostTrack(gh) : null;
+    if (tr) {
+      const q = tr.path.map((i) => P(i % MAP_W + 0.5, ((i / MAP_W) | 0) + 0.5, 0)), e = q[q.length - 1], h = tr.path[0], c = [clamp(tr.path[1] % MAP_W + 0.5, X0, X1), clamp(((tr.path[1] / MAP_W) | 0) + 0.5, Y0, Y1)];
+      q[0] = P(c[0], c[1], 0); ctx.lineCap = ctx.lineJoin = 'round';
+      for (const [col, lw] of [[INK, 9], ['#d8bb86', 6]]) { ctx.beginPath(); q.forEach((v, k) => (k ? ctx.lineTo(v[0], v[1]) : ctx.moveTo(v[0], v[1]))); ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.stroke(); }
+      circ(e[0], e[1], 7.5, 'rgba(46,154,90,.95)', '#fffaf0', 2.2); seg([e[0] - 3.5, e[1]], [e[0] + 3.5, e[1]], '#fffaf0', 2); seg([e[0], e[1] - 3.5], [e[0], e[1] + 3.5], '#fffaf0', 2);
+    }
+    R.stats.ghostTrack = tr ? tr.path.length : 0;
     const f = frontSideOf(R, s, fake), vb = off ? vbox(r, GX, GY, GX + def.w, GY + def.h) : f.vb;
     if (off && needsRoad(def)) f.side = ghostStreet(s, fake, r, tv, vb, f.side);
     const out = { v: [0, 1], u: [1, 0], '-v': [0, -1], '-u': [-1, 0] }[f.side];
@@ -60468,6 +60533,9 @@ const ISO = (() => {
     if (!M) return;
     const k = 0.5 + 0.5 * Math.sin(t * 4);
     for (const [L, c] of [[M.at, '#c4553f'], [M.was, '#1f7f78']]) for (const o of L) {
+      // (a building moved by a part of a square is ringed where it stands)
+      const b = L === M.at && APP.state.b.find((q) => q.x === o.x && q.y === o.y && q.w === o.w && q.h === o.h && (q.ox || q.oy));
+      if (b) { lotDiamond(R, APP.state, b, 0.05, M.strong ? 'rgba(232,109,80,' + (0.25 + 0.25 * k).toFixed(3) + ')' : null, 'rgba(255,250,236,.9)', M.strong ? 7 : 4); lotDiamond(R, APP.state, b, 0.05, null, c, M.strong ? 3.5 : 2, [7, 5]); continue; }
       diamond(R, o.x - 0.05, o.y - 0.05, o.x + o.w + 0.05, o.y + o.h + 0.05, M.strong ? 'rgba(232,109,80,' + (0.25 + 0.25 * k).toFixed(3) + ')' : null, 'rgba(255,250,236,.9)', M.strong ? 7 : 4);
       diamond(R, o.x - 0.05, o.y - 0.05, o.x + o.w + 0.05, o.y + o.h + 0.05, null, c, M.strong ? 3.5 : 2, [7, 5]);
     }
@@ -92910,12 +92978,16 @@ function nrLoose(s, type) {
   if (!nrMay(type) || APP.ui.move) return null;
   const road = spotsFor(s, type), all = spotsFor(s, type, { noRoad: true });
   if (!all.n) return null;
-  if (all.nrOf === road && all.nrR) return all.nrR.n ? all.nrR : null;
+  if (all.nrOf === road && all.nrR) return all.nrR.n || all.nrR.tn ? all.nrR : null;
   const tiles = new Uint8Array(all.tiles.length), kept = type === 'casita' && !TUNE.footOff ? footKept(s) : null;
   let n = 0;
   for (let i = 0; i < tiles.length; i++) if (all.tiles[i] && !road.tiles[i] && !(kept && kept.has(i))) { tiles[i] = 1; n++; }
-  all.nrOf = road; all.nrR = { key: all.key, tiles, n };
-  return n ? all.nrR : null;
+  // (where a farm track would join it: as good as by a road, and lit so)
+  const track = new Uint8Array(all.tiles.length); let tn = 0;
+  if (type !== 'casita' && !TUNE.trackOff && !TUNE.footOff) { const d = BUILDINGS[type]; for (const [x, y] of all.anchors || []) if (ftLot(s, { x, y, w: d.w, h: d.h })) for (let v = y; v < y + d.h; v++) for (let u = x; u < x + d.w; u++) { const i = tileIdx(u, v); if (!road.tiles[i] && !track[i]) { track[i] = 1; tn++; if (tiles[i]) { tiles[i] = 0; n--; } } }
+  }
+  all.nrOf = road; all.nrR = { key: all.key, tiles, n, track, tn };
+  return n || tn ? all.nrR : null;
 }
 {
   // (the lot in hand is for the tap and the ghost alone: the lists of lots never see it)
@@ -105783,6 +105855,190 @@ function mcGoes(s, b) {
   };
 }
 
+// ---- src/ui/depmark_ui.js
+// Where a mine can stand, with the mine in the hand (2 Jan 2027, night; tom, 1962: "copper mine neukaze nikde a ani
+// iron": with the Copper mine or the Iron mine in the hand nothing on the whole map showed a place; the line above said
+// "Clear the dotted line through the forest first" and "Los Cayos has no road yet", the shelf "No free place for it now").
+// With a works that stands on a deposit in the hand (BUILDINGS[t].dep), every deposit she knows of (chKnown: found by a
+// survey, not dug out) carries a label on the map at every zoom; one off the screen holds to the screen's edge with an
+// arrow. Bright: a lot is free on it. Plain: her land, no lot yet (no road, or forest). Pale: land not hers, with the
+// district's name and price. The view stays; a press on a label goes there. The line above and the shelf say
+// one sentence, and the line has one button for the next step. Off: TUNE.depMarkOff.
+// Not here: the missing road drawn with its price (the road tool's own helper).
+if (TUNE.depMarkOff === undefined) TUNE.depMarkOff = false;
+const DM = { raf: 0, key: '', list: [], tool: '' };
+function dmOn(type) { const d = BUILDINGS[type]; return !TUNE.depMarkOff && !!d && !!d.dep && d.dep.length > 0; }
+// [{ n, k, name, x, y, id (district, 0 at home), st: 'free' | 'road' | 'closed', lot, land, price, first }]
+// Her land and no lot: 'mine' (hers digs there), 'road' (a lot is only without a road), 'forest', or 'built' (buildings or roads on it).
+function dmWhy(s, type, D) {
+  if (s.b.some((b) => b.type === type && exDepOf(s, b) === D.n)) return 'mine';
+  const def = BUILDINGS[type], x = D.i % MAP_W, y = (D.i / MAP_W) | 0, R = (D.r || 1) + Math.max(def.w, def.h), got = {};
+  for (let ty = y - R; ty <= y + R; ty++) for (let tx = x - R; tx <= x + R; tx++) {
+    if (!inMap(tx, ty) || exDepAt(s, type, tx, ty, true) !== D.n) continue;
+    const w = canPlace(s, type, tx, ty, { free: true }) || 'road';
+    got[/road/.test(w) ? 'road' : /^Forest/.test(w) ? 'forest' : 'built'] = 1;
+  }
+  return got.road ? 'road' : got.forest ? 'forest' : 'built';
+}
+const DM_SAY = { free: 'build here', road: 'no road yet', forest: 'under the forest', built: 'built over', mine: 'your mine is here' };
+function dmList(s, type) {
+  const def = BUILDINGS[type], out = [];
+  let sp = null;
+  try { sp = spotsFor(s, type); } catch (e) { sp = null; }
+  for (const D of chKnown(s)) {
+    if (!def.dep.includes(D.k)) continue;
+    const x = D.i % MAP_W, y = (D.i / MAP_W) | 0, id = D.home ? 0 : D.d, open = !!D.home || tileOpenAt(s, D.i);
+    const o = { n: D.n, k: D.k, name: (EXTRACT_DEP_NAME[D.k] || D.k).replace(/^a /, ''), x, y, id, st: open ? 'road' : 'closed', lot: null, land: id ? chName(id) : '', price: 0, first: 0 };
+    if (open && sp && sp.n) {
+      const R = (D.r || 1) + Math.max(def.w, def.h);
+      for (let ty = y - R; ty <= y + R && !o.lot; ty++) for (let tx = x - R; tx <= x + R; tx++) {
+        if (!inMap(tx, ty) || !sp.tiles[tileIdx(tx, ty)]) continue;
+        if (exDepAt(s, type, tx, ty, true) === D.n) { o.lot = [tx, ty]; break; }
+      }
+      if (o.lot) o.st = 'free';
+    }
+    if (open && !o.lot) o.st = dmWhy(s, type, D);
+    if (!open && CH.d[id]) {
+      o.price = CH.d[id].price; o.first = id;
+      try { if (!chReach(s, id)) { const w = ocWay(s, id); o.first = w ? w.path[0] : 0; } } catch (e) { o.first = id; }
+    }
+    // (two deposits of one closed district: one label)
+    if (o.st === 'closed' && out.some((q) => q.st === 'closed' && q.id === id && q.k === o.k)) continue;
+    out.push(o);
+  }
+  return out;
+}
+// The one to go for: a free one first, then one on her land, then closed land; among equals the nearest to the view.
+function dmBest(s, type) {
+  const L = dmList(s, type), rank = { free: 0, road: 1, forest: 2, closed: 3, built: 4, mine: 5 };
+  let cx = MAP_W / 2, cy = MAP_H / 2;
+  try { const t = screenToTile(APP.R, APP.view, innerWidth / 2, innerHeight / 2); cx = t.x; cy = t.y; } catch (e) { /* the middle */ }
+  return L.slice().sort((a, b) => rank[a.st] - rank[b.st] || Math.hypot(a.x - cx, a.y - cy) - Math.hypot(b.x - cx, b.y - cy))[0] || null;
+}
+// One sentence and the next step: { text, label, act: 'fly' | 'road' | 'land', o } or null (nothing known, or a lot is free).
+function dmStep(s, type) {
+  if (!dmOn(type) || !s) return null;
+  const o = dmBest(s, type);
+  const K = BUILDINGS[type].dep.map((k) => (EXTRACT_DEP_NAME[k] || k).replace(/^a /, '')).join(' or ');
+  if (!o || o.st === 'mine') return { text: o ? 'Each place you know has its mine. Tap dark land to survey it.' : 'No ' + K + ' found yet. Tap dark land to survey it.', label: '', act: '', o };
+  if (o.st === 'free') return null;
+  const N = o.name.charAt(0).toUpperCase() + o.name.slice(1);
+  if (o.st === 'built') return { text: 'Buildings stand on the ' + o.name + '.', label: 'Show them', act: 'fly', o };
+  if (o.st === 'forest') return { text: N + (o.land ? ' in ' + o.land : '') + ' lies under the forest.', label: 'Show it', act: 'fly', o };
+  if (o.st === 'road') return { text: N + (o.land ? ' in ' + o.land : '') + ' has no road beside it yet.', label: 'Road to the ' + o.name, act: 'road', o };
+  if (!o.first) return { text: N + ' lies in ' + o.land + ', out of reach of your land.', label: 'Show ' + o.land, act: 'fly', o };
+  if (o.first !== o.id) return { text: N + ' lies in ' + o.land + ', beyond ' + chName(o.first) + '.', label: 'Open ' + chName(o.first) + ' first · ' + money$(CH.d[o.first].price), act: 'land', o };
+  return { text: N + ' lies in ' + o.land + ', not your land yet.', label: 'Open ' + o.land + ' · ' + money$(o.price), act: 'land', o };
+}
+function dmDo(st) {
+  if (!st || !st.act) return;
+  const o = st.o;
+  if (st.act === 'land') { try { cameraFlyTo(o.x + 0.5, o.y + 0.5); } catch (e) { /* stays */ } chSheet(o.first); return; }
+  if (st.act === 'road') toolSet('road');
+  try { cameraFlyTo(o.x + 0.5, o.y + 0.5); } catch (e) { /* stays */ }
+}
+function dmPaint() {
+  DM.raf = 0;
+  const s = APP.state, tool = APP.ui && APP.ui.tool, el = $('dmLayer');
+  if (!el) return;
+  if (!s || APP.titleOn || !dmOn(tool)) { if (el.innerHTML) el.innerHTML = ''; DM.key = ''; return; }
+  const key = tool + '|' + s.ver + '|' + s.month + '|' + (s.tver || 0) + '|' + Object.keys((s.world && s.world.open) || {}).length;
+  if (DM.key !== key) {
+    DM.key = key; DM.tool = tool; DM.list = dmList(s, tool);
+    el.innerHTML = DM.list.map((o, i) => '<button class="dm ' + o.st + '" data-dmi="' + i + '"><i></i><b>' + esc(o.name.charAt(0).toUpperCase() + o.name.slice(1)) + '</b>' +
+      (DM_SAY[o.st] ? '<span>' + DM_SAY[o.st] + '</span>' : '<span>' + esc(o.land + ' · ' + money$(o.price)) + '</span>') + '</button>').join('');
+  }
+  const W = innerWidth, H = innerHeight, bar = $('bar'), bot = H - (bar ? bar.offsetHeight + 34 : 130);
+  // (beside the goals panel, not under it)
+  let right = W;
+  const gp = $('calmGoals'), gr = gp && gp.offsetWidth ? gp.getBoundingClientRect() : null;
+  if (gr && gr.left > W / 2 && gr.height > 80) right = gr.left;
+  // (under the line above the map, and never one on another)
+  const hl = $('handsLine'), hr = hl && hl.classList.contains('show') ? hl.getBoundingClientRect() : null, top = Math.max(150, hr && hr.height ? hr.bottom + 50 : 0), put = [];
+  el.querySelectorAll('.dm').forEach((e) => {
+    const o = DM.list[+e.dataset.dmi];
+    let p = tileToScreen(APP.R, APP.view, o.x + 0.5, o.y + 0.5);
+    p = Array.isArray(p) ? p : [p.x, p.y];
+    const hw = (e.offsetWidth || 140) / 2 + 8;
+    const x = Math.max(hw, Math.min(right - hw, p[0])), y0 = Math.max(top, Math.min(bot, p[1])), off = x !== p[0] || y0 !== p[1];
+    let y = y0;
+    const hit = (v) => put.some((q) => Math.abs(q[0] - x) < q[2] + hw - 12 && Math.abs(q[1] - v) < 46);
+    for (let k = 1; k < 12 && hit(y); k++) { const v = y0 + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 46; if (v >= top && v <= bot) y = v; }
+    put.push([x, y, hw]);
+    e.classList.toggle('edge', off);
+    if (off) e.firstChild.style.transform = 'rotate(' + Math.round(Math.atan2(p[1] - y0, p[0] - x) * 180 / Math.PI) + 'deg)';
+    e.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px) translate(-50%,-100%)';
+  });
+  DM.raf = requestAnimationFrame(dmPaint);
+}
+function dmKick() { if (!DM.raf && typeof requestAnimationFrame === 'function') DM.raf = requestAnimationFrame(dmPaint); }
+{
+  const css = document.createElement('style');
+  css.textContent = [
+    '#dmLayer { position: fixed; left: 0; top: 0; width: 0; height: 0; z-index: 5; pointer-events: none; }',
+    '#dmLayer .dm { position: absolute; left: 0; top: 0; pointer-events: auto; display: flex; align-items: center; gap: 6px; min-height: 40px; padding: 4px 12px; border-radius: 999px; border: 2px solid #3a2a1c; background: #fff7ea; color: #3a2a1c; font: inherit; font-size: 14px; white-space: nowrap; box-shadow: 0 2px 0 rgba(58,42,28,.35); cursor: pointer; }',
+    '#dmLayer .dm i { display: none; width: 0; height: 0; border-left: 15px solid currentColor; border-top: 5px solid transparent; border-bottom: 5px solid transparent; }',
+    '#dmLayer .dm.edge i { display: block; }',
+    '#dmLayer .dm span { font-size: 12px; opacity: .85; }',
+    '#dmLayer .dm.free { background: #2e8b3e; color: #fff7ea; border-color: #1d5a28; }',
+    '#dmLayer .dm.closed { background: rgba(255,247,234,.82); border-style: dashed; color: #6b5a48; }',
+    '#handsLine button[data-dm] { min-height: 40px; }',
+  ].join('\n');
+  document.head.appendChild(css);
+  const lay = document.createElement('div');
+  lay.id = 'dmLayer';
+  document.body.appendChild(lay);
+  lay.addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('.dm');
+    if (!b) return;
+    const o = DM.list[+b.dataset.dmi], s = APP.state;
+    if (!o || !s) return;
+    if (o.st === 'closed' && o.first) dmDo({ act: 'land', o }); else { try { cameraFlyTo((o.lot ? o.lot[0] : o.x) + 0.5, (o.lot ? o.lot[1] : o.y) + 0.5); } catch (x) { /* stays */ } }
+  });
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('button[data-dm]');
+    if (!b || !APP.state) return;
+    dmDo(dmStep(APP.state, DM.tool || APP.ui.tool));
+  });
+  // the tool in the hand: the labels, and the view to the best deposit when none is on the screen
+  const _ts = toolSet;
+  toolSet = function (tool) {
+    const was = APP.ui && APP.ui.tool, r = _ts.apply(this, arguments), s = APP.state;
+    if (s && dmOn(tool)) {
+      dmKick();
+      // (tom's rule: a building in the hand never moves the view; the labels at the edge show the way, a press on one goes there)
+      if (TUNE.depMarkFly && was !== tool) try {
+        const L = dmList(s, tool), seen = L.some((o) => { let p = tileToScreen(APP.R, APP.view, o.x + 0.5, o.y + 0.5); p = Array.isArray(p) ? p : [p.x, p.y]; return p[0] > 60 && p[0] < innerWidth - 60 && p[1] > 140 && p[1] < innerHeight - 140; });
+        const o = seen ? null : dmBest(s, tool);
+        if (o) cameraFlyTo((o.lot ? o.lot[0] : o.x) + 0.5, (o.lot ? o.lot[1] : o.y) + 0.5);
+      } catch (e) { /* the view stays */ }
+    }
+    return r;
+  };
+  // one reason for one building: the line above the map and the shelf
+  const _nl = handsNoLot;
+  handsNoLot = function (s, tool) {
+    const st = dmStep(s, tool);
+    return st ? { text: st.text, btn: '' } : _nl.apply(this, arguments);
+  };
+  const _sl = shelfLacks;
+  shelfLacks = function (s, id) {
+    const r = _sl.apply(this, arguments);
+    if (!r || !dmOn(id) || BUILDINGS[id].stage > s.stage) return r;
+    const st = dmStep(s, id);
+    return st ? st.text : r;
+  };
+  const _hr = handsLineRender;
+  handsLineRender = function () {
+    const r = _hr.apply(this, arguments), el = $('handsLine'), s = APP.state, tool = APP.ui && APP.ui.tool;
+    if (!el || !s) return r;
+    const st = el.classList.contains('show') && dmOn(tool) ? dmStep(s, tool) : null, had = el.querySelector('button[data-dm]');
+    if (st && st.label && !had && !el.querySelector('button')) { const b = document.createElement('button'); b.dataset.dm = '1'; b.textContent = st.label; el.appendChild(b); DM.tool = tool; }
+    else if (had && (!st || had.textContent !== st.label)) had.remove();
+    return r;
+  };
+}
+
 // ---- src/ui/newver_ui.js
 // The version on the screen and a way to the newest one (2 Jan 2027, night). tom plays the installed app on a Mac, pressed
 // Ctrl+R (on a Mac the key is Cmd+R) and still played the old version. Now the "..." tray says which version this is, and when
@@ -105790,7 +106046,7 @@ function mcGoes(s, b) {
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.26';
+const GAME_V = '64.27';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
@@ -106676,9 +106932,11 @@ const EARLY_SAY = { storm: 'Families from Puerto Rico, after the great storm', c
 // in the goals panel, and the free ground lit softly beside the lots by a road.
 const NRU_ICON = 'road';
 function nrName(b) { return b.type === 'casita' ? 'home' : (defOf(b).short || defOf(b).name).toLowerCase(); }
-function nrLine(b) { return b.type === 'casita' ? 'No road yet. People move in once one is within ' + FOOT.far + ' tiles' : 'No road yet. It starts when one touches it'; }
+function nrLine(b) { return b.type === 'casita' ? 'No road yet. People move in once one is within ' + FOOT.far + ' tiles' : 'No road yet. It starts once one is a tile away'; }
 // (the ghost: whether the lot it shows would have to wait)
-function nrGhost(gh) { const a = APP.ui.nrAt; return !!a && !!gh && a.type === gh.type && a.x === gh.x && a.y === gh.y; }
+function nrGhost(gh) { const a = APP.ui.nrAt; return !!a && !!gh && a.type === gh.type && a.x === gh.x && a.y === gh.y && !nrGhostTrack(gh); }
+// (or the farm track that would join it, sim/footway.js)
+function nrGhostTrack(gh) { const a = APP.ui.nrAt; if (!a || !gh || gh.type === 'casita' || a.type !== gh.type || a.x !== gh.x || a.y !== gh.y) return null; const d = turnFoot(gh.type, turnArmF(gh.type)); return ftLot(APP.state, { x: gh.x, y: gh.y, w: d.w, h: d.h }); }
 // "the market", "the market and 2 homes"
 function nrWho(L) {
   const H = L.filter((b) => b.type === 'casita').length, W = L.filter((b) => b.type !== 'casita'), out = W.slice(0, H ? 1 : 2).map((b) => 'the ' + nrName(b));
@@ -106688,6 +106946,14 @@ function nrWho(L) {
   return calmCap(listAnd(out));
 }
 function nrRoadBtn() { return { tool: 'road', at: null, label: 'Road', cls: 'fixb' }; }
+// The missing piece ready laid (sim/noroad.js nrPiece): dotted on the map while the card is open, one tap builds it.
+function nrShown() { const s = APP.state, b = s && APP.ui.sel ? bById(s, APP.ui.sel) : null; return b && b.nr && $('card').classList.contains('show') && nrWaits(s, b) ? nrPiece(s, b) : null; }
+function nrCardBtn(s, b) { const p = nrPiece(s, b); return p ? { sel: '#nrRoadGo', label: 'Road · ' + money$(p.cost), cls: 'fixb' + (s.money < p.cost ? ' poor' : '') } : nrRoadBtn(); }
+function nrLay(b) {
+  const s = APP.state, p = b && nrPiece(s, b); if (!p) return;
+  const u = roadUndoBegin(s);
+  if (landRunUi({ kind: 'line', line: p.line })) { roadUndoSet(s, u, 'Undo road'); hudUpdate(); }
+}
 {
   // one scope for a tap and for the ghost
   const hand = (fn) => function () { return nrBy(APP.state, () => fn.apply(this, arguments)); };
@@ -106711,7 +106977,7 @@ function nrRoadBtn() { return { tool: 'road', at: null, label: 'Road', cls: 'fix
   // the sign and its words (waits: iso.js has drawn its sign already)
   const _wb = calmWorksBubble;
   calmWorksBubble = function (s, b) {
-    if (nrWaits(s, b)) return { icon: NRU_ICON, why: 'noroad', line: nrLine(b), fix: nrRoadBtn(), waits: 1 };
+    if (nrWaits(s, b)) return { icon: NRU_ICON, why: 'noroad', line: nrLine(b), fix: nrPiece(s, b) ? { plan: { kind: 'line', line: nrPiece(s, b).line }, label: 'Road · ' + money$(nrPiece(s, b).cost), at: [b.x, b.y] } : nrRoadBtn(), waits: 1 };
     return road(s, _wb.apply(this, arguments));
   };
   // (an advice to build what already stands and waits: its road instead)
@@ -106726,19 +106992,20 @@ function nrRoadBtn() { return { tool: 'road', at: null, label: 'Road', cls: 'fix
   bStatus = function (s, b) { return nrWaits(s, b) && b.nr === 2 ? { text: nrLine(b) + '.' } : _bs.apply(this, arguments); };
   const _ch = cardHtml;
   cardHtml = function (s, b) {
-    if (b.nr !== 2) return _ch.apply(this, arguments);
+    const P = b.nr && nrWaits(s, b) ? nrPiece(s, b) : null, go = P ? '<button class="primary' + (s.money < P.cost ? ' poor' : '') + '" id="nrRoadGo">Road · ' + money$(P.cost) + '</button>' : '';
+    if (b.nr !== 2) { const h = _ch.apply(this, arguments); return go ? h + '<div class="btns">' + go + '</div>' : h; }
     const def = defOf(b), cf = APP.ui.confirm && APP.ui.confirm.id === b.id && APP.ui.confirm.what === 'remove';
     return '<button class="x" id="cardX" aria-label="Close">' + iconSvg('close') + '</button><h3>' + iconSvg(def.icon) + esc(def.name) + '</h3><p class="note">' + esc(nrLine(b)) + '. Until then it costs nothing.</p>' +
-      '<div class="btns"><button class="danger' + (cf ? ' sure' : '') + '" id="cardRemove">' + (cf ? 'Tap again to remove · +' : 'Remove · +') + money$(Math.floor(def.cost * TUNE.refund)) + '</button></div>';
+      '<div class="btns">' + go + '<button class="danger' + (cf ? ' sure' : '') + '" id="cardRemove">' + (cf ? 'Tap again to remove · +' : 'Remove · +') + money$(Math.floor(def.cost * TUNE.refund)) + '</button></div>';
   };
   const _cb = calmBuildingCard;
   calmBuildingCard = function (s, b) {
     const m = _cb.apply(this, arguments);
     if (!m || !b.nr || !nrWaits(s, b)) return m;
     const rm = calmCardQ('#cardRemove');
-    if (b.nr === 2) return Object.assign(m, { name: defOf(b).name, nums: [], line: nrLine(b), ok: false, plain: false, pcq: null, btns: [nrRoadBtn(), calmCardBtn(rm, 'remove')].filter(Boolean) });
+    if (b.nr === 2) return Object.assign(m, { name: defOf(b).name, nums: [], line: nrLine(b), ok: false, plain: false, pcq: null, btns: [nrCardBtn(s, b), calmCardBtn(rm, 'remove')].filter(Boolean) });
     m.line = String(m.line || '').split(' · ').slice(0, 2).join(' · ') + ' · no road yet';
-    m.btns = [nrRoadBtn(), calmCardBtn(rm, 'remove')].filter(Boolean);
+    m.btns = [nrCardBtn(s, b), calmCardBtn(rm, 'remove')].filter(Boolean);
     return m;
   };
 
@@ -106749,17 +107016,27 @@ function nrRoadBtn() { return { tool: 'road', at: null, label: 'Road', cls: 'fix
     if (!G || !G.rows || !L.length) return G;
     for (const r of G.rows) {
       const t = r.fix && calmFixTool(r.fix), b = t && !r.ok && waiting(s, t);
-      if (b && t !== 'casita') { r.line = 'The ' + nrName(b) + ' waits for a road'; r.fix = { key: 'tool:road', label: 'Road', sub: '', poor: false, cost: 0 }; }
+      if (b && t !== 'casita') { r.line = 'The ' + nrName(b) + ' waits for a road'; r.fix = { key: 'nrgo:' + b.id, label: 'Road', sub: '', poor: false, cost: 0 }; }
     }
-    G.rows.unshift({ k: 'noroad', icon: NRU_ICON, name: 'Waiting for a road', n: L.length, of: '', frac: 0, ok: false, nobar: true, keep: !!G.next, line: nrWho(L) + (L.length === 1 ? ' stands idle' : ' stand idle'), fix: { key: 'tool:road', label: 'Road', sub: '', poor: false, cost: 0 } });
+    G.rows.unshift({ k: 'noroad', icon: NRU_ICON, name: 'Waiting for a road', n: L.length, of: '', frac: 0, ok: false, nobar: true, keep: !!G.next, line: nrWho(L) + (L.length === 1 ? ' stands idle' : ' stand idle'), fix: { key: 'nrgo:' + L[0].id, label: 'Road', sub: '', poor: false, cost: 0 } });
     return G;
   };
   const _lr = calmLandmarkRow;
   calmLandmarkRow = function (s, lm) {
     const r = _lr.apply(this, arguments), b = r && !r.ok && lm.b && waiting(s, lm.b);
-    if (b && b.nr === 2) { r.n = 'built'; r.nobar = true; r.line = 'It waits for a road'; r.fix = { key: 'tool:road', label: 'Road', sub: '', poor: false, cost: 0 }; }
+    if (b && b.nr === 2) { r.n = 'built'; r.nobar = true; r.line = 'It waits for a road'; r.fix = { key: 'nrgo:' + b.id, label: 'Road', sub: '', poor: false, cost: 0 }; }
     return r;
   };
+
+  // the panel's button: to the building, its card with the piece of road ready
+  const _fx = calmFix;
+  calmFix = function (key) {
+    const k = String(key || ''), b = k.startsWith('nrgo:') ? bById(APP.state, +k.slice(5)) : null;
+    if (!b) return k.startsWith('nrgo:') ? undefined : _fx.apply(this, arguments);
+    toolSet('look'); cameraFlyTo(b.x + b.w / 2, b.y + b.h / 2, null, b.id); cardOpen(b.id);
+    if (window.innerWidth <= 900) calmGoalsSet(false);
+  };
+  document.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#nrRoadGo')) nrLay(bById(APP.state, APP.ui.sel)); });
 
   // the day its road comes
   const _eh = eventsHandle;
