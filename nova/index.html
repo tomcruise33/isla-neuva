@@ -4399,7 +4399,7 @@ function deskPreviews(state, changes, runs) {
 
 function deskChanges(state) {
   const list = [];
-  for (const v of ['low', 'fair', 'high']) list.push({ id: 'rent:' + v, change: { lever: 'rent', value: v } });
+  for (const v of (typeof leverSteps === 'function' ? leverSteps('rent', state) : ['low', 'fair', 'high'])) list.push({ id: 'rent:' + v, change: { lever: 'rent', value: v } });
   for (const v of ['low', 'fair', 'high']) list.push({ id: 'wages:' + v, change: { lever: 'wages', value: v } });
   for (const g of EXPORTABLE) if (goodSeen(state, g)) list.push({ id: 'exp:' + g, change: { exp: g, on: !state.exp[g] } });
   return list;
@@ -10312,7 +10312,7 @@ function livingSum(L) {
 }
 // The single changes at the desk that would make the family's month add up, best first: [{ text, keeps }].
 function livingFixes(state) {
-  const out = [], up = { low: 'fair', fair: 'high' }, down = { high: 'fair', fair: 'low' };
+  const out = [], up = { low: 'fair', fair: 'high' }, down = { high: 'fair', raised: 'fair', fair: 'low' };
   if (up[state.lev.wages]) out.push({ text: up[state.lev.wages] + ' wages', o: { wages: up[state.lev.wages] } });
   if (down[state.lev.rent]) out.push({ text: down[state.lev.rent] + ' rent', o: { rent: down[state.lev.rent] } });
   if (typeof priceOf === 'function') for (const n of LOCAL_GOODS) if (localSeen(state, n) && priceOf(state, n) !== 'cheap') out.push({ text: (priceOf(state, n) === 'dear' ? 'fair' : 'cheap') + ' ' + LIVING_FOOD[n], o: { price: { [n]: priceOf(state, n) === 'dear' ? 'fair' : 'cheap' } } });
@@ -47198,6 +47198,21 @@ function prWhy(s) {
   return 'The town is angry: ' + unrestText(s) + '.';
 }
 
+// ---- src/sim/rentstep.js
+// A rent step between Fair and High (2 Jan 2027; tom's choice on a decision card that night: "Len nájom +15 %"). A family
+// kept $18 and needed $9, and the only step up took $16: every try ended in a protest. "Raised" is the middle of the two in
+// every number: rent 15 % higher, happiness -4, boats three quarters, nobody leaves for it alone. Whether the town bears it
+// is the family's month as always (sim/living.js). Places that ask for rent 'high' do not count it as high.
+// Off: TUNE.rentStepOff hides the choice; an island that stands on it keeps it until she changes it.
+if (TUNE.rentStepOff === undefined) TUNE.rentStepOff = false;
+LEVERS.rent.raised = { mult: 1.15, happy: -4, arrive: 0.75, leave: 0 };
+// The choices of a lever in the desk's order.
+function leverSteps(lever, state) {
+  if (lever !== 'rent') return ['low', 'fair', 'high'];
+  return TUNE.rentStepOff && !(state && state.lev && state.lev.rent === 'raised') ? ['low', 'fair', 'high'] : ['low', 'fair', 'raised', 'high'];
+}
+if (typeof PR_DOWN !== 'undefined') PR_DOWN.raised = 'fair';
+
 // ---- src/sim/xpfix.js
 // "What pays to export": the button mends what the row names (1 Jan 2027, night). tom, December 1938, on the row "Cars" with
 // the button "Sawmill · $5,000": "you need a sawmill for cars?", and the row "Tins · Lacks workers" offered a second cannery,
@@ -47498,6 +47513,45 @@ function grText(state) {
   // no strike's grievance while the town only grumbles
   const _sg = strikeGrievance;
   strikeGrievance = function (state) { return grNow(state) ? false : _sg.apply(this, arguments); };
+}
+
+// ---- src/sim/holdfast.js
+// Advice that does not flicker (2 Jan 2027, night). tom, November 1947: "before, it said the harbor is too small, but only for a
+// moment, and it was gone". The harbor's note (sim/holdup.js huNow) stood only while a ship lay at a full pier or the makers'
+// yards were blocked that very day. Now what it found stays for HF.hold months, unless the harbor has grown or is gone.
+// State: state.hu = { m, n, worth, g, id, why, lv }. Off: TUNE.holdFastOff.
+if (TUNE.holdFastOff === undefined) TUNE.holdFastOff = false;
+const HF = { hold: 3 };
+{
+  const _hu = huNow;
+  huNow = function (s) {
+    const H = _hu.apply(this, arguments);
+    if (TUNE.holdFastOff || !s || s._trial) return H;
+    if (H) { s.hu = { m: s.month, n: H.n, worth: H.worth, g: H.g, id: H.hb.id, why: H.why, lv: hbLevel(s, H.hb) }; return H; }
+    const k = s.hu, hb = k && bById(s, k.id);
+    if (!k || s.month - k.m >= HF.hold || !hb || hb.open === false || hb.wip || hb.cs || hbLevel(s, hb) !== k.lv) { if (k && (s.month - k.m >= HF.hold || !hb)) delete s.hu; return null; }
+    const nx = hb.type === 'harbor' ? hbNext(s, hb)[0] : null;
+    return { n: k.n, worth: k.worth, g: k.g, hb, why: k.why, held: true, up: nx ? { lv: nx.lv, name: nx.name, cost: nx.cost } : null };
+  };
+}
+// The worst payday of the last twelve, when it stands out, and the line that made it: { m, res, key, label, d } or null.
+function hfDip(s) {
+  const L = (s.mlog || []).slice(-12);
+  if (TUNE.holdFastOff || L.length < 6) return null;
+  const worst = L.reduce((a, b) => (b.res < a.res ? b : a)), rest = L.filter((r) => r !== worst);
+  const mean = rest.reduce((a, r) => a + r.res, 0) / rest.length;
+  if (worst.res >= 0 || worst.res > mean - Math.max(500, Math.abs(mean))) return null;
+  const keys = {};
+  for (const r of L) for (const k in r.p || {}) keys[k] = 1;
+  let best = null;
+  for (const k in keys) {
+    const usual = rest.reduce((a, r) => a + ((r.p || {})[k] || 0), 0) / rest.length, d = ((worst.p || {})[k] || 0) - usual;
+    if (!best || d < best.d) best = { key: k, d: Math.round(d), cost: usual < 0 || ((worst.p || {})[k] || 0) < 0 };
+  }
+  if (!best || best.d > -100) return null;
+  // (a line that explains under a third of the fall is no reason: say nothing)
+  if (-best.d < (mean - worst.res) / 3) return null;
+  return { m: worst.m, res: worst.res, key: best.key, label: mwLabel(MW_GROUP[best.key] || best.key), d: best.d, cost: best.cost, mean: Math.round(mean) };
 }
 
 // ---- src/sim/gold.js
@@ -68356,7 +68410,7 @@ function deskOpen() {
   const seg = (lever, label) => {
     const fx = levFxText(s, lever), f = s.levFx && s.levFx[lever];
     const good = f && f.months && (lever === 'rent' ? f.came >= 0 && !f.left : !f.strikes);
-    return '<h4>' + label + '</h4><div class="seg">' + ['low', 'fair', 'high'].map((v) => {
+    return '<h4>' + label + '</h4><div class="seg">' + leverSteps(lever, s).map((v) => {
       const on = s.lev[lever] === v, p = pv[lever + ':' + v];
       return '<button data-lever="' + lever + '" data-v="' + v + '" class="' + (on ? 'on' : '') + '"><b>' + v[0].toUpperCase() + v.slice(1) + '</b><span' + (on ? '>now' : ' data-pv="' + lever + ':' + v + '">' + esc(p.text)) + '</span></button>';
     }).join('') + '</div><p class="rule">' + esc(leverRule(lever)) + '</p>' + (fx ? '<p class="after' + (good ? ' good' : '') + '" id="after-' + lever + '">' + esc(fx) + '</p>' : '');
@@ -73929,7 +73983,7 @@ function livingHtml(s, full) {
   let h = '<div class="liv' + (L.ok ? ' ok' : ' short') + '"><div class="lh">A worker’s family a month <span>(4 people, two wages)</span></div>' +
     '<div class="ls">' + esc(livingSum(L)) + '</div>' +
     '<div class="ln">' + esc(L.ok ? 'They need ' + money$(L.need) + ' (clothes, shoes, school, the doctor): it adds up.' : 'They need ' + money$(L.need) + ': short by ' + money$(L.short) + '. The town protests, families leave, the big works may strike.') + '</div>';
-  if (fx && fx.m >= s.month - 24) h += '<div class="lf">' + esc('Your last change (' + fx.what + ', ' + dateLabel(fx.m) + '): ' + money$(fx.was) + ' → ' + money$(fx.now) + ' a month.') + '</div>';
+  if (fx && fx.m >= s.month - 24) h += '<div class="lf">' + esc('Your last change, ' + fx.what + ' in ' + dateLabel(fx.m) + ': ' + money$(fx.was) + ' → ' + money$(fx.now) + ' a month.') + '</div>';
   if (full) h += '<p class="rule">' + esc(livingRule(s)) + '</p>';
   return h + '</div>';
 }
@@ -104529,7 +104583,7 @@ if (typeof document !== 'undefined') {
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.20';
+const GAME_V = '64.21';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
@@ -104584,6 +104638,80 @@ if (typeof document !== 'undefined') {
   document.head.appendChild(st);
   window.addEventListener('load', () => { newvAsk(); setInterval(newvAsk, NEWV.every); setInterval(newvShow, 2000); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) newvAsk(); });
+}
+
+// ---- src/ui/holdfast_ui.js
+// The Money sheet (sim/holdfast.js; ui/goldsay_ui.js gives the top step): under the top button the other steps that are true now
+// as short pale rows, the harbor that is too small among them with its price; one sentence on the worst payday of the year;
+// and the folds look like rows one can press.
+{
+  const _ch = mwCardHtml;
+  mwCardHtml = function (s, w) {
+    let h = _ch.apply(this, arguments);
+    if (TUNE.holdFastOff) return h;
+    try {
+      const rows = [], top = typeof gsTop === 'function' ? gsTop(s, w) : null;
+      const H = huNow(s);
+      if (H && !(top && top.key === 'th:harbor')) rows.push('Harbor too small: ' + H.n + ' loads worth ' + money$(H.worth) + ' wait' + (H.up ? ' · ' + H.up.name + ' ' + money$(H.up.cost) : ''));
+      for (const o of thSteps(s).slice().sort((a, b) => b.gain - a.gain)) {
+        if (rows.length >= 3) break;
+        const key = o.k === 'shut' ? 'c4close:' + o.id : 'th:' + o.k;
+        if ((top && (top.key === key || (o.tool && top.key.indexOf('tool:' + o.tool) === 0))) || o.k === 'harbor' || o.gain < 100) continue;
+        rows.push(o.line + ' · ' + (o.label || toolLabel(o.tool || '')) + (o.cost ? ' ' + money$(o.cost) : '') + ' · +' + money$(Math.round(o.gain / 10) * 10) + ' a month');
+      }
+      const D = hfDip(s);
+      let add = rows.length ? '<div class="stmore"><small>Also true now</small>' + rows.map((t) => '<p>' + esc(t) + '</p>').join('') + '</div>' : '';
+      if (D) add += '<p class="stdip">' + esc(dateLabel(D.m) + ' lost ' + money$(-D.res) + ': ' + D.label.toLowerCase() + (D.cost ? ' cost ' + money$(-D.d) + ' more than usual' : ' brought ' + money$(-D.d) + ' less than usual') + '.') + '</p>';
+      // (the harbor's own note on top said the same and came and went: the row carries it)
+      if (H && rows.length) h = h.replace(/<p class="mwnote"><b>The harbor is too small: <\/b>.*?<\/p>/, '');
+      if (add) {
+        // (after the top step's box, else after the verdict)
+        const g = h.indexOf('<div class="gstop">'), at = g >= 0 ? h.indexOf('</div></div>', g) + 12 : h.indexOf('</div>') + 6;
+        h = h.slice(0, at) + add + h.slice(at);
+      }
+    } catch (e) { /* the sheet as it was */ }
+    return h;
+  };
+}
+if (typeof document !== 'undefined') {
+  const st = document.createElement('style');
+  st.textContent = '.stmore{margin:0 0 12px;padding:2px 14px 8px;opacity:.78}.stmore small{display:block;font-weight:700;margin:6px 0 2px}.stmore p{margin:4px 0;font-size:14px}.stdip{margin:0 0 12px;padding:10px 14px;border-radius:12px;background:rgba(181,64,42,.10);font-weight:600}' +
+    '.gsfold>summary{list-style:none;min-height:44px;padding:8px 14px;margin:8px 0;border:2px solid rgba(74,58,40,.35);border-radius:12px;font-weight:700;justify-content:space-between}.gsfold>summary::-webkit-details-marker{display:none}.gsfold>summary::after{content:"Show ▾";font-weight:600;opacity:.7}.gsfold[open]>summary::after{content:"Hide ▴"}';
+  document.head.appendChild(st);
+}
+
+// ---- src/ui/rentstep_ui.js
+// The desk says before the press what a dear food does to a family (2 Jan 2027; tom set bread to Dear with fish already
+// dear: the family's food went from $16 to $31 and the town protested, while the button promised "+$452 a month". The rule
+// is sim/logic.js dearTwo: with two foods dear the food bill is 1.8 times). A price choice that would leave the family
+// short carries "Protest: family keeps $3, needs $9"; the second dear food says that two dear foods cost far more.
+{
+  const _do = deskOpen;
+  const mark = () => {
+    const s = APP.state, sh = $('sheet');
+    if (!s || !sh) return;
+    for (const b of sh.querySelectorAll('[data-price]')) {
+      if (b.classList.contains('on') || b.querySelector('.rsw')) continue;
+      const o = { price: {} }; o.price[b.dataset.price] = b.dataset.v;
+      let L = null;
+      try { L = livingOf(s, o); } catch (e) { L = null; }
+      if (!L || L.ok) continue;
+      const two = b.dataset.v === 'dear' && LOCAL_GOODS.filter((n) => n !== b.dataset.price && localSeen(s, n) && priceOf(s, n) === 'dear').length >= 1;
+      b.insertAdjacentHTML('beforeend', '<em class="rsw">' + esc('Protest: family keeps ' + money$(L.keeps) + ', needs ' + money$(L.need) + (two ? '. Two dear foods cost far more' : '')) + '</em>');
+    }
+  };
+  deskOpen = function () {
+    const r = _do.apply(this, arguments);
+    try { mark(); } catch (e) { /* the desk as it was */ }
+    return r;
+  };
+  // (the desk's own parts redraw when "More" opens and when the previews arrive)
+  if (typeof document !== 'undefined') document.addEventListener('click', () => setTimeout(() => { try { if ($('sheet') && $('sheet').classList.contains('show')) mark(); } catch (e) { /* none */ } }, 60));
+}
+if (typeof document !== 'undefined') {
+  const st = document.createElement('style');
+  st.textContent = '.rsw{display:block;margin-top:4px;font-style:normal;font-weight:700;color:#b5402a}#sheet .seg button{min-width:0}#sheet .seg:has([data-v="raised"]){grid-template-columns:repeat(4,minmax(0,1fr))}';
+  document.head.appendChild(st);
 }
 
 // ---- src/ui/homebook_ui.js
