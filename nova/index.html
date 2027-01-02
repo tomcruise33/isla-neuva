@@ -40392,6 +40392,76 @@ function tlCivic(s, b) {
   };
 }
 
+// ---- src/sim/townfill.js
+// What goes where in an old town (tom, 2 Jan 2027, a second town laid on the land across the bridge: "and then it does not
+// show what should be where"). The kept places knew the heart only; a second town remembered its places and said nothing.
+// THE RULE, in one sentence: every town plan keeps its places for its own church, market, school and clinic till they stand
+// there or she gives them to homes, and every other free lot is a home's; the map shows both till the town is full.
+// A second town keeps for its OWN church: the one on the other shore is too far to walk to. The Governor lives once.
+// State: a plan's `free` (as before), s.ot.nomark = 1 when she hid the marks. Nothing else; nothing is built by itself.
+if (TUNE.townfillOff === undefined) TUNE.townfillOff = false;
+const TWF = { type: { church: 'chapel', market: 'market', school: 'school', clinic: 'clinic', residence: 'residence' }, lack: 6 };
+function twfOn() { return tpOn() && !TUNE.townfillOff; }
+{
+  const _kp = tpKept;
+  tpKept = function (s) {
+    const r = _kp.apply(this, arguments);
+    if (!twfOn() || !s.ot || !s.ot.plan || s.ot.plan.length < 2) return r;
+    const c = simCache(s);
+    if (c.twfKp) return c.twfKp;
+    const occ = occMap(s), out = r.slice();
+    for (const p of s.ot.plan) if (!p.h && !p.free && p.lots) for (const k in TP_KEEP) {
+      const q = p.lots[k];
+      if (!q || k === 'residence' || s.b.some((b) => tpKeepKind(b.type) === k && tpInHeart(p, b))) continue;
+      const T = [0, 1].flatMap((b) => [0, 1].map((a) => tileIdx(q[0] + a, q[1] + b)));
+      if (!T.some((i) => occ[i] || s.road[i] || otLaneAt(s, i) || terrNoBuild(s.terrain[i]) || [SEA, BEACH, FOREST].includes(s.terrain[i]))) out.push({ k, x: q[0], y: q[1], T });
+    }
+    return (c.twfKp = out);
+  };
+}
+// The towns of drawn plans, the heart first.
+function twfTowns(s) { return twfOn() ? tpList(s).filter((p) => p.id !== 'grown' && p.lots && p.lot) : []; }
+// One town's account: { homes, of, lots: [tile] free for a home, the nearest to the square first, civic: [{ k, x, y, T, done }], full }.
+function twfTown(s, p) {
+  const c = simCache(s), key = tpList(s).indexOf(p), m = c.twfT || (c.twfT = {});
+  if (m[key]) return m[key];
+  const kept = tpKept(s), mine = new Set(p.lot), K = kept.filter((q) => mine.has(q.T[0])), no = new Set(K.flatMap((q) => q.T)), civic = [], lots = [], occ = occMap(s);
+  for (const k of ['market', 'church', 'school', 'clinic', 'residence']) {
+    const q = K.find((a) => a.k === k), b = k !== 'residence' && p.lots[k] && s.b.find((o) => tpKeepKind(o.type) === k && tpInHeart(p, o));
+    if (q) civic.push({ k, x: q.x, y: q.y, T: q.T, done: false }); else if (b) civic.push({ k, x: b.x, y: b.y, T: [], done: true });
+  }
+  const cx = p.sq.reduce((a, i) => a + i % MAP_W, 0) / Math.max(1, p.sq.length), cy = p.sq.reduce((a, i) => a + ((i / MAP_W) | 0), 0) / Math.max(1, p.sq.length);
+  for (const i of mine) if (!occ[i] && !no.has(i) && canPlace(s, 'casita', i % MAP_W, (i / MAP_W) | 0, { free: true }) === '') lots.push(i);
+  const d = (i) => Math.hypot(i % MAP_W - cx, ((i / MAP_W) | 0) - cy);
+  lots.sort((a, b) => d(a) - d(b) || a - b);
+  const homes = s.b.filter((b) => defOf(b).kind === 'home' && mine.has(tileIdx(b.x, b.y))).length;
+  return (m[key] = { homes, of: homes + lots.length, lots, civic, full: !lots.length && civic.every((q) => q.done) });
+}
+// The free place under tile i: { p, k, type, x, y, w, h } or null.
+function twfAt(s, i) {
+  for (const p of twfTowns(s)) {
+    if (!p.lot.includes(i)) continue;
+    const t = twfTown(s, p), q = t.civic.find((a) => !a.done && a.T.includes(i));
+    if (q) return { p, k: q.k, type: TWF.type[q.k], x: q.x, y: q.y, w: 2, h: 2 };
+    if (t.lots.includes(i)) return { p, k: 'home', type: 'casita', x: i % MAP_W, y: (i / MAP_W) | 0, w: 1, h: 1 };
+  }
+  return null;
+}
+// What she might build next there: a service once six homes of this town have none, else a home, at the end the services that
+// are left. { k, type, x, y, w, h, n } (n: homes without it in its reach) or null.
+function twfNext(s, p) {
+  const t = twfTown(s, p), may = (q) => canPlace(s, TWF.type[q.k], q.x, q.y, { free: true }) === '';
+  const C = t.civic.filter((q) => !q.done && q.k !== 'residence' && may(q)).map((q) => { const H = folkOn() && folkGives(TWF.type[q.k]) ? folkWithout(s, folkGives(TWF.type[q.k])).filter((b) => p.lot.includes(tileIdx(b.x, b.y))) : []; return { k: q.k, type: TWF.type[q.k], x: q.x, y: q.y, w: 2, h: 2, n: H.length ? folkReached(s, TWF.type[q.k], q.x, q.y, H, 2, 2).length : 0 }; });
+  const due = C.find((q) => q.n >= TWF.lack);
+  if (due) return due;
+  if (t.lots.length) { const i = t.lots[0]; return { k: 'home', type: 'casita', x: i % MAP_W, y: (i / MAP_W) | 0, w: 1, h: 1, n: 0 }; }
+  return C[0] || null;
+}
+// "Use the kept places for homes", for one town.
+function twfFree(s, p) { if (p.free) return false; p.free = 1; s.ver++; return true; }
+function twfMarks(s) { return twfOn() && !!s.ot && !s.ot.nomark; }
+function twfMarksSet(s, on) { if (!s.ot) return; if (on) delete s.ot.nomark; else s.ot.nomark = 1; }
+
 // ---- src/sim/camps.js
 // Four camps at the ruler's table (31 Dec 2026, `nova/politics`; docs/POLITICS.md). Tomáš, 31 Dec (from Slovak): politics "really
 // reaches into the whole game, so it has to be done in real detail". A worker, a priest, a businessman and a general look at the
@@ -99628,6 +99698,163 @@ document.addEventListener('click', (e) => { if (e.target.closest && e.target.clo
   };
 }
 
+// ---- src/ui/townfill_ui.js
+// What goes where in an old town, on the map and on its sheet (sim/townfill.js). A free lot has a thin pale frame and a
+// small house, a kept place its sign; they are drawn over the night, and go as the town fills. A finger on one takes the
+// right building in the hand, its price beside it; the next finger there builds it. The sheet says how far the town is,
+// builds the next thing at its price, one press one building, and hides the marks.
+const TWU = { at: -1, s: null };
+const TWU_NM = { market: 'Market', church: 'Church', school: 'School', clinic: 'Clinic', residence: 'Governor’s house' };
+const TWU_A = { market: 'a market', church: 'a church', school: 'a school', clinic: 'a clinic', home: 'a home' };
+function twuLook(s) { const u = APP.ui; return !!s && twfMarks(s) && u.tool === 'look' && !TPU.hand && calmOn() && !u.layer && !u.beauty && !u.land && !u.folk && !u.money && !APP.pc && !APP.titleOn; }
+// The whole price of a place: the building, its groundwork, the trees.
+function twuPrice(s, q) {
+  const g = slopeBy(s, slHeights(), () => slopeQuote(s, q.type, q.x, q.y, q.w, q.h)).cost || 0;
+  return { gw: g, all: BUILDINGS[q.type].cost + g + (fellOn() ? fellLot(s, q.type, q.x, q.y, q.w, q.h).length * clearTileCost(s) : 0) };
+}
+// In the hand, at its place.
+function twuHand(q) {
+  const s = APP.state, why = canPlace(s, q.type, q.x, q.y, { free: true });
+  if (why) { toastShow(why + '.'); return; }
+  toolSet(q.type);
+  const p = tileToScreen(APP.R, APP.view, q.x + q.w / 2, q.y + q.h / 2), f = snapFoot(q.type, p.x, p.y);
+  APP.ui.ghost = f && f.x === q.x && f.y === q.y ? { type: q.type, x: f.x, y: f.y, why: f.why, held: false } : { type: q.type, x: q.x, y: q.y, why: canPlace(s, q.type, q.x, q.y), held: false };
+}
+function twuTown(s) {
+  const L = tpList(s);
+  if (TWU.s !== s || !L[TWU.at]) { TWU.s = s; const T = twfTowns(s), p = T.slice().reverse().find((q) => !twfTown(s, q).full) || L[0]; TWU.at = L.indexOf(p); }
+  return L[TWU.at] || null;
+}
+function twuNext(s, p) {
+  const c = simCache(s), k = tpList(s).indexOf(p) + ':' + s.month, m = c.twuN || (c.twuN = {});
+  if (!(k in m)) { const q = twfNext(s, p); m[k] = q && Object.assign(q, { price: twuPrice(s, q) }); }
+  return m[k];
+}
+function twuBuild(s, p) {
+  const q = twuNext(s, p);
+  if (!q) return;
+  const m0 = s.money, r = slopeBy(s, slHeights(), () => placeBuilding(s, q.type, q.x, q.y), q.price.gw);
+  if (!r.ok) { toastShow(r.why + '.'); return; }
+  const paid = m0 - s.money;
+  floaterAdd(q.x + q.w / 2, q.y + q.h / 2, '−' + money$(paid), '#c0392b', false, r.b.id);
+  try { audioCue('place'); } catch (e) { /* no sound */ }
+  calmUndoSet({ kind: 'paint', ids: [r.b.id], paid });
+  guideIntro(s); guideRender(); gameSave(); tpuRender();
+}
+function twuCss() {
+  if ($('twuCss')) return;
+  const st = document.createElement('style');
+  st.id = 'twuCss';
+  st.textContent = `
+#tpsheet .twl { display: flex; flex-wrap: wrap; gap: 6px 8px; margin: 8px 0 2px; }
+#tpsheet .twl > * { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; margin: 0; border-radius: 20px; font: 700 14px/1.1 var(--sans); color: var(--ink); background: transparent; box-shadow: inset 0 0 0 1.5px var(--line); }
+#tpsheet .lead .twl button { width: auto; min-height: 40px; padding: 0 12px; border-radius: 20px; font: 700 14px/1.1 var(--sans); background: #fff7ea; color: var(--ink); box-shadow: inset 0 0 0 1.5px var(--ink); }
+#tpsheet .twl .ic { width: 17px; height: 17px; fill: currentColor; } #tpsheet .twl .ok { color: #2a7a70; }
+#tpsheet .twt { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 44px 0 0; }
+#tpsheet .twt button { min-height: 40px; padding: 0 14px; border-radius: 12px; font: 700 14px/1.1 var(--sans); background: transparent; color: var(--ink2); box-shadow: inset 0 0 0 1.5px var(--line); } #tpsheet .twt button.on { background: #fdf8ea; color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink); }`;
+  document.head.appendChild(st);
+}
+// The account of a town: homes, and each of its places, done or still to come (a press takes it in the hand).
+function twuList(t) {
+  const ic = { home: 'home', market: 'market', church: 'chapel', school: 'school', clinic: 'clinic', residence: 'home' };
+  const one = (k, txt, done) => (done ? '<span class="ok">' : '<button data-twf="take:' + k + '">') + (done ? '✓ ' : iconSvg(ic[k])) + esc(txt) + (done ? '</span>' : '</button>');
+  return '<div class="twl">' + one('home', 'Homes ' + t.homes + ' of ' + t.of, !t.lots.length) + t.civic.filter((q) => q.k !== 'residence').map((q) => one(q.k, TWU_NM[q.k], q.done)).join('') + '</div>';
+}
+function twuHtml(s) {
+  const L = tpList(s), p = twuTown(s), P = tpPlan(p.id), px = Math.round(150 * Math.min(2, window.devicePixelRatio || 1)), name = (q) => { const o = tpPlan(q.id); return o ? o.name : 'The old town'; };
+  let out = '<button class="x" data-tp="x" aria-label="Close">' + iconSvg('close') + '</button><h3>' + esc(name(p)) + '</h3>';
+  if (L.length > 1) out += '<div class="twt">' + L.map((q, k) => '<button data-twf="at:' + k + '"' + (k === TWU.at ? ' class="on" aria-pressed="true"' : '') + '>' + esc(name(q) + (L.filter((o) => o.id === q.id).length > 1 ? ' ' + (k + 1) : '')) + '</button>').join('') + '</div>';
+  const t = P && p.lots ? twfTown(s, p) : null, n = t && !(p.todo && !t.lots.length) ? twuNext(s, p) : null, g = p.h ? tpGatesOpen(s).length : 0;
+  const say = !t ? tpuMissing(s, p) : (p.todo ? 'The square is laid, pegs mark the streets to come. ' : '') + (t.full ? 'Every place in it is taken.' : n && n.k !== 'home' && n.n ? calmCap(plural(n.n, 'home', 'homes')) + ' here ' + (n.n === 1 ? 'has' : 'have') + ' no ' + n.k + ' in reach.' : 'Frames on the map show its free places. Press one to build there.') + (g ? ' ' + calmCap(plural(g, 'gate waits', 'gates wait')) + ' for a street.' : '');
+  const w = n && s.money < n.price.all ? calmWhen(n.price.all) : '';
+  out += '<div class="lead"><canvas width="' + px + '" height="' + px + '" data-tpic="' + esc(p.id) + '"></canvas><div><p>' + esc(say) + '</p>' + (t ? twuList(t) : '') + '<div class="ft">' +
+    (n ? '<button class="go" data-twf="build"' + (w ? ' disabled' : '') + '>' + esc('Build the next: ' + TWU_A[n.k] + ' · ' + money$(n.price.all) + (w ? ' · ' + w.replace(/^./, (a) => a.toLowerCase()) : '')) + '</button>' : '') +
+    (p.todo ? tpuRestBtn(s) : '') + (p.h && tpuSeatOk(s) ? '<button data-tp="seat">Move the Governor to the square · free, once</button>' : '') + '<button data-twf="show">Show it on the island</button></div></div></div><div class="ft">';
+  if (L.length < TP.max && s.stage >= TP.more) out += '<button data-tp="more">Lay out another quarter</button>';
+  const occ = occMap(s), open = t && !p.free && (t.civic.some((q) => !q.done) || (p.garden || []).some((i) => !occ[i]));
+  if (twfTowns(s).some((q) => !twfTown(s, q).full)) out += '<button class="sm" data-twf="marks">' + (twfMarks(s) ? 'Hide the marks on the map' : 'Show the free places on the map') + '</button>';
+  if (open) out += '<button class="sm" data-twf="free">Use the kept places for homes</button>';
+  return out + '</div>';
+}
+function twuTap(e) {
+  const b = e.target.closest && e.target.closest('button[data-twf]'), s = APP.state;
+  if (!b || b.disabled || TPU.on !== 'sheet') return;
+  const [k, v] = b.dataset.twf.split(':'), p = twuTown(s);
+  if (k === 'at') { TWU.at = +v; tpuRender(); }
+  else if (k === 'build') twuBuild(s, p);
+  else if (k === 'free') { if (twfFree(s, p)) { try { audioCue('tap'); } catch (x) { /* no sound */ } gameSave(); } tpuRender(); }
+  else if (k === 'marks') { twfMarksSet(s, !twfMarks(s)); gameSave(); APP.dirty = true; tpuRender(); }
+  else if (k === 'show') { const x = tpuBox(p.ring.concat(p.ln, p.sq)); tpuClose(); tpuFly(x, null); }
+  else if (k === 'take') {
+    const t = twfTown(s, p), c = t.civic.find((q) => q.k === v && !q.done), i = t.lots[0];
+    const q = v === 'home' ? (i === undefined ? null : { type: 'casita', x: i % MAP_W, y: (i / MAP_W) | 0, w: 1, h: 1 }) : c && { type: TWF.type[v], x: c.x, y: c.y, w: 2, h: 2 };
+    if (!q) return;
+    const why = canPlace(s, q.type, q.x, q.y, { free: true });
+    if (why) { toastShow(why + '.'); return; }
+    tpuClose(); tpuFly({ x: q.x - 2, y: q.y - 2, w: q.w + 4, h: q.h + 4 }, null);
+    // (the hand after the flight: the place is asked by its point on the screen)
+    setTimeout(() => { if (APP.state === s && APP.ui.tool === 'look') twuHand(q); }, 700);
+  }
+}
+{
+  const _ht = tpuHtml;
+  tpuHtml = function (s) { return twfOn() && tpHeart(s) && !TPU.more ? twuHtml(s) : _ht.apply(this, arguments); };
+  const _re = tpuRender;
+  tpuRender = function () { twuCss(); const had = $('tpsheet'), r = _re.apply(this, arguments), el = $('tpsheet'); if (el && !had) el.addEventListener('click', twuTap); return r; };
+  const _op = tpuOpen;
+  tpuOpen = function () { TWU.at = -1; return _op.apply(this, arguments); };
+  const _ta = tapAt;
+  tapAt = function (sx, sy) {
+    const s = APP.state;
+    if (twuLook(s) && APP.R && !renderPick(APP.R, APP.view, s, sx, sy) && !bubbleAt(sx, sy)) {
+      const t = screenToTile(APP.R, APP.view, sx, sy), x = Math.floor(t.x), y = Math.floor(t.y), i = inMap(x, y) ? tileIdx(x, y) : -1, q = i >= 0 ? twfAt(s, i) : null;
+      if (q && q.k !== 'residence') { $('pop').classList.remove('show'); cardClose(); twuHand(q); return; }
+      // the paved square of a town that is not full opens its sheet
+      const p = i >= 0 && twfTowns(s).find((o) => o.sq.includes(i) && !twfTown(s, o).full);
+      if (p) { tpuOpen(); TWU.s = s; TWU.at = tpList(s).indexOf(p); tpuRender(); return; }
+    }
+    return _ta.apply(this, arguments);
+  };
+}
+
+// ---------- on the map ----------
+function twuDraw(R, s, view, ui) {
+  if (!R.ctx || R.turn || R.fade) return;
+  const look = twuLook(s), kind = TPU_LOT[ui.tool];
+  if (!look && !(kind && twfOn() && !TPU.hand)) return;
+  const g = R.ctx, z = view.z, P = (x, y) => { const p = tileToScreen(R, view, x, y); return [p.x, p.y]; }, W = innerWidth, H = innerHeight, out = (x, y, m) => { const p = P(x, y); return p[0] < -m || p[1] < -m || p[0] > W + m || p[1] > H + m; };
+  const quad = (x, y, w, m) => { const a = P(x + m, y + m), b = P(x + w - m, y + m), c = P(x + w - m, y + w - m), d = P(x + m, y + w - m); g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.lineTo(c[0], c[1]); g.lineTo(d[0], d[1]); g.closePath(); };
+  const sign = (k, x, y, lit) => { const p = P(x + 1, y + 1), r = Math.max(11, Math.min(20, z * 0.42)); g.beginPath(); g.arc(p[0], p[1], r, 0, 7); g.fillStyle = '#fff7ea'; g.fill(); g.lineWidth = lit ? 2.5 : 1.5; g.strokeStyle = '#3a2a1f'; g.stroke(); iconDraw(g, TPU_IC[k], p[0], p[1], r * 1.25, '#3a2a1f'); };
+  g.save();
+  g.setTransform(R.dpr || 1, 0, 0, R.dpr || 1, 0, 0);
+  g.lineJoin = 'round';
+  for (const p of twfTowns(s)) {
+    const t = twfTown(s, p);
+    if (look && z >= 20) for (const i of t.lots) {
+      const x = i % MAP_W, y = (i / MAP_W) | 0;
+      if (out(x + 0.5, y + 0.5, z)) continue;
+      quad(x, y, 1, 0.1); g.fillStyle = 'rgba(255,247,234,.13)'; g.fill(); g.lineWidth = 1.25; g.strokeStyle = 'rgba(255,247,234,.6)'; g.stroke();
+      if (z >= 30) { const c = P(x + 0.5, y + 0.5); g.globalAlpha = 0.62; iconDraw(g, 'home', c[0], c[1], Math.min(18, z * 0.3), '#fff7ea'); g.globalAlpha = 1; }
+    }
+    for (const q of t.civic) {
+      if (q.done || out(q.x + 1, q.y + 1, 2 * z)) continue;
+      if (look) { g.globalAlpha = 0.85; quad(q.x, q.y, 2, 0.12); g.fillStyle = 'rgba(255,247,234,.13)'; g.fill(); g.lineWidth = 1.5; g.setLineDash([5, 5]); g.strokeStyle = 'rgba(255,247,234,.85)'; g.stroke(); g.setLineDash([]); sign(q.k, q.x, q.y); g.globalAlpha = 1; }
+      // (the kind in the hand: its place glows, as the heart's does)
+      else if (!p.h && q.k === kind) { quad(q.x, q.y, 2, 0.05); g.fillStyle = 'rgba(242,193,78,.45)'; g.fill(); g.lineWidth = 5; g.strokeStyle = '#fffaf0'; g.stroke(); g.lineWidth = 2.5; g.strokeStyle = '#b0701c'; g.stroke(); if (!(ui.ghost && ui.ghost.x === q.x && ui.ghost.y === q.y)) sign(q.k, q.x, q.y, true); }
+    }
+  }
+  g.restore();
+}
+{
+  const _rd = renderDraw;
+  renderDraw = function (R, s, view, ui) {
+    const r = _rd.apply(this, arguments);
+    if (R !== APP.R || APP.titleOn || !s || !s.ot || !s.ot.plan || (typeof FAC !== 'undefined' && FAC.on)) return r;
+    try { twuDraw(R, s, view, ui); } catch (e) { if (!TWU.err) { TWU.err = 1; console.error(e); } }
+    return r;
+  };
+}
+
 // ---- src/ui/townrace_ui.js
 // The rally through the old town, the island's side (tom, 31 Dec 2026: "and then let the rally be able to drive through the
 // old town too"). The drive itself is the rally page's (rally/index.html?stage=oldtown); this file gives three things:
@@ -105351,7 +105578,7 @@ function mcGoes(s, b) {
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.23';
+const GAME_V = '64.24';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
