@@ -37123,7 +37123,8 @@ function gdView(state) {
   });
   return {
     runs: gdRuns(state), year: Math.floor(gdYear(state)), radar, ready: G.ready, rdy: G.rdy, order: G.ord, orders: GD.orders, readies: GD.ready,
-    seas, home: G.u.filter((u) => u.side === 'home'), units: G.u, cost: gdCost(state), costIf: { quiet: gdCost(state, 'quiet').n, watch: gdCost(state, 'watch').n, alarm: gdCost(state, 'alarm').n },
+    seas, home: G.u.filter((u) => u.side === 'home'), units: G.u, cost: gdCost(state), // (without the repairs: they cost the same however ready the crews are)
+    costIf: Object.fromEntries(['quiet', 'watch', 'alarm'].map((k) => { const c = gdCost(state, k); return [k, c.n - c.repairs]; })),
     sky: sky ? { ours: Math.round(gdStrength(state, '', true).n), foe: Math.round(F), say: gdOutcome(gdStrength(state, '', true).n, F) } : null,
     crisis: c ? { id: c.id, title: h.title, say: h.say, inv: h.inv || 0, want: h.want, memory: gdMemory(state, c), opts: h.opts, opt: c.opt, chosen: c.opt ? o : null, held: c.held, lost: c.lost, earn: Math.round(c.earn), next: Math.max(0, c.next - state.month), plan: c.plan, foe: h.foe.name, to: h.to } : null,
     inc: G.inc ? Object.assign({ left: G.inc.due - state.month, pilot: gdPilot(state), ours: Math.round(gdStrength(state, G.inc.side, G.inc.sky).n), theirs: Math.round(G.inc.F), say: gdOutcome(gdStrength(state, G.inc.side, G.inc.sky).n, G.inc.F) }, G.inc) : null,
@@ -37142,11 +37143,18 @@ function gdView(state) {
 // 1. RUMOUR, up to AL.rumour months before the island hears of a crisis: one sentence on the goals panel.
 // 2. THREAT, GD.first months before they come: from which sea and for which works. Both are settled that day and kept
 //    (c.plan, c.aim), so what the card says is what happens.
-// 3. ONE CHOICE (c.way): 'defend' (the cheapest thing that holds them, bought and placed at once), 'talk' (a sum, and they stay away
-//    for AL.talk months: no raid, no better prices), 'pass' (what it will cost, said in advance). A raid that got through asks again.
+// 3. ONE CHOICE (c.way): 'defend' (the cheapest thing that holds them, bought and placed at once; the boats then follow every raid of
+//    that crisis, and she is asked again only when they are not enough), 'talk' (no money now: for AL.talk months every sale is AL.cut
+//    cheaper, G.vow), 'pass' (what it will cost, said in advance). A raid that got through asks again.
+// 4. RESPECT (G.rep, 0 to AL.rep): every raid held adds one, every raid lost takes one. A step makes later foes AL.foe weaker and
+//    every sale AL.safe better. Talks suit an island that sells little, defence one that sells much: measured, docs/GUARD.md 10.
 // An island without a Guard house hears nothing and is never raided, as before. Kill switch TUNE.alarmOff.
 TUNE.alarmOff = false;
-const AL = { rumour: 4, talk: 24, share: 0.4, least: 300, purse: 0.25, units: 4, guns: 3, build: 3 };
+// Talks that cost 5 % of every sale, and respect for who holds (AL.cut, AL.safe, AL.foe, AL.rep). true: as in v64.29, a sum at once
+// (AL.share of the damage, at most AL.purse of her money) and no respect. The numbers are the coordinator's pick, tom has not confirmed them. Released as true: no price
+// changes without tom's yes.
+TUNE.alarmTradeOff = true;
+const AL = { rumour: 4, talk: 24, share: 0.4, least: 300, purse: 0.25, cut: 0.05, rep: 3, foe: 0.08, safe: 0.01, units: 4, guns: 3, build: 3 };
 // id: [the rumour, who comes, as the title of the card]
 const AL_SAY = {
   debt1902: ['Foreign warships gather over unpaid debts.', 'Foreign gunboats are coming'],
@@ -37179,8 +37187,12 @@ function alLoss(state) {
   const c = state.gd && state.gd.c, b = c && !TUNE.guardHitOff ? gdAim(state, c.plan) : null;
   return b ? { id: b.id, name: defOf(b).name, month: Math.round(defOf(b).cost * GD.fixCost / GD.fix), months: GD.fix, all: Math.round(defOf(b).cost * GD.fixCost / GD.fix) * GD.fix } : null;
 }
-// What the talks cost: a part of the damage they spare, and never more than a quarter of what she has.
-function alTalkCost(state) { const L = alLoss(state), n = Math.max(AL.least, (L ? L.all : 0) * AL.share); return Math.max(0, Math.round(Math.min(n, Math.max(0, state.money) * AL.purse) / 50) * 50); }
+// What the talks cost a month: for two years all our goods sell cheaper.
+// (never money at once, so an empty purse can talk; a small seller pays little, a great one a lot)
+function alRep(state) { return TUNE.alarmTradeOff ? 0 : Math.max(0, Math.min(AL.rep, (state.gd && state.gd.rep) || 0)); }
+function alTalkCost(state) {
+  if (TUNE.alarmTradeOff) { const L = alLoss(state), m = Math.max(AL.least, (L ? L.all : 0) * AL.share); return Math.max(0, Math.round(Math.min(m, Math.max(0, state.money) * AL.purse) / 50) * 50); }
+  const r = state.lastReceipt, n = r ? r.exports - (r.alTalk || 0) - (r.alSafe || 0) : 0; return Math.max(0, Math.round(n * AL.cut)); }
 // How the fight would go with every unit sent there in time, on watch at least, and `more` units of a kind or `guns` more batteries.
 function alTry(state, k, more, guns) {
   const G = state.gd, c = G.c, h = gdHist(c.id), keep = [G.u, G.rdy, G.inc], left = Math.max(1, c.next - state.month), F = gdFoeStr(state);
@@ -37222,14 +37234,50 @@ function alDefend(state) {
   L.sort((a, b) => a.cost - b.cost);
   return L[0] || { kind: 'none', why: h.sky ? 'We have nothing that reaches so high.' : 'We are too weak to stop them in time.' };
 }
+// A raid that hit a works, until it is told or for three months: { b, name, side, sky, left, month, next } or null.
+function alHit(state) {
+  const G = state.gd, L = G && G.last;
+  if (!alOn() || !L || !L.hit || L.end !== 'lost' || L.gift || L.told || state.month - L.m >= 3) return null;
+  const b = bById(state, L.hit), d = b && gdDamaged(state, b);
+  return d ? { b, name: defOf(b).name, side: L.side, sky: !!L.sky, left: d.to - state.month, month: d.cost, next: alNext(state, L) } : null;
+}
+// What would have held them there, and would the next time: the cheapest { kind: 'guns'|'units', k, n, cost, spots }, or null.
+function alNext(state, L) {
+  if (!gdRuns(state)) return null;
+  const S = gdStrength(state, L.side, L.sky), A = Math.max(S.n, L.A), holds = (x) => gdOutcome(A + x, L.F) !== 'lost', out = [];
+  const g = gdStep(GD.battery, gdYear(state)) * (S.radar ? GD.radar : 1) * GD.orders[state.gd.ord].def;
+  if (!L.sky) for (let n = 1; n <= AL.guns; n++) if (holds(n * g)) { const spots = (state.jobless || 0) >= n * BUILDINGS.battery.jobs ? alSpots(state, L.side, n) : []; if (spots.length === n) out.push({ kind: 'guns', k: 'battery', n, cost: n * BUILDINGS.battery.cost, spots }); break; }
+  for (const k of gdShop(state)) {
+    const U = GD_UNITS[k], free = gdRoom(state, U.type) - gdUnits(state, U.type).filter((u) => !u.gift).length;
+    if (L.sky && !U.sky) continue;
+    for (let n = 1; n <= Math.min(AL.units, free); n++) if (holds(n * gdUnitStr({ id: -1, k, side: L.side, skill: 0.25, hurt: 0, won: 0 }))) { out.push({ kind: 'units', k, n, cost: n * gdPrice(state, k).n, spots: [] }); break; }
+  }
+  return out.sort((a, b) => a.cost - b.cost)[0] || null;
+}
+function alReady(state) {
+  const L = state.gd && state.gd.last, D = L && alNext(state, L);
+  if (!D || state.money < D.cost) return { ok: false };
+  for (const p of D.spots) { const r = placeBuilding(state, 'battery', p[0], p[1]); if (!r || !r.ok) return { ok: false }; }
+  for (let i = 0; i < D.n && D.kind === 'units'; i++) { const r = gdBuy(state, D.k, L.sky ? 'home' : L.side); if (!r.ok) return r; }
+  state.ver++;
+  return { ok: true, at: D.spots.length ? [D.spots[0][0] + 1, D.spots[0][1] + 0.5] : null };
+}
+// Everybody to the sea they come through, on watch until it is over (c.woke: then they rest, which
+// costs less: the warning comes long before they are needed).
+function alSend(state) {
+  const G = state.gd, c = G.c;
+  if (!gdHist(c.id).sky) for (const u of G.u) if (u.side !== c.plan) gdMove(state, u.id, c.plan);
+  if (G.ready === 'quiet') gdReady(state, 'watch');
+  c.woke = 1;
+}
 // She chooses: 'defend', 'talk' or 'pass'. { ok, why, at: a place to look at }.
 function alChoose(state, way) {
   const G = state.gd, c = G && G.c;
   if (!alOn() || !c || G.inc || alTalks(state)) return { ok: false, why: 'Too late for that.' };
   let at = null;
   if (way === 'talk') {
-    const n = alTalkCost(state);
-    state.money -= n; c.talk = state.month + AL.talk; c.paid = (c.paid || 0) + n; c.plan = ''; c.aim = 0;
+    if (TUNE.alarmTradeOff) { const n = alTalkCost(state); state.money -= n; }
+    c.talk = state.month + AL.talk; if (!gdHist(c.id).sky && !TUNE.alarmTradeOff) G.vow = { to: state.month + AL.talk, cut: AL.cut }; c.plan = ''; c.aim = 0;
     // (who sits at the table is nobody's enemy: the stance that keeps out of it, where there is one)
     const h = gdHist(c.id); if (!c.opt) c.opt = (h.opts.find((o) => o.id === 'neutral') || h.opts[0]).id;
     simLog(state, 'We talked. They will leave us alone.');
@@ -37239,8 +37287,7 @@ function alChoose(state, way) {
     if (state.money < D.cost) return { ok: false, poor: true, why: 'Not enough money (' + money$(D.cost) + ')' };
     for (const p of D.spots) { const r = placeBuilding(state, 'battery', p[0], p[1]); if (!r || !r.ok) return { ok: false, why: 'No room for the guns there.' }; at = [p[0] + 1, p[1] + 0.5]; }
     for (let i = 0; i < D.n && D.kind === 'units'; i++) { const r = gdBuy(state, D.k, h.sky ? 'home' : c.plan); if (!r.ok) return r; }
-    if (!h.sky) for (const u of G.u) if (u.side !== c.plan) gdMove(state, u.id, c.plan);
-    if (G.ready === 'quiet') gdReady(state, 'watch');
+    alSend(state); c.met = c.next;
     simLog(state, 'We will meet them ' + (h.sky ? 'over the island' : 'in the ' + GD.seaName[c.plan].toLowerCase()) + '.');
   } else if (way !== 'pass') return { ok: false, why: '' };
   c.way = way; c.ask = 0; state.ver++;
@@ -37264,11 +37311,39 @@ function alView(state) {
     // (the talks have run out and the trouble has not: they are heard of again, as long ahead as the first time)
     if (alOn() && c0 && c0.talk && state.month >= c0.talk) { c0.talk = 0; c0.way = ''; c0.ask = 1; c0.next = state.month + GD.first; }
     const r = _gm.apply(this, arguments), c = G.c;
+    if (c0 && c0.woke && !c && G.ready === 'watch') gdReady(state, 'quiet');
     if (!alOn() || !c) return r;
     if (c !== c0) c.ask = 1; else if (c.lost > lost0) { c.way = ''; c.ask = 1; }
     if (!G.inc && !alTalks(state) && !c.plan) { const h = gdHist(c.id); c.plan = gdWeakest(state, h.seas, h.sky); c.aim = 0; const b = gdAim(state, c.plan); c.aim = b ? b.id : 0; state.ver++; }
+    // (who said defend meant every raid of it: the boats go where the next one comes; when that is not enough, she is asked)
+    if (c.plan && c.way === 'defend' && !G.inc && c.met !== c.next) {
+      c.met = c.next;
+      if (alTry(state, '', 0, 0) === 'lost') { c.way = ''; c.ask = 1; } else alSend(state);
+    }
     return r;
   };
+  // The promise of the talks (G.vow) is kept for its two years, also when the trouble ends sooner.
+  moneyKey('alSafe', { label: 'Safe seas: ships insure for less', side: 'world' });
+  moneyKey('alTalk', { label: 'Cheaper goods, as we promised', side: 'world' });
+  const _pd = paydayRun;
+  paydayRun = function (state) {
+    const r = _pd.apply(this, arguments), w = alOn() && state.gd && state.gd.vow;
+    if (w && state.month > w.to) delete state.gd.vow;
+    else if (r && w && r.exports > 0) { const n = Math.round(r.exports * w.cut); if (n) { moneyLine(state, r, 'alTalk', -n); r.exports -= n; r.alTalk = -n; } }
+    // (who keeps the seas safe: ships are insured for less, so each step of respect is AL.safe more on every sale)
+    const q = alOn() && r && alRep(state) && gdRuns(state) && (state.gd.u.some((u) => !u.gift) || gdOf(state, 'battery').length) ? Math.round(Math.max(0, r.exports) * AL.safe * alRep(state)) : 0;
+    if (q) { moneyLine(state, r, 'alSafe', q); r.exports += q; r.alSafe = q; }
+    return r;
+  };
+  // Who holds is respected: up to three steps, each makes those who come later weaker and every sale a little better; a raid lost takes one.
+  const _gs = gdSettle;
+  gdSettle = function (state) {
+    const q = state.gd.inc, r = _gs.apply(this, arguments);
+    if (alOn() && !TUNE.alarmTradeOff && r && q && !q.peace && !q.gift && r.c) state.gd.rep = Math.max(0, Math.min(AL.rep, alRep(state) + (r.end === 'lost' ? -1 : 1)));
+    return r;
+  };
+  const _fs = gdFoeStr;
+  gdFoeStr = function (state) { return _fs.apply(this, arguments) * (alOn() ? 1 - AL.foe * alRep(state) : 1); };
   const _pr = gdPremium;
   gdPremium = function (state) { return alTalks(state) ? 0 : _pr.apply(this, arguments); };
 }
@@ -97660,7 +97735,7 @@ function guMend(s, b) { const d = gdDamaged(s, b); return d ? 'Being mended: ' +
   const _rl = receiptLines;
   receiptLines = function (state, r) {
     const lines = _rl.apply(this, arguments);
-    for (const [key, name] of [['gdRun', 'Island Guard'], ['gdSea', 'Better prices on guarded seas'], ['gdLost', 'A lost sea: ships go the long way']]) {
+    for (const [key, name] of [['gdRun', 'Island Guard'], ['gdSea', 'Better prices on guarded seas'], ['gdLost', 'A lost sea: ships go the long way'], ['alTalk', 'Cheaper goods, as we promised'], ['alSafe', 'Safe seas: ships insure for less']]) {
       const n = r && r[key], k = lines.findIndex((l) => /rounding/.test(l[0]));
       if (!n || k < 0) continue;
       const rest = lines[k][1] - n;
@@ -98006,6 +98081,21 @@ function gaMend(K, w, h, H) {
   for (let i = 1; i < 8; i++) { const y = l0[1] + (l1[1] - l0[1]) * i / 8; seg([l0[0] - 2.4 * S, y], [l0[0] + 2.4 * S, y], K.INK, 1 * S); }
   void pline;
 }
+// The first month it burns: flames along its roof, also while the clock stands (they have a clock of their own).
+function gaFlames(K, s, b) {
+  const S = K.S, g = K.ctx, T = GAM.calm ? 1 : performance.now() / 1000, z = K.pick(b) * 0.8;
+  g.save();
+  for (const [u, v, k] of [[0.3, 0.72, 1.3], [0.72, 0.36, 1.4], [0.55, 0.62, 2]]) {
+    const p = K.P(b.x + b.w * u, b.y + b.h * v, z);
+    if (p[0] < -60 || p[0] > K.W + 60 || p[1] < -60 || p[1] > K.H + 90) continue;
+    for (const [c, m] of [['#c0452e', 1], ['#e8892b', 0.7], ['#ffd25e', 0.38]]) {
+      const h = (24 + 4 * Math.sin(T * 7 + u * 20) + 2 * Math.sin(T * 13 + v * 9)) * S * k * m, w = 8.5 * S * k * m, x = p[0], y = p[1], q = Math.sin(T * 5 + u * 11) * 3 * S * k;
+      g.fillStyle = c; g.beginPath(); g.moveTo(x - w, y - h * 0.18); g.quadraticCurveTo(x - w * 0.9, y - h * 0.55, x - w * 0.25 + q * 0.4, y - h * 0.62); g.quadraticCurveTo(x + q * 0.2, y - h * 0.8, x + q, y - h);
+      g.quadraticCurveTo(x + w * 0.9 + q * 0.3, y - h * 0.62, x + w, y - h * 0.2); g.quadraticCurveTo(x + w * 0.7, y + h * 0.08, x, y + h * 0.08); g.quadraticCurveTo(x - w * 0.8, y + h * 0.08, x - w, y - h * 0.18); g.fill();
+    }
+  }
+  g.restore();
+}
 function gaMapSmoke(K, s) {
   GAM.stats.mends = 0;
   for (const id in s.gd.dmg) {
@@ -98015,7 +98105,7 @@ function gaMapSmoke(K, s) {
     if (d.to - s.month < GD.fix) continue;
     const r = K.rot || 0, q = r === 0 ? [b.x + b.w, b.y + b.h] : r === 1 ? [b.x + b.w, b.y] : r === 2 ? [b.x, b.y] : [b.x, b.y + b.h], c = [b.x + b.w / 2, b.y + b.h / 2], L = 0.62 / Math.hypot(q[0] - c[0], q[1] - c[1]);
     const p = K.P(q[0] + (c[0] - q[0]) * L, q[1] + (c[1] - q[1]) * L, K.pick(b) + 0.12);
-    if (p[0] > -60 && p[0] < K.W + 60 && p[1] > -60 && p[1] < K.H + 90) gaPuffs(K, p, GAM.T + b.id, 1, 0.62);
+    if (p[0] > -60 && p[0] < K.W + 60 && p[1] > -60 && p[1] < K.H + 90) { gaPuffs(K, p, GAM.T + b.id, 1.5, 0.8); gaFlames(K, s, b); }
   }
 }
 
@@ -101083,7 +101173,9 @@ function whyGain(s, id) {
   whyBuild('cloudpier', { wait: (s) => (projectOn(s, 'power') ? '' : 'after power') });
   whyBuild('wtower', { wait: (s, F) => (F.has.airfield ? '' : 'after an airfield') });
   whyBuild('yachtclub', { wait: (s) => (yrHeldN(s, 'regatta') ? '' : 'after a regatta') });
-  whyBuild('guardhouse', { wait: (s, F) => (F.has.guardhouse || yrThreat(s) ? '' : 'when war nears') });
+  whyBuild('guardhouse', { wait: (s, F) => (F.has.guardhouse || yrThreat(s) ? '' : 'when war nears'), now: (s) => (s.gd ? '' : 'It warns you of raids, and better prices follow those who hold.') });
+  whyBuild('battery', { now: () => 'Its guns hold the sea it looks at.' });
+  whyBuild('radar', { now: () => 'It sees how strong they come, and its guns hit better.' });
   whyBuild('roadyard', { wait: (s, F) => (F.has.roadyard || depotNeed(s) ? '' : 'when roads wear'), now: (s) => { const n = depotNeed(s); return n ? plural(n.k, 'worn street tile', 'worn street tiles') + ' slow your carts. Its men mend them for good.' : ''; } });
   for (const t of ['quay', 'contyard']) whyBuild(t, { wait: (s, F) => (F.has.harbor || F.has.quay ? '' : 'after a harbor') });
   whyBuild('harbor', { now: (s) => (countHarbors(s) ? '' : 'The ship buys what you make, every month. Without it nothing is sold abroad.') });
@@ -106229,6 +106321,13 @@ function aluCss() {
 #sheet .alu-by button { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 12px; align-items: center; min-height: 58px; padding: 8px 14px 9px; text-align: left; border-radius: 13px; background: var(--paper2); color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink), 0 3px 0 var(--ink); }
 #sheet .alu-by button.best { background: var(--coral); color: #fff7ea; } #sheet .alu-by button[disabled] { opacity: .62; box-shadow: inset 0 0 0 1.5px rgba(58, 42, 31, .4); }
 #sheet .alu-by b { font: italic 700 19px/1.15 var(--serif); } #sheet .alu-by em { grid-row: 1 / span 2; grid-column: 2; font-style: normal; font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; } #sheet .alu-by span { font-size: 14px; line-height: 1.28; font-weight: 600; }
+/* the works that was hit: a small card at the side, the map stays in full light */
+#sheet .alu.hit [data-hit=show] { min-height: 46px; align-content: center; }
+#veil.aluclear { background: transparent; }
+#sheet.aluhit { left: calc(20px + var(--sl)); transform: translate(0, -50%); width: min(330px, calc(100% - 20px)); }
+#sheet .alu.hit { margin: 0; padding: 2px 2px 4px; } #sheet.aluhit .alu-by span { white-space: normal; } #sheet .alu.hit h2 { padding-right: 40px; }
+#sheet .alu-rows div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 2px dotted rgba(58, 42, 31, .22); font-size: 15px; } #sheet .alu-rows b { font-variant-numeric: tabular-nums; }
+@media (max-width: 700px) { #sheet.aluhit { left: 10px; right: 10px; width: auto; top: auto; bottom: calc(90px + var(--sb)); transform: none; } }
 @media (max-height: 520px) { #sheet .alu .yr-hero { height: 84px; } #sheet .alu-by { gap: 6px; margin-top: 8px; } #sheet .alu-by button { min-height: 48px; padding: 5px 12px 6px; } }`;
   document.head.appendChild(st);
 }
@@ -106236,18 +106335,18 @@ function aluMonths(n) { return plural(Math.max(1, n), 'month', 'months'); }
 function aluThe(name) { return 'the ' + name.toLowerCase(); }
 // The choice as the card shows it: [{ way, name, sum, say, off }].
 function aluWays(s, v) {
-  const D = alDefend(s), T = alTalkCost(s), h = gdHist(v.id), L = v.aim, poor = D.kind !== 'none' && s.money < D.cost, U = D.k && GD_UNITS[D.k];
-  const what = D.kind === 'none' ? D.why : D.kind === 'stand' ? 'What we have is enough.' : D.kind === 'guns' ? 'We build ' + (D.n > 1 ? D.n + ' batteries' : 'a battery') + ' and hold them.' : 'We buy ' + (D.n > 1 ? D.n + ' ' + yrMany(U.name) : 'a ' + U.name) + ' and hold them.';
+  const D = alDefend(s), T = alTalkCost(s), h = gdHist(v.id), L = v.aim, poor = D.kind !== 'none' && s.money < D.cost;
+  const what = D.kind === 'none' ? D.why : D.kind === 'stand' ? 'What we have is enough.' : 'We ' + (D.kind === 'guns' ? 'build ' : 'buy ') + aluThing(D) + (TUNE.alarmTradeOff ? ' and hold them.' : '. Others will think twice.');
   return [
     { way: 'defend', name: 'Defend', sum: D.kind === 'none' ? '' : D.cost ? money$(D.cost) : 'free', say: poor ? what.replace(/\.$/, '') + ': not enough money.' : what, off: D.kind === 'none' || poor },
-    { way: 'talk', name: h.sky ? 'Take cover' : 'Talk', sum: T ? money$(T) : 'free', say: h.sky ? 'Roofs are cleared in time. Nothing is hit.' : 'They leave us alone for two years.', off: false },
+    { way: 'talk', name: h.sky ? 'Take cover' : 'Talk', sum: TUNE.alarmTradeOff ? (T ? money$(T) : 'free') : h.sky || !T ? 'free' : '−' + money$(T) + ' a month', say: h.sky ? 'Roofs are cleared in time. Nothing is hit.' : TUNE.alarmTradeOff ? 'They leave us alone for two years.' : 'For two years we sell our goods cheaper.', off: false },
     { way: 'pass', name: 'Let it pass', sum: L ? money$(L.all) : 'free', say: L ? (v.hold ? 'We may hold them anyway.' : 'The ' + L.name.toLowerCase() + ' stands still for ' + aluMonths(L.months) + '.') : 'There is nothing for them to hit.', off: false },
     // (what stands there is enough and costs nothing: nobody would let it pass)
   ].filter((w) => w.way !== 'pass' || D.kind !== 'stand');
 }
 function yrMany(name) { return name.toLowerCase().replace(/y$/, 'ie') + 's'; }
 function aluHtml(s, v) {
-  const W = aluWays(s, v), best = v.hold || (!W[0].off && v.aim && alDefend(s).cost <= v.aim.all * 2) ? 'defend' : 'talk';
+  const W = aluWays(s, v), best = v.hold || (!W[0].off && v.aim && alDefend(s).cost <= Math.max(v.aim.all, alTalkCost(s) * (TUNE.alarmTradeOff ? 1 : AL.talk))) ? 'defend' : 'talk';
   const from = v.sky ? '' : ' from the ' + AL_SIDE[v.side];
   return '<div class="yr-hero">' + guScene(v.kind, yearOf(s)) + '</div><div class="yr-k">' + esc(dateLabel(s.month)) + '</div><h2>' + esc(v.title) + '</h2><p class="yr-p">' +
     esc((v.aim ? 'They will aim at ' + aluThe(v.aim.name) + ' in about ' : v.id === 'nudge2031' || v.sky ? 'It reaches us in about ' : 'They reach us in about ') + aluMonths(v.left) + (from ? ',' + from : '') + '.') + '</p><div class="alu-by">' +
@@ -106274,9 +106373,36 @@ function aluOpen() {
     if (!r.ok) { const p = t.querySelector('span'); if (p && r.why) p.textContent = r.why; return; }
     guCue(t.dataset.alu === 'pass' ? 'tap' : 'place');
     sheetClose(); CALM.rowsK = '';
-    if (r.at) cameraFlyTo(r.at[0], r.at[1]);
   });
   return true;
+}
+// A works was hit: it burns on the map (ui/guard_map.js) and a small card at the side says what it means. The view stays where she has it
+// (tom's rule) until she presses "Show the fire"; the card stays open beside it.
+function aluThing(D) { const U = GD_UNITS[D.k], n = D.kind === 'guns' ? 'battery' : U.type === 'air' ? 'fighter plane' : U.name.toLowerCase(); return D.n > 1 ? D.n + ' ' + yrMany(n) : 'a ' + n; }
+function aluHitOpen(s, q) {
+  const sp = APP.speed, D = q.next, can = D && s.money >= D.cost, cap = (t) => t[0].toUpperCase() + t.slice(1), at = [q.b.x + q.b.w / 2, q.b.y + q.b.h / 2];
+  yrCss(); bpCss(); guCss(); aluCss();
+  s.gd.last.told = 1; GU.seen = guLastKey(s);
+  const row = (a, b) => '<div><span>' + esc(a) + '</span><b>' + esc(b) + '</b></div>';
+  sheetOpen('<div class="yr alu hit" id="aluHit"><div class="yr-k">' + esc(dateLabel(s.month)) + '</div><h2>The ' + esc(q.name.toLowerCase()) + ' was hit</h2><div class="alu-rows">' + row('It stands still', aluMonths(q.left)) + row('Repairs', money$(q.month) + ' a month') + '</div>' +
+    (D ? '<p class="yr-p">' + esc(cap(aluThing(D)) + ' would have held them.') + '</p>' : '') +
+    '<div class="alu-by"><button data-hit="show"><b>Show the fire</b><em></em></button><button class="best" data-hit="' + (can ? 'ready' : 'room') + '"><b>' + (can ? 'Be ready next time' : 'Guard room') + '</b><em>' + (can ? money$(D.cost) : '') + '</em>' + (can ? '<span>' + esc('We get ' + aluThing(D) + (q.sky ? '.' : ' for the ' + AL_SIDE[q.side] + '.')) + '</span>' : '<span>' + esc(D ? 'We need ' + money$(D.cost) + ' for that.' : 'See what guards the island.') + '</span>') + '</button></div></div>', () => {
+    $('sheet').classList.remove('aluhit'); $('veil').classList.remove('aluclear'); ALU.hit = false; if (ALU.goals) { ALU.goals = false; calmGoalsSet(true, true); }
+    if (APP.state === s && ALU.sp !== null) speedSet(ALU.sp); ALU.sp = null; gameSave(); hudUpdate();
+  });
+  $('sheet').classList.add('aluhit'); $('veil').classList.add('aluclear');
+  ALU.hit = true; ALU.sp = sp; ALU.s = s; speedSet(0);
+  const folded = window.innerWidth <= 700 && calmGoalsOpen(); if (folded) { calmGoalsSet(false, true); ALU.goals = true; }
+  $('aluHit').addEventListener('click', (e) => {
+    const t = e.target.closest && e.target.closest('[data-hit]');
+    if (!t) return;
+    if (t.dataset.hit === 'show') { HANDS.allow++; try { cameraFlyTo(at[0], at[1]); } finally { HANDS.allow--; } return; }
+    if (t.dataset.hit === 'room') { sheetClose(); guOpen(); return; }
+    const r = alReady(s);
+    if (r.ok) guCue('place');
+    sheetClose(); CALM.rowsK = '';
+    if (!r.ok) guOpen();
+  });
 }
 // The panel's row: what comes, when, and one button.
 function aluRow(s) {
@@ -106290,13 +106416,16 @@ function aluRow(s) {
   const line = v.way === 'defend' && v.hold ? 'We can hold them.' : name ? 'They aim at the ' + name + '.' : 'They come from the ' + AL_SIDE[v.side] + '.';
   return R(v.title, aluMonths(v.left), line, ['ask', v.way ? 'Change the answer' : 'Decide', v.way ? ' poor sec' : '']);
 }
+function aluBusy() { return $('sheet').classList.contains('show') || APP.holdDown || APP.ui.stroke || APP.ui.move || document.body.classList.contains('fac-on') || document.body.classList.contains('pcframing') || !!document.querySelector('[role=dialog].show'); }
 function aluWait(s) {
+  const hit = alOn() && s && !ALU.open && !ALU.hit && !APP.titleOn && s.gd ? alHit(s) : null;
+  if (hit && !aluBusy() && (cmuFree() || hit.left < GD.fix)) { aluHitOpen(s, hit); return; }
   const c = alOn() && s && s.gd && s.gd.c;
   if (!c || !c.ask || c.way || ALU.open || APP.titleOn || s.gd.inc) return;
   const v = alView(s);
   if (!v || v.phase !== 'threat') return;
   // (nothing open and nothing in her hand; when they are near, only not under her finger)
-  const busy = $('sheet').classList.contains('show') || APP.holdDown || APP.ui.stroke || APP.ui.move || document.body.classList.contains('fac-on') || document.body.classList.contains('pcframing') || !!document.querySelector('[role=dialog].show');
+  const busy = aluBusy();
   if (busy || (!cmuFree() && v.left > 3)) return;
   aluOpen();
 }
@@ -106318,7 +106447,7 @@ function aluWait(s) {
   const _hu = hudUpdate;
   hudUpdate = function () {
     const r = _hu.apply(this, arguments), s = APP.state;
-    if (ALU.open && ALU.s !== s) sheetClose(); else aluWait(s);
+    if ((ALU.open || ALU.hit) && ALU.s !== s) sheetClose(); else aluWait(s);
     return r;
   };
   // the sign's words are the card's, and it opens the question while there is one
@@ -106331,6 +106460,81 @@ function aluWait(s) {
   };
   const _st = guSignTap;
   guSignTap = function () { const v = APP.state && alView(APP.state); if (v && v.phase === 'threat' && !v.way && aluOpen()) return undefined; return _st.apply(this, arguments); };
+}
+
+// ---- src/ui/guardroom_ui.js
+// The calm Guard room (2 Jan 2027, `nova/alarm`; docs/GUARD.md 10). Tomáš's picture of December 1962 showed a lost fight beside the
+// end of the same crisis ("Lost in the north", "The quiet talks"), twelve choices and one sum for crews and repairs together.
+// Now: the map, ONE thing that matters today, what it costs in rows, "New unit"; everything else waits under "More".
+// Nothing is taken away. Kill switch TUNE.guardRoomFull (the room as it was); with TUNE.alarmOff it is as it was, too.
+TUNE.guardRoomFull = false;
+const GRM = { more: false };
+function grmOn(v) { return !TUNE.guardRoomFull && alOn() && !!v && v.runs; }
+// The one thing of today.
+function grmStory(s, v) {
+  const box = (pic, name, say, btn) => '<div class="gu-box" id="grmNow"><div class="gu-top">' + guScene(pic, v.year) + '<div><h3>' + esc(name) + '</h3><p>' + esc(say) + '</p></div></div>' + (btn || '') + '</div>';
+  if (v.inc) return guIncHtml(s, v);
+  const last = guLastHtml(s, v);
+  if (last) return last;
+  // (the second raid of the gifted plane's story: ui/gift_ui.js)
+  const g = gpNeed(s);
+  if (g) return box('duel', 'They will be back', 'In ' + aluMonths(g.left) + ', over the ' + GD.seaName[g.side].toLowerCase() + ' sea.', guBars(Math.round(g.ours), Math.round(g.theirs), g.say, v.radar));
+  const a = alView(s);
+  if (a && a.phase === 'threat') {
+    const say = a.way === 'defend' && a.hold ? 'We can hold them.' : a.aim ? 'They aim at ' + aluThe(a.aim.name) + '.' : 'They come from the ' + AL_SIDE[a.side] + '.';
+    return box(a.kind, a.title, 'In ' + aluMonths(a.left) + '. ' + say, '<div class="gu-acts"><button class="gu-b' + (a.way ? '' : ' hot') + '" data-grm="ask">' + (a.way ? 'Change the answer' : 'Decide') + '</button></div>');
+  }
+  if (a && a.phase === 'talks') return box('quiet', a.title, 'Until ' + dateLabel(a.until) + '.');
+  const end = guEndHtml(s, v);
+  if (end) return end;
+  if (a && a.phase === 'rumour') return box('quiet', a.title, 'Trouble may come this way.');
+  // (a sea still closed is not a quiet year)
+  const q = v.seas.filter((x) => x.shut > 0).sort((x, y) => y.shut - x.shut)[0];
+  if (q) return box('quiet', 'After the raid', 'The ' + GD.seaName[q.k].toLowerCase() + ' sea opens again in ' + aluMonths(q.shut) + '.');
+  const p = v.past[v.past.length - 1];
+  return box('quiet', p ? 'Quiet since ' + p.y : 'Quiet years', v.units.length || v.seas.some((q) => q.battery) ? 'We are warned five months ahead.' : 'The Guard has no boat and no guns yet.');
+}
+// What it costs, each thing in its own row.
+function grmRows(s, v) {
+  const c = v.cost, n = alRep(s), D = Object.values(s.gd.dmg).filter((d) => d.to > s.month), till = D.length ? Math.max(...D.map((d) => d.to)) - s.month : 0;
+  const row = (a, b, small, cls) => '<div class="grm-r' + (cls || '') + '"><span>' + esc(a) + (small ? '<small>' + esc(small) + '</small>' : '') + '</span><b>' + b + '</b></div>';
+  return '<section class="wide grm-rows">' + row('Crews and boats', money$(c.crew + c.upkeep) + ' a month', GD.ready[v.ready].name) +
+    (c.repairs ? row('Repairs after the raid', money$(c.repairs) + ' a month', 'For ' + aluMonths(till) + ' more') : '') +
+    (TUNE.alarmTradeOff ? '' : row('Respect', '<i class="grm-p">' + [0, 1, 2].map((i) => '<i class="' + (i < n ? 'f' : '') + '"></i>').join('') + '</i>', n ? 'Weaker raids, ' + Math.round(100 * AL.safe * n) + ' % better sales' : 'Hold a raid to earn it')) + '</section>';
+}
+function grmCss() {
+  if ($('grmCss')) return;
+  const st = document.createElement('style'); st.id = 'grmCss';
+  st.textContent = `.grm-r { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 2px; border-bottom: 2px dotted rgba(58, 42, 31, .22); font-size: 15px; }
+.grm-r span { font-weight: 700; } .grm-r small { display: block; font-size: 13px; font-weight: 600; color: var(--ink2); } .grm-r b { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.grm-p { display: inline-flex; gap: 5px; } .grm-p i { width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 2px var(--ink); } .grm-p i.f { background: var(--teal); }
+#guRoom .grm-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; } #guRoom .grm-two .gu-b.full { margin-top: 0; width: 100%; }`;
+  document.head.appendChild(st);
+}
+{
+  const _st = guStoryHtml;
+  guStoryHtml = function (s, v) { return grmOn(v) ? grmStory(s, v) : _st.apply(this, arguments); };
+  const _ct = guCtlHtml;
+  guCtlHtml = function (s, v) {
+    const h = _ct.apply(this, arguments);
+    if (GU.view === 'shop' || !grmOn(v)) return h;
+    const i = h.lastIndexOf('<section class="wide"><button class="gu-b full'), j = i < 0 ? -1 : h.indexOf('</section>', i) + 10, c = v.crisis;
+    let more = i < 0 ? h : h.slice(0, i) + h.slice(j);
+    // (where the island stands in the crisis: a second question beside the card's, so it waits here)
+    if (GRM.more && c && !c.opt && !v.inc) more = '<section class="wide"><h4>' + esc(c.title) + '</h4><div class="gu-opts' + (c.opts.length > 1 ? '' : ' one') + '">' + c.opts.map((o) => '<button class="gu-opt" data-opt="' + esc(o.id) + '"><b>' + esc(o.name) + '</b><span>' + esc(o.say) + '</span></button>').join('') + '</div></section>' + more;
+    if (GRM.more && !c && v.past.length) more += '<section class="wide"><h4>What came before</h4>' + guMedals(v) + '</section>';
+    return grmRows(s, v) + '<section class="wide grm-two"><button class="gu-b full' + (v.units.length || v.inc ? '' : ' go') + '" id="guShop">New unit</button><button class="gu-b full" data-grm="more" aria-expanded="' + GRM.more + '">' + (GRM.more ? 'Less' : 'More') + '</button></section>' + (GRM.more ? more : '');
+  };
+  const _tp = guTap;
+  guTap = function (e) {
+    const t = e.target.closest && e.target.closest('[data-grm]');
+    if (!t) return _tp.apply(this, arguments);
+    if (t.dataset.grm === 'ask') { sheetClose(); aluOpen(); return undefined; }
+    GRM.more = !GRM.more; guDraw();
+    return undefined;
+  };
+  const _op = guOpen;
+  guOpen = function () { GRM.more = false; grmCss(); return _op.apply(this, arguments); };
 }
 
 // ---- src/ui/homeloan_ui.js
@@ -106906,7 +107110,7 @@ function dmKick() { if (!DM.raf && typeof requestAnimationFrame === 'function') 
 // knows, checked to be the new one, and only then opened. build.sh writes nova/VERSION into GAME_V and dist/version.json.
 // Nothing in the save. Off: TUNE.newVerOff.
 if (TUNE.newVerOff === undefined) TUNE.newVerOff = false;
-const GAME_V = '64.30';
+const GAME_V = '64.31';
 const NEWV = { v: '', every: 300000, busy: false };
 
 function newvAbove(a, b) {
